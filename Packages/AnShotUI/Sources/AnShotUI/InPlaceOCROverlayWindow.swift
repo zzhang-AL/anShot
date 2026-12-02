@@ -1413,21 +1413,26 @@ final class InPlaceOCRCanvasView: NSView {
     private func drawCompareBadge(in imageRect: CGRect, in ctx: CGContext) {
         guard imageRect.width > 80, imageRect.height > 40 else { return }
         let text = "原图"
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
         let attributed = NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
             .foregroundColor: NSColor.white,
+            .paragraphStyle: paragraph,
         ])
         let size = attributed.size()
+        let capsuleWidth = ceil(size.width) + 18
+        let capsuleHeight: CGFloat = 22
         let capsule = CGRect(
-            x: imageRect.maxX - size.width - 24,
-            y: imageRect.minY + 10,
-            width: size.width + 16,
-            height: 22
+            x: imageRect.maxX - capsuleWidth - 14,
+            y: imageRect.minY + 14,
+            width: capsuleWidth,
+            height: capsuleHeight
         )
         AnShotTheme.fillRoundedRect(
             capsule,
-            radius: 11,
-            color: NSColor.black.withAlphaComponent(0.60),
+            radius: capsuleHeight / 2,
+            color: NSColor.black.withAlphaComponent(0.64),
             in: ctx
         )
         attributed.draw(with: CGRect(
@@ -2388,7 +2393,7 @@ final class InPlaceOCROverlayWindow: NSObject, NSWindowDelegate {
     /// 测试入口：直接切换「对比原图」保持态。
     func setComparingOriginalForTesting(_ comparing: Bool) {
         canvas.isComparingOriginal = comparing
-        compareButton.isLatched = comparing
+        compareButton.setLatchedForTesting(comparing)
         refreshToolbar()
     }
 }
@@ -2396,6 +2401,15 @@ final class InPlaceOCROverlayWindow: NSObject, NSWindowDelegate {
 // MARK: - 对比按钮的测试辅助
 
 private extension InPlaceOCRCompareButton {
+    /// 测试辅助：同步保持态与高亮显示态。
+    func setLatchedForTesting(_ latched: Bool) {
+        isLatched = latched
+        if isComparing != latched {
+            isComparing = latched
+        }
+        needsDisplay = true
+    }
+
     /// `discard()` 时复位按压 / 保持状态；按钮本身随后随窗口释放。
     func resetFeedbackForDiscard() {
         onComparingChanged = nil

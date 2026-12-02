@@ -221,10 +221,10 @@ struct UXGateSnapshotTests {
             let shelfPrefs = TopDockShelfPreferences(userDefaults: store)
             shelfPrefs.isEnabled = true
             let shelfStore = ClipboardHistoryStore(directory: tmpDir)
-            shelfStore.addText("swift test --package-path Packages/AnShotUI --no-parallel", sourceAppName: "Terminal")
-            shelfStore.addText("https://github.com/zzhang-AL/anShot", sourceAppName: "Safari")
-            shelfStore.addText("#3D84F5", sourceAppName: "Figma")
-            shelfStore.addText("UI Gate 审查原则：放对地方、找得到、点前能判断、操作方式合适、操作后有交代。", sourceAppName: "Notes")
+            shelfStore.addText("brew install xcodegen", sourceAppName: "终端")
+            shelfStore.addText("https://github.com/zzhang-AL/anShot", sourceAppName: "浏览器")
+            shelfStore.addText("#3D84F5", sourceAppName: "取色器")
+            shelfStore.addText("截图、标注、暂存坞与跨端加密同步一站闭环，默认本地离线。", sourceAppName: "备忘录")
 
             let shelfCtrl = TopDockShelfController(store: shelfStore, preferences: shelfPrefs)
             shelfCtrl.shelfAnimationDuration = 0
