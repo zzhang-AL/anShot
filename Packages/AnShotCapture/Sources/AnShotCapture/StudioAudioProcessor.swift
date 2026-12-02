@@ -1153,6 +1153,9 @@ public final class StudioVoiceEnhancer {
                 )
             }
         )
+        // Xcode 26+（Swift 6.2+ / macOS 26 SDK）将 MTAudioProcessingTapCreate 的出参自动桥接为
+        // `MTAudioProcessingTap?`；Xcode 16（Swift 6.1 / macOS 15 SDK）则仍为 `Unmanaged<MTAudioProcessingTap>?`。
+        #if swift(>=6.2)
         var tapOut: MTAudioProcessingTap?
         let err = MTAudioProcessingTapCreate(
             kCFAllocatorDefault,
@@ -1165,6 +1168,20 @@ public final class StudioVoiceEnhancer {
             return nil
         }
         return tap
+        #else
+        var tapOut: Unmanaged<MTAudioProcessingTap>?
+        let err = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault,
+            &callbacks,
+            kMTAudioProcessingTapCreationFlag_PostEffects,
+            &tapOut
+        )
+        guard err == noErr, let tap = tapOut?.takeRetainedValue() else {
+            Unmanaged<VoiceEnhancerTapContext>.fromOpaque(retained).release()
+            return nil
+        }
+        return tap
+        #endif
     }
 }
 

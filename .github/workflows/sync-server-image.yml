@@ -14,10 +14,21 @@ permissions:
 
 jobs:
   docker:
+    name: 测试并构建多架构 Sync Server 镜像
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: sync-server/go.mod
+
+      - name: Run Go unit tests
+        working-directory: sync-server
+        run: go test -v ./...
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

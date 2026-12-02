@@ -1,0 +1,301 @@
+name: Release
+
+# 全平台统一发布流水线：
+# - 推送 v* 标签（例如 git tag v1.1.0 && git push origin v1.1.0）自动触发发布；
+# - 也可在 GitHub Actions 页面通过 workflow_dispatch 手动一键发版。
+#
+# 产物清单（自动写入同一 GitHub Release 并生成统一 SHA256SUMS）：
+# - macOS Universal 安装包：anShot-<version>.dmg / anShot-<version>.zip
+# - Android 原生同步客户端：anShot-Sync-Android.apk
+# - Linux 自部署同步服务端：anshot-sync-server-linux-amd64 / anshot-sync-server-linux-arm64
+# - Docker 多架构镜像：ghcr.io/zzhang-al/anshot-sync-server:latest & :<tag>
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则自动读取 project.yml 版本生成 v<version>）'
+        required: false
+        default: ''
+      arch:
+        description: 'macOS 构建架构'
+        required: true
+        default: 'universal'
+        type: choice
+        options:
+          - universal
+          - arm64
+      prerelease:
+        description: '标记为预发布版（Pre-release）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  prepare:
+    name: 解析发布元信息
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      tag: ${{ steps.meta.outputs.tag }}
+      arch: ${{ steps.meta.outputs.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取版本号与目标标签
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -E '^[[:space:]]+MARKETING_VERSION:' project.yml | head -1 | sed -E 's/.*"([^"]*)".*/\1/')"
+          BUILD_NUM="$(grep -E '^[[:space:]]+CURRENT_PROJECT_VERSION:' project.yml | head -1 | sed -E 's/.*"([^"]*)".*/\1/')"
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::无法从 project.yml 解析 MARKETING_VERSION"
+            exit 1
+          fi
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            ARCH="universal"
+          else
+            INPUT_TAG="${{ inputs.tag }}"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+            else
+              TAG="v${VERSION}"
+            fi
+            ARCH="${{ inputs.arch }}"
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "arch=${ARCH}" >> "${GITHUB_OUTPUT}"
+          echo "发布目标：tag=${TAG}, version=${VERSION} (build ${BUILD_NUM}), arch=${ARCH}"
+
+  build-macos:
+    name: 构建 macOS 发布包
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 自动选择最高版本稳定 Xcode 工具链
+        run: |
+          set -euo pipefail
+          SELECTED_XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V -r | head -n 1 || true)"
+          if [[ -z "${SELECTED_XCODE}" || ! -d "${SELECTED_XCODE}/Contents/Developer" ]]; then
+            SELECTED_XCODE="/Applications/Xcode.app"
+          fi
+          echo "选用 Xcode：${SELECTED_XCODE}"
+          sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: 安装 XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: 准备代码签名环境（支持可选证书 Secrets，默认 Ad-hoc）
+        id: sign
+        env:
+          CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${CERT_P12_BASE64}" && -n "${SIGN_IDENTITY}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/anshot-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            CERT_FILE="${RUNNER_TEMP}/cert.p12"
+            echo "${CERT_P12_BASE64}" | base64 --decode > "${CERT_FILE}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${CERT_FILE}" -P "${CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            rm -f "${CERT_FILE}"
+
+            echo "mode=identity" >> "${GITHUB_OUTPUT}"
+            echo "identity=${SIGN_IDENTITY}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "未配置 MACOS_CERT_P12_BASE64 / MACOS_SIGN_IDENTITY，使用 Ad-hoc 签名打包"
+            echo "mode=adhoc" >> "${GITHUB_OUTPUT}"
+            echo "identity=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: 运行测试门禁并打包 DMG 与 ZIP
+        run: |
+          set -euo pipefail
+          ARGS=(--arch "${{ needs.prepare.outputs.arch }}")
+          if [[ "${{ steps.sign.outputs.mode }}" == "identity" ]]; then
+            ARGS+=(--sign-identity "${{ steps.sign.outputs.identity }}")
+          else
+            ARGS+=(--signing adhoc)
+          fi
+          ./tools/make-release.sh "${ARGS[@]}"
+
+      - name: 上传 macOS 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: |
+            dist/anShot-*.dmg
+            dist/anShot-*.zip
+          if-no-files-found: error
+
+  build-android:
+    name: 构建 Android Sync APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+
+      - name: 运行单元测试并构建 Release APK
+        working-directory: mobile/android
+        run: |
+          set -euo pipefail
+          gradle testDebugUnitTest assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../../anShot-Sync-Android.apk
+
+      - name: 上传 Android APK 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: anShot-Sync-Android.apk
+          if-no-files-found: error
+
+  build-sync-server:
+    name: 构建 Sync Server 二进制与 Docker 镜像
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: sync-server/go.mod
+
+      - name: 测试并交叉编译 Linux amd64/arm64 静态二进制
+        working-directory: sync-server
+        run: |
+          set -euo pipefail
+          go test -v ./...
+          mkdir -p ../server-dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../server-dist/anshot-sync-server-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../server-dist/anshot-sync-server-linux-arm64 .
+
+      - name: 上传 Sync Server 二进制产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-server-release-assets
+          path: server-dist/anshot-sync-server-linux-*
+          if-no-files-found: error
+
+      - name: Set up QEMU
+        continue-on-error: true
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        continue-on-error: true
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 推送多架构 Docker 镜像至 GHCR
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: ./sync-server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/zzhang-al/anshot-sync-server:latest
+            ghcr.io/zzhang-al/anshot-sync-server:${{ needs.prepare.outputs.tag }}
+
+  publish-release:
+    name: 发布 GitHub Release
+    needs: [prepare, build-macos, build-android, build-sync-server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 下载全部平台产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 生成统一 SHA256SUMS 与发布说明
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUM: ${{ needs.prepare.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+          cat > /tmp/RELEASE_BODY.md <<EOF
+          ## anShot ${TAG} (Build ${BUILD_NUM})
+
+          ### 下载说明
+          - **macOS 安装镜像（Universal，支持 Apple Silicon & Intel）**：下载 \`anShot-${VERSION}*.dmg\`，拖入「应用程序」即可使用（另提供 \`.zip\` 归档供脚本或更新使用）。
+          - **Android 多端同步客户端**：下载 \`anShot-Sync-Android.apk\` 安装，扫码即可与 Mac 端建立端到端加密实时同步。
+          - **自部署多端同步服务端（Linux）**：可直接下载 \`anshot-sync-server-linux-amd64\` / \`anshot-sync-server-linux-arm64\` 单二进制，或拉取 Docker 镜像 \`ghcr.io/zzhang-al/anshot-sync-server:${TAG}\`。
+
+          ### macOS 首次启动放行说明
+          本发行包未经过 Apple 公证，首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：
+          \`\`\`bash
+          xattr -dr com.apple.quarantine /Applications/anShot.app
+          \`\`\`
+
+          ### SHA-256 校验和
+          \`\`\`text
+          $(cat SHA256SUMS)
+          \`\`\`
+          EOF
+
+      - name: 创建并发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: anShot ${{ needs.prepare.outputs.tag }} (build ${{ needs.prepare.outputs.build_number }})
+          body_path: /tmp/RELEASE_BODY.md
+          prerelease: ${{ inputs.prerelease == true }}
+          make_latest: ${{ inputs.prerelease != true && 'true' || 'false' }}
+          files: release-assets/*

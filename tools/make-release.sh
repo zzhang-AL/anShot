@@ -51,6 +51,8 @@ trap 'echo "✗ 脚本在第 ${LINENO} 行失败" >&2' ERR
 # 新增选项只做「可选增强」，任何既有调用方式（含 CI/人工脚本）都无需改动。
 ARCH="universal"
 RUN_TESTS=1
+SIGNING_MODE="identity"
+CUSTOM_SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 
 usage() {
     cat <<'EOF'
@@ -61,6 +63,8 @@ usage() {
                                    universal：arm64 + x86_64 双架构，文件名 anShot-<版本>.dmg
                                    arm64：仅 Apple Silicon，文件名 anShot-<版本>-arm64.dmg
                                    x86_64：仅 Intel，文件名 anShot-<版本>-x86_64.dmg
+  --signing <identity|adhoc>       签名模式（默认 identity，使用证书签名；adhoc 适用于无证书 CI 构建）
+  --sign-identity <身份名称>       指定代码签名证书名称（覆盖 project.yml 中的默认证书）
   --skip-tests                     跳过单元测试门禁（仅限本地快速调试，正式发布禁用）
   -h, --help                       显示本帮助
 EOF
@@ -80,6 +84,32 @@ while [[ $# -gt 0 ]]; do
             ARCH="${1#*=}"
             shift
             ;;
+        --signing)
+            if [[ $# -lt 2 ]]; then
+                echo "--signing 缺少取值（identity|adhoc）" >&2
+                exit 1
+            fi
+            SIGNING_MODE="$2"
+            shift 2
+            ;;
+        --signing=*)
+            SIGNING_MODE="${1#*=}"
+            shift
+            ;;
+        --sign-identity)
+            if [[ $# -lt 2 ]]; then
+                echo "--sign-identity 缺少证书身份名称" >&2
+                exit 1
+            fi
+            CUSTOM_SIGN_IDENTITY="$2"
+            SIGNING_MODE="identity"
+            shift 2
+            ;;
+        --sign-identity=*)
+            CUSTOM_SIGN_IDENTITY="${1#*=}"
+            SIGNING_MODE="identity"
+            shift
+            ;;
         --skip-tests)
             RUN_TESTS=0
             shift
@@ -95,6 +125,14 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "${SIGNING_MODE}" in
+    identity|adhoc) ;;
+    *)
+        echo "不支持的签名模式：${SIGNING_MODE}（可选 identity|adhoc）" >&2
+        exit 1
+        ;;
+esac
 
 # 架构 → xcodebuild 的 ARCHS 取值、产物文件后缀与展示名。
 # 后缀设计原则：universal 为空，保证既有产物文件名逐字节不变。
@@ -212,7 +250,21 @@ xcodegen generate >>"${LOG}" 2>&1
 # 实测仅靠 project.yml 时，全部 SPM 包仍会以 `-O`（速度激进内联）编译，
 # 导致主二进制 `__text` 膨胀 2–3 MB。通过命令行同等覆盖以下优化开关，
 # 让全部包统一以 `-Osize` + `-lto=llvm-full` + 死代码剥离 + 空间优先资源压缩构建。
-echo "── 2/7 Release 构建（${ARCH_LABEL}）"
+echo "── 2/7 Release 构建（${ARCH_LABEL}，签名模式：${SIGNING_MODE}）"
+XCODE_SIGN_ARGS=()
+if [[ "${SIGNING_MODE}" == "adhoc" ]]; then
+    XCODE_SIGN_ARGS+=(
+        CODE_SIGN_STYLE=Manual
+        CODE_SIGN_IDENTITY=-
+        DEVELOPMENT_TEAM=""
+        PROVISIONING_PROFILE_SPECIFIER=""
+    )
+elif [[ -n "${CUSTOM_SIGN_IDENTITY}" ]]; then
+    XCODE_SIGN_ARGS+=(
+        CODE_SIGN_STYLE=Manual
+        CODE_SIGN_IDENTITY="${CUSTOM_SIGN_IDENTITY}"
+    )
+fi
 set +e
 xcodebuild \
     -project anShot.xcodeproj \
@@ -228,6 +280,7 @@ xcodebuild \
     GCC_OPTIMIZATION_LEVEL=s \
     DEAD_CODE_STRIPPING=YES \
     ASSETCATALOG_COMPILER_OPTIMIZATION=space \
+    ${XCODE_SIGN_ARGS[@]+"${XCODE_SIGN_ARGS[@]}"} \
     build >>"${LOG}" 2>&1
 BUILD_STATUS=$?
 set -e
@@ -256,10 +309,15 @@ if [[ -f "${OXIPNG_SOURCE}" && -x "${OXIPNG_SOURCE}" ]]; then
     chmod 755 "${HELPERS_DIR}/oxipng"
     OXI_LIPO="$(lipo -info "${HELPERS_DIR}/oxipng")"
     echo "   oxipng: ${OXI_LIPO}"
-    SIGN_ID="$(codesign -dvvv "${APP_PATH}" 2>&1 | sed -n 's/^Authority=//p' | head -1 || true)"
-    if [[ -n "${SIGN_ID}" ]]; then
-        codesign --force --options runtime --sign "${SIGN_ID}" "${HELPERS_DIR}/oxipng"
-        codesign --force --options runtime --entitlements "${ROOT}/App/anShot.entitlements" --sign "${SIGN_ID}" "${APP_PATH}"
+    if [[ "${SIGNING_MODE}" == "adhoc" ]]; then
+        codesign --force --options runtime --sign - "${HELPERS_DIR}/oxipng"
+        codesign --force --options runtime --entitlements "${ROOT}/App/anShot.entitlements" --sign - "${APP_PATH}"
+    else
+        SIGN_ID="${CUSTOM_SIGN_IDENTITY:-$(codesign -dvvv "${APP_PATH}" 2>&1 | sed -n 's/^Authority=//p' | head -1 || true)}"
+        if [[ -n "${SIGN_ID}" ]]; then
+            codesign --force --options runtime --sign "${SIGN_ID}" "${HELPERS_DIR}/oxipng"
+            codesign --force --options runtime --entitlements "${ROOT}/App/anShot.entitlements" --sign "${SIGN_ID}" "${APP_PATH}"
+        fi
     fi
 else
     echo "── 2.5/7 未提供随包 oxipng（跳过嵌入，运行时将自动探测本机路径或静默降级）"
@@ -317,11 +375,14 @@ fi
 
 codesign --verify --strict --verbose=2 "${APP_PATH}" 2>&1 | sed 's/^/   /'
 AUTHORITY="$(codesign -dvvv "${APP_PATH}" 2>&1 | grep -E '^Authority=' || true)"
-if [[ -z "${AUTHORITY}" ]]; then
+if [[ "${SIGNING_MODE}" == "adhoc" ]]; then
+    echo "   签名模式：Ad-hoc（无证书 CI 构建，可手动下载安装）"
+elif [[ -z "${AUTHORITY}" ]]; then
     echo "产物未包含有效签名身份（Authority 为空），拒绝输出未签名发布包" >&2
     exit 1
+else
+    echo "   ${AUTHORITY}"
 fi
-echo "   ${AUTHORITY}"
 
 # spctl 的结论**如实打印**：自签未公证必然是 rejected，这不是脚本的失败条件。
 #
@@ -381,12 +442,23 @@ EOF
 echo "── 5/7 生成 DMG 与 zip"
 DMG="${DIST}/${ARTIFACT_BASENAME}.dmg"
 ZIP="${DIST}/${ARTIFACT_BASENAME}.zip"
-# 卷名跟随架构后缀，便于同时挂载 universal 与单架构镜像时区分。
+# macOS 26+ 优先使用 `diskutil image create from`（消除 hdiutil 废弃告警）；
+# macOS 15 及更早系统（如 GitHub Actions macos-15 runner）无此子命令，自动回退到 `hdiutil create`。
 VOLUME_NAME="anShot ${VERSION}${ARCH_SUFFIX}"
-diskutil image create from "${STAGE}" \
-    --volumeName "${VOLUME_NAME}" \
-    --format UDZO \
-    "${DMG}" >>"${LOG}" 2>&1
+MACOS_MAJOR="$(sw_vers -productVersion | awk -F. '{print $1}')"
+if [[ "${MACOS_MAJOR:-0}" -ge 26 ]] && diskutil image create --help >/dev/null 2>&1; then
+    diskutil image create from "${STAGE}" \
+        --volumeName "${VOLUME_NAME}" \
+        --format UDZO \
+        "${DMG}" >>"${LOG}" 2>&1
+else
+    hdiutil create \
+        -volname "${VOLUME_NAME}" \
+        -srcfolder "${STAGE}" \
+        -ov \
+        -format UDZO \
+        "${DMG}" >>"${LOG}" 2>&1
+fi
 # --sequesterRsrc 与 --keepParent：保留资源叉与顶层目录，解压即得完整的 .app
 ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP}"
 rm -rf "${STAGE}"
