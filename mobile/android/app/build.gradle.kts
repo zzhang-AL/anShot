@@ -1,5 +1,77 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
+}
+
+// 从仓库根目录 project.yml 自动同步版本号与构建号，保证 macOS 与 Android 单一事实源永不分叉。
+fun readProjectYmlValue(key: String): String? {
+    val yml = rootProject.projectDir.resolve("../../project.yml")
+    if (!yml.isFile) return null
+    val pattern = Regex("""^\s*${Regex.escape(key)}:\s*"([^"]+)"\s*$""")
+    yml.useLines { lines ->
+        for (line in lines) {
+            val match = pattern.matchEntire(line)
+            if (match != null) return match.groupValues[1].trim()
+        }
+    }
+    return null
+}
+
+// 读取固定正式签名凭据：优先环境变量（CI Secrets），其次本机受保护的 ~/.anshot/android-signing.env。
+fun resolveReleaseSigningParams(): Map<String, String> {
+    val result = mutableMapOf<String, String>()
+    val keys = listOf(
+        "ANDROID_KEYSTORE_PATH",
+        "ANDROID_KEYSTORE_PASSWORD",
+        "ANDROID_KEY_ALIAS",
+        "ANDROID_KEY_PASSWORD"
+    )
+    for (k in keys) {
+        val envVal = System.getenv(k)?.trim()
+        if (!envVal.isNullOrEmpty()) result[k] = envVal
+    }
+    if (result.size < keys.size) {
+        val localEnv = File(System.getProperty("user.home"), ".anshot/android-signing.env")
+        if (localEnv.isFile) {
+            localEnv.forEachLine { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+                val idx = line.indexOf('=')
+                if (idx > 0) {
+                    val k = line.substring(0, idx).trim()
+                    val v = line.substring(idx + 1).trim()
+                    if (k in keys && v.isNotEmpty() && !result.containsKey(k)) {
+                        result[k] = v
+                    }
+                }
+            }
+        }
+    }
+    return result
+}
+
+val resolvedVersionName: String =
+    (project.findProperty("appVersionName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: readProjectYmlValue("MARKETING_VERSION")
+        ?: "1.1.1"
+
+val resolvedVersionCode: Int =
+    (project.findProperty("appVersionCode") as? String)?.trim()?.toIntOrNull()
+        ?: readProjectYmlValue("CURRENT_PROJECT_VERSION")?.toIntOrNull()
+        ?: 66
+
+val releaseSigningParams = resolveReleaseSigningParams()
+val releaseKeystoreFile = releaseSigningParams["ANDROID_KEYSTORE_PATH"]?.let { File(it) }
+val hasValidReleaseKeystore =
+    releaseKeystoreFile != null &&
+        releaseKeystoreFile.isFile &&
+        !releaseSigningParams["ANDROID_KEYSTORE_PASSWORD"].isNullOrEmpty() &&
+        !releaseSigningParams["ANDROID_KEY_ALIAS"].isNullOrEmpty() &&
+        !releaseSigningParams["ANDROID_KEY_PASSWORD"].isNullOrEmpty()
+
+if (System.getenv("ANDROID_REQUIRE_RELEASE_SIGNING") == "true" && !hasValidReleaseKeystore) {
+    throw GradleException("发布构建要求固定正式 Android 签名密钥，但未检测到有效的 ANDROID_KEYSTORE_* 配置。")
 }
 
 android {
@@ -10,9 +82,13 @@ android {
         applicationId = "com.anshot.sync"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.1.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     androidResources {
@@ -20,11 +96,28 @@ android {
         localeFilters += listOf("zh", "en")
     }
 
+    signingConfigs {
+        if (hasValidReleaseKeystore) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseSigningParams.getValue("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = releaseSigningParams.getValue("ANDROID_KEY_ALIAS")
+                keyPassword = releaseSigningParams.getValue("ANDROID_KEY_PASSWORD")
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasValidReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

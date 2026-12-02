@@ -192,12 +192,51 @@ jobs:
         with:
           gradle-version: '9.6.1'
 
-      - name: 运行单元测试并构建 Release APK
-        working-directory: mobile/android
+      - name: 准备固定 Android 正式签名密钥（防止每次发版随机签名冲突）
+        id: android_sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          gradle testDebugUnitTest assembleRelease
+          if [[ -n "${KEYSTORE_B64}" && -n "${KEYSTORE_PASS}" && -n "${KEY_ALIAS}" && -n "${KEY_PASS}" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/anshot-android-release.jks"
+            printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${KEYSTORE_FILE}"
+            chmod 600 "${KEYSTORE_FILE}"
+            echo "keystore_path=${KEYSTORE_FILE}" >> "${GITHUB_OUTPUT}"
+            echo "has_release_key=true" >> "${GITHUB_OUTPUT}"
+            echo "已加载固定正式 Android 签名密钥（alias=${KEY_ALIAS}）"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_* Secrets，回退 debug 签名（将无法与历史正式版覆盖升级）"
+            echo "keystore_path=" >> "${GITHUB_OUTPUT}"
+            echo "has_release_key=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: 运行单元测试并构建固定签名 Release APK
+        working-directory: mobile/android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.android_sign.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_REQUIRE_RELEASE_SIGNING: ${{ steps.android_sign.outputs.has_release_key }}
+        run: |
+          set -euo pipefail
+          gradle \
+            -PappVersionName="${{ needs.prepare.outputs.version }}" \
+            -PappVersionCode="${{ needs.prepare.outputs.build_number }}" \
+            testDebugUnitTest assembleRelease
           cp app/build/outputs/apk/release/app-release.apk ../../anShot-Sync-Android.apk
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
+          if [[ -x "${APKSIGNER}" ]]; then
+            "${APKSIGNER}" verify --print-certs ../../anShot-Sync-Android.apk
+          fi
+
+      - name: 清理临时签名密钥文件
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/anshot-android-release.jks"
 
       - name: 上传 Android APK 产物
         uses: actions/upload-artifact@v4
