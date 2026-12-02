@@ -38,10 +38,10 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    # 版本号：1.1.1 为当前补丁发布版。
+    # 版本号：1.1.2 为当前补丁发布版。
     # MARKETING_VERSION 进 CFBundleShortVersionString（用户看到的版本），
     # CURRENT_PROJECT_VERSION 进 CFBundleVersion（构建号，同一版本内递增）。
-    MARKETING_VERSION: "1.1.1"
+    MARKETING_VERSION: "1.1.2"
     # 构建号：build 1 的成包有「开始录制被面板下缘裁掉」的缺陷（验收时发现），
     # 故修复后递增为 2——版本号不变，构建号用于区分同一版本的不同构件。
     # build 3：新增自动化接口（MCP stdio 服务端 + 命令行截图，见 docs/automation/）。
@@ -102,7 +102,8 @@ settings:
     # build 64 (1.1.0)：全仓大幅削减冗余全局气泡提示（移除 23 处屏幕已有即时视觉反馈的打扰性 Toast，含暂存坞「已输入到当前位置 / 新建删除分组 / 清空 / 添加便签」、固定截图浮窗出现提示、演播室已就绪与可见态导出双重提示、图片工作室重复复制提示、菜单开关确认及撤销拼接/取消穿透等），仅保留错误警告、无界面变化的后台保存/复制完成及防迷路安全提醒（2026-12-01）。
     # build 65 (1.1.0)：全设置窗口大幅精简冗余问号帮助图标（由 54 处锐减至 6 处真正涉及底层机制或隐私权衡的选项，通知页 12 处问号全部清零），彻底消除满屏问号视觉噪音并根治双列胶囊标题被挤断成省略号的问题（2026-12-01）。
     # build 66 (1.1.1)：深度内存常驻治理与零泄漏修复：1) 根治多端同步 ShelfSyncService 长连接复用短请求 60 秒 timeoutIntervalForResource 导致的每分钟强制断连重连及 URLSessionWebSocketTask / TLS 证书 / 队列无限堆积泄漏（拆分为 7 天长连接专属会话 + 重连/停止即 invalidateAndCancel 旧会话并回收堆页）；2) 将本地 Apple Vision OCR 与条码识别迁移至按需懒启动、连续热复用、空闲 45 秒自动退出的独立无界面 `--ocr-worker` 子进程（零磁盘截图落盘、父进程退出零孤儿、异常自动降级），彻底消除 ~40 MB Espresso/CoreML 模型永久锁死主进程问题（2026-12-02）。
-    CURRENT_PROJECT_VERSION: "66"
+    # build 67 (1.1.2)：根治 Android 同步客户端签名冲突与版本分叉并补齐应用内自动更新：1) Gradle 自动从 project.yml 单一事实源同步 versionName/versionCode，接入固定正式 Release Keystore（兼容本机受保护凭据与 GitHub Secrets 强门禁校验），彻底消除每次 CI 发版随机 debug 签名导致无法覆盖升级的问题；2) 新增 AppUpdateManager（对接 GitHub Releases API + ETag/24h 节流 + 语义版本与构建号热修双维比较 + 可信域名 HTTPS 流式进度下载 + SHA256SUMS 完整性核验 + FileProvider 一键覆盖安装与未知应用授权闭环），并在设置抽屉与主界面接入同源软件更新卡片与提醒徽标（2026-12-02）。
+    CURRENT_PROJECT_VERSION: "67"
 
     # 签名：本地自签名证书（详见 plan.md §3.5）
     # 不使用 Apple ID；证书位于 login 钥匙串，名为 "anShot Dev"。
