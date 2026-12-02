@@ -170,12 +170,21 @@ struct UnifiedGlassStyleTests {
         toolbar.tool = .pointer
         window.contentView?.addSubview(toolbar)
         window.orderBack(nil)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        // 显式冲刷已标脏视图，并兼容虚拟化无头 WindowServer 的延迟展示周期。
+        let firstDeadline = Date(timeIntervalSinceNow: 1.5)
+        while toolbar.foregroundDrawCountForTesting < 1 && Date() < firstDeadline {
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        }
         let initialDraws = toolbar.foregroundDrawCountForTesting
         #expect(initialDraws >= 1, "首次展示应完成前景绘制")
 
         toolbar.tool = .rectangle
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+        let switchDeadline = Date(timeIntervalSinceNow: 1.5)
+        while toolbar.foregroundDrawCountForTesting <= initialDraws && Date() < switchDeadline {
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        }
         let afterSwitchDraws = toolbar.foregroundDrawCountForTesting
         #expect(afterSwitchDraws > initialDraws, "切换工具后必须真实触发前景画布重绘，否则选中高亮不会更新")
 

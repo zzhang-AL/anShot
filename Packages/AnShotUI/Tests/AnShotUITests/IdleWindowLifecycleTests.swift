@@ -137,7 +137,8 @@ struct IdleWindowLifecycleTests {
 
     @Test("空闲堆回收器：连续调度只执行一次，并真实调用压力回收")
     func idleMemoryReclaimerDebounces() async throws {
-        let reclaimer = IdleMemoryReclaimer(debounceDelay: 0.08)
+        // 使用 350ms 防抖窗口，避免共享虚拟化 CI 环境 50–100ms 调度抖动误触发窗口内断言。
+        let reclaimer = IdleMemoryReclaimer(debounceDelay: 0.35)
         let baseline = reclaimer.reclaimCount
         #expect(!reclaimer.hasPendingReclaim)
 
@@ -147,11 +148,14 @@ struct IdleWindowLifecycleTests {
         #expect(reclaimer.hasPendingReclaim)
 
         // 防抖窗口内不应执行：否则一次会话收尾会连续扫堆多次。
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(50))
         #expect(reclaimer.reclaimCount == baseline)
 
-        // 等待最后一次防抖到期。
-        try await Task.sleep(for: .milliseconds(220))
+        // 等待最后一次防抖到期（上限 2 秒防虚拟化环境时钟抖动）。
+        let deadline = ContinuousClock.now + .seconds(2)
+        while reclaimer.reclaimCount == baseline && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
         #expect(reclaimer.reclaimCount == baseline + 1)
         #expect(!reclaimer.hasPendingReclaim)
         #expect(reclaimer.lastReclaimAt != nil)
