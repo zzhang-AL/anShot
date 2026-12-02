@@ -307,6 +307,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: 下载全部平台产物
         uses: actions/download-artifact@v4
         with:
@@ -314,37 +318,23 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: 生成统一 SHA256SUMS 与发布说明
+      - name: 生成校验清单与精炼更新说明
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_NUM: ${{ needs.prepare.outputs.build_number }}
         run: |
           set -euo pipefail
-          cd release-assets
-          ls -lh
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
+          # SHA256SUMS 仍作为附件保留以支撑 macOS / Android 应用内更新校验，不再冗余粘贴进正文。
+          (cd release-assets && sha256sum * > SHA256SUMS && ls -lh)
 
-          cat > /tmp/RELEASE_BODY.md <<EOF
-          ## anShot ${TAG} (Build ${BUILD_NUM})
-
-          ### 下载说明
-          - **macOS 安装镜像（Universal，支持 Apple Silicon & Intel）**：下载 \`anShot-${VERSION}*.dmg\`，拖入「应用程序」即可使用（另提供 \`.zip\` 归档供脚本或更新使用）。
-          - **Android 多端同步客户端**：下载 \`anShot-Sync-Android.apk\` 安装，扫码即可与 Mac 端建立端到端加密实时同步。
-          - **自部署多端同步服务端（Linux）**：可直接下载 \`anshot-sync-server-linux-amd64\` / \`anshot-sync-server-linux-arm64\` 单二进制，或拉取 Docker 镜像 \`ghcr.io/zzhang-al/anshot-sync-server:${TAG}\`。
-
-          ### macOS 首次启动放行说明
-          本发行包未经过 Apple 公证，首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：
-          \`\`\`bash
-          xattr -dr com.apple.quarantine /Applications/anShot.app
-          \`\`\`
-
-          ### SHA-256 校验和
-          \`\`\`text
-          $(cat SHA256SUMS)
-          \`\`\`
-          EOF
+          python3 tools/generate-release-notes.py \
+            --tag "${TAG}" \
+            --version "${VERSION}" \
+            --build "${BUILD_NUM}" \
+            --target-ref "HEAD" \
+            --out /tmp/RELEASE_BODY.md
+          cat /tmp/RELEASE_BODY.md
 
       - name: 创建并发布 GitHub Release
         uses: softprops/action-gh-release@v2
