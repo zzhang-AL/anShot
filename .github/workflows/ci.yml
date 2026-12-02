@@ -1,14 +1,11 @@
 name: CI
 
-# 每次 push / PR 自动验证三端代码：
+# 按需手动触发验证三端代码（日常 push 不自动运行，发版由 release.yml 自带完整测试门禁）：
 # 1. macOS（Swift 6.2+）：四大本地 SPM 包构建 + 零告警门禁 + 单元测试 + 无签名 App Target 编译
 # 2. 多端同步服务端（Go）：go vet + 竞态检测单元测试
 # 3. Android 同步客户端（Kotlin）：Gradle 单元测试
 
 on:
-  push:
-    branches: [main, master]
-  pull_request:
   workflow_dispatch:
 
 env:
