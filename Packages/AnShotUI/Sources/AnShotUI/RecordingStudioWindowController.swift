@@ -1475,30 +1475,49 @@ private final class StudioStaticFrameDecoder: @unchecked Sendable {
     private var cameraGenerator: AVAssetImageGenerator?
     private var mainDuration: TimeInterval = 0
     private var cameraDuration: TimeInterval = 0
+    private var configGeneration: Int = 0
+    private var durationLoadTask: Task<Void, Never>?
 
     func configure(sourceURL: URL, cameraURL: URL?) {
         queue.async { [self] in
+            self.configGeneration &+= 1
+            let generation = self.configGeneration
+            self.durationLoadTask?.cancel()
             self.mainGenerator?.cancelAllCGImageGeneration()
             self.cameraGenerator?.cancelAllCGImageGeneration()
-            if let main = Self.makeGenerator(url: sourceURL, maxPixelSize: 1440) {
-                self.mainGenerator = main.generator
-                self.mainDuration = main.duration
-            } else {
-                self.mainGenerator = nil
-                self.mainDuration = 0
+            self.mainGenerator = Self.makeGenerator(url: sourceURL, maxPixelSize: 1440)
+            self.cameraGenerator = cameraURL.flatMap { Self.makeGenerator(url: $0, maxPixelSize: 720) }
+            self.mainDuration = 0
+            self.cameraDuration = 0
+
+            // 使用现代异步 `load(.duration)` 加载精确媒体时长，避免 macOS 13+ 同步 `asset.duration` 废弃告警。
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
+                let mainDur = await Self.loadSafeDuration(url: sourceURL)
+                let camDur: TimeInterval
+                if let cameraURL {
+                    camDur = await Self.loadSafeDuration(url: cameraURL)
+                } else {
+                    camDur = 0
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.queue.async {
+                    guard self.configGeneration == generation else { return }
+                    self.mainDuration = mainDur
+                    self.cameraDuration = camDur
+                }
             }
-            if let cameraURL, let cam = Self.makeGenerator(url: cameraURL, maxPixelSize: 720) {
-                self.cameraGenerator = cam.generator
-                self.cameraDuration = cam.duration
-            } else {
-                self.cameraGenerator = nil
-                self.cameraDuration = 0
-            }
+            self.durationLoadTask = task
         }
     }
 
     func decodePair(at seconds: TimeInterval) async -> (main: CGImage?, camera: CGImage?) {
-        await withCheckedContinuation { continuation in
+        let pendingLoad: Task<Void, Never>? = await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: self.durationLoadTask)
+            }
+        }
+        await pendingLoad?.value
+        return await withCheckedContinuation { continuation in
             queue.async { [self] in
                 let mainSec = Self.clampedTime(seconds, duration: self.mainDuration)
                 let camSec = Self.clampedTime(seconds, duration: self.cameraDuration)
@@ -1511,6 +1530,9 @@ private final class StudioStaticFrameDecoder: @unchecked Sendable {
 
     func invalidate() {
         queue.async { [self] in
+            self.configGeneration &+= 1
+            self.durationLoadTask?.cancel()
+            self.durationLoadTask = nil
             self.mainGenerator?.cancelAllCGImageGeneration()
             self.cameraGenerator?.cancelAllCGImageGeneration()
             self.mainGenerator = nil
@@ -1548,17 +1570,23 @@ private final class StudioStaticFrameDecoder: @unchecked Sendable {
         }
     }
 
-    private static func makeGenerator(url: URL, maxPixelSize: CGFloat) -> (generator: AVAssetImageGenerator, duration: TimeInterval)? {
+    private static func makeGenerator(url: URL, maxPixelSize: CGFloat) -> AVAssetImageGenerator? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let asset = AVURLAsset(url: url)
-        let durSec = asset.duration.seconds
-        let safeDur = (durSec.isFinite && durSec > 0) ? durSec : 0
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.requestedTimeToleranceBefore = CMTime(seconds: 0.04, preferredTimescale: 600)
         gen.requestedTimeToleranceAfter = CMTime(seconds: 0.04, preferredTimescale: 600)
         gen.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-        return (gen, safeDur)
+        return gen
+    }
+
+    private static func loadSafeDuration(url: URL) async -> TimeInterval {
+        guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
+        let asset = AVURLAsset(url: url)
+        guard let loaded = try? await asset.load(.duration) else { return 0 }
+        let sec = loaded.seconds
+        return (sec.isFinite && sec > 0) ? sec : 0
     }
 }
 

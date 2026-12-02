@@ -2825,38 +2825,41 @@ private final class SettingsViewController: NSViewController {
 
     /// 在后台执行 `tccutil reset`，绝不在主线程 `waitUntilExit()` 阻塞设置窗口。
     ///
-    /// 进程对象在后台闭包内创建并持有，不跨隔离域传递；
-    /// 只有退出码与 stderr 文本（均为 `Sendable` 值）回到主线程展示。
+    /// 进程对象在后台隔离任务内创建并持有，不捕获或跨隔离域传递 `self`；
+    /// 只有退出码与 stderr 文本（均为 `Sendable` 值）返回主线程展示。
     private func performTCCResetInBackground(bundleID: String) {
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            process.arguments = ["reset", "ScreenCapture", bundleID]
-            let stderrPipe = Pipe()
-            process.standardError = stderrPipe
-            // 丢弃 stdout：tccutil 成功时无输出，保留管道只会增加无人读取的风险。
-            process.standardOutput = FileHandle.nullDevice
+        Task { [weak self] in
+            let outcome: Result<(status: Int32, stderrText: String), Error> = await Task.detached(priority: .userInitiated) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                process.arguments = ["reset", "ScreenCapture", bundleID]
+                let stderrPipe = Pipe()
+                process.standardError = stderrPipe
+                // 丢弃 stdout：tccutil 成功时无输出，保留管道只会增加无人读取的风险。
+                process.standardOutput = FileHandle.nullDevice
 
-            do {
-                try process.run()
-            } catch {
-                let reason = error.localizedDescription
-                await MainActor.run {
-                    self?.presentTCCResetFailure(reason: "无法启动系统重置工具：\(reason)")
+                do {
+                    try process.run()
+                } catch {
+                    return .failure(error)
                 }
-                return
-            }
 
-            process.waitUntilExit()
-            let status = process.terminationStatus
-            // 进程已退出，此处读取管道是安全的；tccutil 的输出很小，不会填满缓冲。
-            let stderrText = String(
-                data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
+                process.waitUntilExit()
+                let status = process.terminationStatus
+                // 进程已退出，此处读取管道是安全的；tccutil 的输出很小，不会填满缓冲。
+                let stderrText = String(
+                    data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+                    encoding: .utf8
+                ) ?? ""
+                return .success((status: status, stderrText: stderrText))
+            }.value
 
-            await MainActor.run {
-                self?.handleTCCResetOutcome(status: status, stderrText: stderrText)
+            guard let self else { return }
+            switch outcome {
+            case .failure(let error):
+                self.presentTCCResetFailure(reason: "无法启动系统重置工具：\(error.localizedDescription)")
+            case .success(let result):
+                self.handleTCCResetOutcome(status: result.status, stderrText: result.stderrText)
             }
         }
     }

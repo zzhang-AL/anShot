@@ -875,12 +875,13 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 data = nil
             }
 
-            self?.queue.async {
-                guard let self, let data, !data.isEmpty else {
+            guard let server = self else { return }
+            server.queue.async { [weak server] in
+                guard let server, let data, !data.isEmpty else {
                     client.sendHTTP(status: 500, reason: "Internal Server Error", contentType: "text/plain; charset=utf-8", body: Data("shortcut preparation failed".utf8))
                     return
                 }
-                let ticket = self.storePreparedShortcutTicket(data: data, filename: kind.filename)
+                let ticket = server.storePreparedShortcutTicket(data: data, filename: kind.filename)
                 client.sendJSON(status: 200, object: [
                     "ready": true,
                     "ticket": ticket,

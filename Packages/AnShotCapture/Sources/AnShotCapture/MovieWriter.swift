@@ -1108,16 +1108,15 @@ private final class PCMTrackResampler {
             return nil
         }
 
-        var provided = false
+        let oneShot = OneShotAudioPCMInput(buffer: inputPCM)
         var convertError: NSError?
         let status = converter.convert(to: outputPCM, error: &convertError) { _, outStatus in
-            if provided {
-                outStatus.pointee = .noDataNow
-                return nil
+            if let buffer = oneShot.takeOnce() {
+                outStatus.pointee = .haveData
+                return buffer
             }
-            provided = true
-            outStatus.pointee = .haveData
-            return inputPCM
+            outStatus.pointee = .noDataNow
+            return nil
         }
         guard status != .error, convertError == nil else {
             return nil
@@ -1178,5 +1177,21 @@ private final class PCMTrackResampler {
             return nil
         }
         return outSample
+    }
+}
+
+/// 供 `AVAudioConverter.convert(to:error:withInputFrom:)` 单次同步回调消费的音频缓冲盒。
+///
+/// 仅在当前线程同步重采样调用期内访问，封装为 `@unchecked Sendable` 以满足新版 SDK 的 `@Sendable` 回调签名。
+private final class OneShotAudioPCMInput: @unchecked Sendable {
+    private var buffer: AVAudioPCMBuffer?
+
+    init(buffer: AVAudioPCMBuffer) {
+        self.buffer = buffer
+    }
+
+    func takeOnce() -> AVAudioPCMBuffer? {
+        defer { buffer = nil }
+        return buffer
     }
 }
