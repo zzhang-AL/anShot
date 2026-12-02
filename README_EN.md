@@ -5,7 +5,7 @@
 <h1 align="center">anShot</h1>
 
 <p align="center">
-  <strong>Native macOS screenshot, scrolling capture, screen recording, OCR & translation, and AI automation tool</strong>
+  <strong>Native macOS screenshot, scrolling capture, Recording Studio, top-edge Shelf, encrypted multi-device sync, and AI automation suite</strong>
 </p>
 
 <p align="center">
@@ -13,132 +13,146 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/zzhang-AL/anShot/actions/workflows/ci.yml"><img src="https://github.com/zzhang-AL/anShot/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/zzhang-AL/anShot/releases"><img src="https://img.shields.io/github/v/release/zzhang-AL/anShot?label=Release&color=007AFF" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-13.0%2B-007AFF?logo=apple&logoColor=white" alt="macOS 13.0+">
-  <img src="https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white" alt="Swift 6.0">
-  <img src="https://img.shields.io/badge/Architecture-Universal%20(arm64%20%2B%20x86__64)-2EA44F" alt="Universal">
-  <img src="https://img.shields.io/badge/MCP-7%20Tools%20Ready-7C3AED" alt="MCP Ready">
+  <img src="https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white" alt="Swift 6">
+  <img src="https://img.shields.io/badge/Arch-Universal%20(arm64%20%2B%20x86__64)-2EA44F" alt="Universal">
+  <img src="https://img.shields.io/badge/Sync-macOS%20%C2%B7%20Android%20%C2%B7%20iOS-0EA5E9" alt="Multi-Device Sync">
+  <img src="https://img.shields.io/badge/MCP-7%20Tools-7C3AED" alt="MCP Ready">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="#-why-anshot">Overview</a> ·
-  <a href="#-key-features">Features</a> ·
+  <a href="#-highlights">Highlights</a> ·
+  <a href="#-feature-overview">Features</a> ·
+  <a href="#-end-to-end-encrypted-multi-device-sync">Multi-Device Sync</a> ·
   <a href="#-ai-agent-integration-mcp--cli--skill">MCP & CLI</a> ·
   <a href="#-download--installation">Install</a> ·
   <a href="#-keyboard-shortcuts">Shortcuts</a> ·
-  <a href="#-building-from-source--architecture">Build from Source</a>
+  <a href="#-building-from-source--releases">Build & Release</a>
 </p>
 
 ---
 
-## 💡 Why anShot
+## 💡 Highlights
 
-**anShot** is a lightweight macOS menu bar utility built natively with **Swift 6** and Apple's native frameworks (AppKit, ScreenCaptureKit, Apple Vision, and Apple Translation). It runs quietly without a Dock icon, uses only **~34 MB** resident memory at **0% idle CPU**, and launches in milliseconds.
+**anShot** is a lightweight, menu-bar-first macOS utility built natively with **Swift 6** and Apple frameworks (AppKit, ScreenCaptureKit, Metal CoreImage, Accelerate vDSP, Apple Vision, Apple Translation, and Network.framework). It runs quietly without a Dock icon, enforces zero-window idle discipline with inactive blur sleep and cache reclamation, and ships with `-Osize` + Full LTO binary optimization.
 
-- **All-in-One Capture Workflow**: Area and standalone window capture, 14 re-editable annotation tools, bidirectional & auto-scrolling capture, dual-track MP4/GIF recording, OCR and text/selection translation, pinned screenshots, and unified history.
-- **Built for AI Agents**: Ships with a spec-compliant **Model Context Protocol (MCP)** stdio server, a CLI wrapper, and a ready-to-use Agent Skill. Its resident **private Unix Socket background proxy** reuses `anShot.app`'s existing Screen Recording permission silently—zero focus stealing, zero Dock bounce, no separate host permissions—protected by a **4-layer security defense** against local abuse.
-- **Offline & Private by Default**: OCR, system-level translation, and scrolling-capture image registration run **100% locally** by default so pixels and text never leave your Mac. Optional cloud providers (OpenAI-compatible, Claude, Baidu PP-OCRv6) are available on demand with clear privacy indicators.
-- **Native Frosted-Glass Design & Fidelity-First Engineering**: Unified macOS **`NSVisualEffectView` native liquid glass + 12pt Apple continuous-curve (Squircle)** design language across every floating bar and HUD with automatic inactive-blur sleep when hidden; supports Light/Dark/System themes *(app UI is currently in Simplified Chinese; full English localization is planned)*; preserves native Retina DPI and transparent rounded window corners across PNG, JPEG, HEIC, pure-Swift lossless WebP, and MIT-licensed `oxipng` background PNG optimization.
+- **Complete Capture & Annotation Suite**: Zero-jitter frozen overlay, wheel-based layer snapping, standalone rounded window capture, live Apple $G^2$ continuous-curve rounded selection export, 14 re-editable annotation tools (including variable-width organic ink strokes and dual-mask optical spotlights), bidirectional scrolling capture, and a lightweight Image Studio for stitching and PDF merging.
+- **GPU-Accelerated Recording Studio**: Three-capsule floating liquid-glass setup island, 60fps capture with 60Hz cursor/click/keystroke telemetry, zero-phase Gaussian camera smoothing & auto-zoom, shared-session live camera PiP bubble, Accelerate vDSP spectral voice denoising & loudness leveling, plus live on-screen annotation and a presentation whiteboard.
+- **Notch-Integrated Top-Edge Shelf**: 120Hz ProMotion geometry-morphing shelf anchored seamlessly to the MacBook notch with hover anti-accidental trigger protection, three visual themes, privacy blacklist clipboard history, click-to-paste into the focused input, and automatic idle memory release.
+- **End-to-End Encrypted Multi-Device Sync**: Connects macOS, a native Android app, and Apple-signed iOS Shortcuts across four modes—**LAN Direct (zero setup)**, **Self-Hosted Server**, **LAN First + Self-Hosted Fallback**, and **LAN First + Tailscale Fallback**—protected end-to-end with HKDF-SHA256 + AES-256-GCM.
+- **Built for AI Agents**: Ships with a spec-compliant **MCP** stdio server, CLI wrapper, and companion Agent Skill. A resident `0600` Unix Domain Socket proxy reuses `anShot.app`'s Screen Recording grant silently with zero focus stealing and a **4-layer security architecture**.
+- **Offline & Private by Default**: OCR, system translation, scrolling registration, and voice DSP run **100% locally** by default; optional cloud engines (OpenAI-compatible, Claude, Baidu PP-OCRv6) remain opt-in with transparent indicators. *(Note: the desktop UI is currently in Simplified Chinese.)*
 
 ---
 
-## ✨ Key Features
+## ✨ Feature Overview
 
-### 📸 1. Precision Capture & Standalone Window Mode
-- **Zero-Jitter Silent Freeze**: Freezes the screen at native brightness on invocation with an immediate pixel loupe and color picker HUD (`C` to copy HEX, `⇧C` to copy RGB), plus a bottom-left static hint bar and expandable shortcut cheat sheet.
-- **Semantic Smart Snapping & Wheel Layer Cycling**: Highlights windows, semantic UI elements, and the menu bar (full bar or individual status items) as you hover, with anti-false-snap protection against maximized windows. **Scroll the mouse wheel** before dragging to cycle smoothly across *Element → Window → Full Screen*, or press `⌘A` to select the full display instantly.
-- **WYSIWYG Standalone Window Capture**: Press `Space` inside the overlay (or bind an optional direct shortcut in Settings) to switch to standalone window mode. Cycle through overlapping windows beneath the cursor with `Tab` / `⇧Tab`, preserve native transparent rounded corners, and toggle soft drop shadows on the fly (`⌥ + Click`).
-- **Apple Continuous-Curve Selection & Cross-Space Windows**: Selection borders, dimmed mask cutouts, and recording/scrollshot frames render with **12pt Apple $G^2$ continuous corners** (auto-matching MacBook display corner radii), crisp 1.75pt layered-halo borders (zero offscreen shadow overhead for silky 120Hz dragging), matching corner arcs, and floating midpoint grip capsules. Drag the continuous-curve dimension pill directly to pan; capture occluded or background windows without bringing them forward, or use **Choose Window…** / **Open Image…** to annotate local files.
+### 📸 1. Precision Capture, Standalone Windows & Modern Annotation
+- **Silent Frozen Overlay**: Captures at native brightness with a real-time pixel loupe and color HUD (`C` for HEX, `⇧C` for RGB). Scroll the mouse wheel before dragging to cycle *Element → Window → Full Screen*, or press `⌘A` for full display.
+- **WYSIWYG Standalone Windows**: Press `Space` for window mode, `Tab` / `⇧Tab` to cycle stacked windows underneath the cursor, and `⌥ + Click` to temporarily toggle soft drop shadows while preserving native transparent rounded corners—even for occluded windows.
+- **Live Continuous-Curve Rounded Selections**: Selection frames and exports support Apple $G^2$ continuous corner rounding with transparent edges.
+- **14 Re-Editable Annotation Tools**: Rectangle, Ellipse, Line, Arrow, Curved Arrow, Freehand Pen, Text, Area/Brush Redaction (Mosaic, 3-Pass Gaussian Blur, Solid Fill), Dual-Mask Optical Spotlight, Auto-Increment Numbering, Adaptive Highlighter, Engineering T-Ruler, and Optical Magnifier. Features a **single-stroke variable-width organic ink engine** with 45° hachure fills, a visual drag-and-drop toolbar customizer, and unlimited Undo/Redo.
 
-### ✏️ 2. "Draw-First, Edit-In-Place" Annotation System
-- **14 Vector & Redaction Tools**: Rectangle, Ellipse, Line, Arrow, Curved Arrow (quadratic Bézier), Freehand Pen, Text, Area/Brush Redaction (Pixel Mosaic, 3-Pass Gaussian Blur, Solid Fill), Spotlight (rounded dimmed focus), Auto-Increment Numbering, Multiply Highlighter, Measurement Ruler, and Magnifier.
-- **Seamless Re-Editing**: Newly drawn items auto-select with live handles—drag any just-drawn or existing annotation directly without switching back to the pointer tool (selected hollow rectangles/ellipses can be dragged from anywhere inside; once deselected, their interiors and unselected highlight/spotlight surfaces remain free for layered drawing, with `⌘/⌃ + Drag` to force-move underlying layers). You can also resize the capture selection handles from drawing tools, get auto-matched inspector panels when selecting a different annotation type, scroll the wheel to adjust parameters, and nudge cleanly with coalesced undo steps.
-- **Customizable & Safe**: Toggle between clean vector and Sketchy hand-drawn styles, hide unused toolbar slots while keeping their shortcuts active, guard against accidental `Esc` dismissal when annotations exist, and enjoy unlimited Undo/Redo (`⌘Z` / `⇧⌘Z`).
+### 🎬 2. Recording Studio, Quick Capture & Live Presentation Tools
+- **Floating Three-Capsule Setup Island**: Replaces legacy checkboxes with a 5-tile icon toggle bar (Microphone / System Audio / Live Camera Bubble / Click Ripples / Keystroke Overlay) and one-click actions for **Record GIF**, **Record Video**, and **Studio Mode**.
+- **Live Floating Camera Bubble**: Shares a single `AVCaptureSession` seamlessly from setup through recording (zero flicker, green indicator turns off immediately when closed), with circle/rounded-rect shapes, magnetic canvas corners, wheel resize, cursor auto-dodge, and `⌃⌥C` presenter spotlight mode.
+- **Metal CoreImage GPU Recording Studio**:
+  - **Physical Camera & Cursor Polish**: 60Hz telemetry powers zero-phase symmetric Gaussian smoothing, dead-zone stabilization, and click-clustered auto-zoom (plus manual fixed-point locking), paired with crisp vector cursors, layered optical click ripples, and multi-keycap liquid-glass keystroke badges (filtering normal typing noise and password fields automatically).
+  - **Canvas Styling & Multi-Track Timeline**: 8 curated soft-gradient wallpapers plus custom/desktop wallpaper blur, 5 aspect ratios (Original / 16:9 / 9:16 / 1:1 / 4:3), and a multi-track timeline supporting trim, cut segments, localized speed-ups, zoom spans, and presenter spotlight spans.
+  - **Broadcast-Grade Voice Processing**: Apple Accelerate vDSP 512-point STFT Wiener spectral denoising and full-clip pre-scanned constant loudness leveling (100% consistent between live preview and export, purifying only the microphone track while keeping system audio untouched).
+  - **Fast Hardware Export & Project Library**: Hardware H.264 / HEVC, streaming GIF, pure-Swift animated WebP & APNG export, plus a centralized project library for reopening recordings or importing external videos.
+- **Live Recording Annotations & Whiteboard**: Annotate directly during recording with a 60fps fading halo laser pointer, press backtick (`` ` ``) for instant click-through, or launch a 4-background presentation whiteboard.
 
-### 📜 3. Custom Scrolling Capture Engine
-- **In-House Registration Core**: Powered by a lightweight weighted registration algorithm (column weights × row motion × texture) with rival-hypothesis separation, supporting **bidirectional scrolling** and continuous stream stitching.
-- **Auto-Scroll & Smart Cleanup**: Optional **smooth auto-scrolling** with configurable speeds (yields gracefully to manual wheel input and stops automatically at the bottom). Automatically filters sticky headers/footers and fixed sidebars, includes first-frame fallback, and supports **step-by-step Undo (`⌘Z`)**.
-- **Uninterrupted Frosted-Glass Controls**: Features a compact **42pt native frosted-glass control bar** (12pt continuous corners + 6-dot drag handle), a standalone frosted live preview card, and session-scoped hotkeys so `Enter`/`Esc` are never swallowed by browsers or chat apps. Completed captures open in a dedicated result window with consolidated session/frame warning diagnostics to copy, save, pin, or annotate without aspect-ratio distortion.
-
-### 🎥 4. Screen Recording & High-Quality GIF
-- **Flexible Targets**: Record a custom region, full screen, or **dynamically track a moving target window**.
-- **Synchronized Dual Audio Tracks**: Captures system audio and microphone input on separate tracks with silence padding and a single clock baseline for tight A/V sync.
-- **GIF-Specific Safeguards**: Set duration limits (15s / 30s / 60s) and resolution scaling before recording, monitor live countdown and export progress, and retain temporary source footage automatically if transcoding fails.
-
-### 🔍 5. OCR, QR/Barcode Scanning & Multi-Engine Translation
-- **Versatile OCR**: Built on Apple Vision with cold-start optimization and three-tier compute fallback. Supports **chunked OCR for ultra-long images**, **QR & barcode detection**, optional soft line-break merging, and direct recognition from the clipboard or local image files.
-- **Independent Floating Cards**: Modern resizable OCR and translation cards float freely outside the capture overlay. Supports **Capture & Translate**, **Selection Translate** (via an optional shortcut or floating translate button), and one-click pinning of results.
-- **Local by Default + Optional Cloud Providers**:
+### 📜 3. Scrolling Capture, In-Place OCR/Translation & Image Studio
+- **Bidirectional Scrolling Capture**: In-house multi-feature registration with rival-hypothesis separation, optional smooth auto-scrolling (yields to manual wheel input and auto-stops at the bottom), sticky header/footer & fixed sidebar cleanup, and segment undo (`⌘Z`).
+- **In-Place OCR & Overlay Translation**: Offline Apple Vision recognition (chunked ultra-long image OCR + QR/barcode scanning) lets you highlight and copy text directly on top of the screenshot. Translation mode samples local background rings to render translated text back in place with instant original comparison, plus global selection translation:
 
 | Capability | Default On-Device Engine (Zero Data Sent) | Optional Cloud Engines (BYO API Key / Endpoint) |
-|---|---|---|
-| **OCR** | Apple Vision (precise line bounding boxes) | OpenAI-compatible Vision, Anthropic Claude, Baidu PP-OCRv6 (with precise line boxes) |
+| :--- | :--- | :--- |
+| **OCR** | Apple Vision (line-level bounding boxes) | OpenAI-compatible Vision, Anthropic Claude, Baidu PP-OCRv6 |
 | **Translation** | Apple Translation (macOS 15.0+) | OpenAI-compatible, Anthropic Claude (works on macOS 13/14 too) |
 
-### 📌 6. Pinned Screenshots (Pin) & Unified History
-- **Floating Pins**: Pin screenshots, OCR outputs, or clipboard images above all windows. Supports in-place re-annotation, wheel zoom, opacity adjustment, click-through mode, optional borders, and configurable pin limits.
-- **Unified History**: Automatically catalogs screenshots, scrolling captures, and recordings with search, type filtering, favorites, Quick Look (`Space`), re-editing, and Reveal in Finder. Copied and pinned images are cached so they remain recoverable even after the clipboard is overwritten.
+- **Lightweight Image Studio**: Dedicated preview canvas and filmstrip for stitching multiple screenshots into one long image or merging them into a native PDF.
 
-### 🎨 7. High-Fidelity Export, Modern Settings & Diagnostics
-- **Multi-Format Export**: Export as **PNG**, **JPEG**, **HEIC**, or **pure-Swift lossless WebP** (automatically falls back to PNG if dimensions exceed WebP's `16384px` spec limit), embedding native Retina DPI metadata (144 DPI on 2x displays) across formats.
-- **MIT Lossless PNG Background Optimization**: Writes standard PNGs with zero latency on the main path, then asynchronously runs MIT-licensed `oxipng` in the background, verifies `pHYs` DPI preservation, and atomically replaces the file (silently skipped if `oxipng` is absent).
-- **Unified Frosted-Glass Chrome & Modern Settings**: Annotation toolbar and arrowed inspector popovers, pixel loupe, color picker, scrollshot/recording bars, selection translate pill, toasts, and pin overlays all share one native `NSVisualEffectView` design token system with automatic inactive blur sleep when hidden. Settings organizes 8 sections (*General*, *Capture & Annotate*, *Shortcuts*, *Save & Export*, *Pinned*, *OCR*, *Translation*, *About*) with cross-section search, silent default save directory support, and lazy TIFF pasteboard encoding.
-- **Verified Auto-Updates & Crash Logs**: Quietly checks GitHub Releases and verifies SHA256, `codesign`, Bundle ID, and version before replacing the app; includes built-in Crash Log and Scrolling Capture Log viewers.
+### 🧲 4. Notch-Integrated Top-Edge Shelf, Pins & Unified Settings
+- **Top-Edge Shelf**: Auto-detects the physical MacBook notch with 120Hz ProMotion geometry morphing, optional anti-accidental hover protection (with `⌥`/`⌘`/`⌃`/`⇧` modifier wake), three visual themes (*Liquid Glass*, *Warm Linen*, *Obsidian*), clipboard history with privacy app blacklists, click-to-paste into the focused input, custom groups/pins/favorites, and 15-second idle thumbnail cache release.
+- **Pinned Screenshots & Unified History**: Float screenshots, OCR outputs, or clipboard items above all windows with in-place re-annotation, zoom, opacity, click-through, and a searchable unified history archive.
+- **High-Fidelity Export & 11-Section Settings**: Native Retina DPI preservation across PNG, JPEG, HEIC, and pure-Swift lossless WebP, optional background MIT `oxipng` lossless compression, a dual-column liquid-glass menu bar panel, and an 11-section searchable Settings window (*General*, *Notifications*, *Capture & Annotate*, *Shortcuts*, *Save & Export*, *Pinned*, *Shelf*, *Multi-Device Sync*, *OCR*, *Translation*, *About*).
+
+---
+
+## 🔄 End-to-End Encrypted Multi-Device Sync
+
+anShot syncs clipboard items, text, and images in real time across **macOS**, a **native Android app**, and **iOS Shortcuts**. All encryption keys are derived locally from your shared passphrase (HKDF-SHA256 + AES-256-GCM)—neither the passphrase nor plaintext ever leaves your devices.
+
+### Four Connection Modes
+
+| Mode | Best For | Key Benefits |
+| :--- | :--- | :--- |
+| **LAN Direct (Zero Setup)** | Same Wi-Fi network | Built-in native macOS relay, 1-second QR pairing, zero open ports when disabled |
+| **Self-Hosted Server** | Cross-network / 5G / remote work | Single ~6 MB Go binary (~12 MB idle RAM), automatic HTTPS/WSS & optional access key |
+| **LAN First + Self-Hosted Fallback** | Seamless home-to-mobile transitions | Dual-active bridge: millisecond LAN at home, automatic failover to self-hosted on 5G |
+| **LAN First + Tailscale Fallback** | Private mesh VPN setups | Millisecond LAN locally with automatic encrypted Tailscale interface / MagicDNS fallback |
+
+### Clients & One-Line Self-Hosting
+- **Android Native App** (Kotlin + Material 3): Download `anShot-Sync-Android.apk` from [GitHub Releases](https://github.com/zzhang-AL/anShot/releases/latest), scan the QR code to pair, and enjoy background sync, optional Accessibility-assisted auto-copy, Quick Settings tile, and Android Share sheet upload (see [mobile/android/README.md](mobile/android/README.md)).
+- **iPhone / iPad**: Scan the QR code to open `/pair` and import the Apple-signed native iOS Shortcut with smart routing for images, Safari URLs, and plain text.
+- **Self-Hosted Linux VPS / NAS** (full reference in [sync-server/README.md](sync-server/README.md)):
+
+```bash
+# One-line setup (auto-detects Docker/Go and prints a generated access key)
+curl -fsSL https://raw.githubusercontent.com/zzhang-AL/anShot/main/sync-server/install.sh | bash
+
+# Public domain with automatic free HTTPS / WSS via Caddy
+DOMAIN=sync.example.com curl -fsSL https://raw.githubusercontent.com/zzhang-AL/anShot/main/sync-server/install.sh | bash
+
+# Or single-line Docker (multi-arch linux/amd64 & linux/arm64)
+docker run -d --name anshot-sync-server --restart unless-stopped \
+  -p 8787:8787 -v anshot-sync-data:/data \
+  ghcr.io/zzhang-al/anshot-sync-server:latest
+```
 
 ---
 
 ## 🤖 AI Agent Integration: MCP · CLI · Skill
 
-anShot lets AI coding assistants actually **see** your macOS UI instead of guessing layout details.
+Give AI coding assistants real visual feedback of your macOS desktop instead of guessing layouts.
 
-### 🌟 Silent Background Unix Socket Proxy & Permission Reuse
-On macOS, terminals and AI hosts calling screen capture APIs directly are blocked by TCC unless each host is separately authorized. **The resident `anShot.app` exposes a private `0600` Unix Domain Socket proxy** so MCP and CLI requests complete window enumeration (~30 ms) and full-screen capture (~250 ms) directly in the background:
-- **Zero Interruption**: No secondary app launch, no focus stealing, no Dock bounce—your active workflow is never disturbed;
-- **Single Authorization**: Terminal, Cursor, Claude Code, Windsurf, Magpie, and scripts reuse `anShot.app`'s permission without separate TCC grants (automatically falling back to an isolated background child instance if `anShot.app` is not running).
-
-### 🔒 4-Layer Security Defense for Automation
-Because the resident app holds Screen Recording and Accessibility permissions, four independent security layers protect against local misuse:
-1. **Kernel-Level Code-Signature Verification**: Every incoming Socket connection is verified via macOS `LOCAL_PEERTOKEN` (`audit_token_t`) and the `Security` framework against `anShot.app`'s own code signature, immediately rejecting external Python, Node, `curl`, or differently signed processes.
-2. **Master Kill Switch + Constant-Time Access Token (`ANSHOT_MCP_TOKEN`)**: Toggle automation on or off anytime in **Settings → General → MCP & Automation Security** (disabling immediately stops and unlinks the socket). Enable **Require Access Token** to enforce a 256-bit random token checked in constant time, with one-click token copy, ready-to-paste MCP JSON export, and token rotation.
-3. **IPC Transfer Path Sandbox**: Cross-process transfer output paths are strictly confined to a user-owned `0700` `anshot-ipc-*` temporary directory, blocking `..` traversal, symlinks, and overwriting existing files (`O_NOFOLLOW`).
-4. **Sensitive Window Privacy Shield (Enabled by Default)**: Blocks automated single-window capture, AX inspection, and recording of password managers and privacy apps (1Password, Bitwarden, KeePassXC, Apple Passwords, Keychain Access, System Settings, etc.), while full-screen/region automation captures exclude those windows at the WindowServer layer via `SCContentFilter` (never affecting manual GUI captures).
+### Silent Unix Socket Proxy & 4-Layer Security
+The resident `anShot.app` hosts a private `0600` Unix Domain Socket proxy so MCP and CLI calls reuse `anShot.app`'s Screen Recording grant with zero focus stealing, no Dock bounce, and no separate TCC prompts for Cursor, Claude Code, or Terminal (with automatic background fallback if the app is not running):
+1. **Kernel Code-Signature Verification**: Uses `LOCAL_PEERTOKEN` (`audit_token_t`) and Apple's `Security` framework to reject any peer process not signed identically to `anShot.app`.
+2. **Master Kill Switch + Constant-Time Token (`ANSHOT_MCP_TOKEN`)**: Toggle automation anytime in **Settings → General**, optionally enforce a 256-bit random token, and copy ready-to-paste MCP JSON in one click.
+3. **IPC Transfer Path Sandbox**: Restricts cross-process transfer outputs to a user-owned `0700` temp directory with traversal, symlink, and overwrite protection (`O_NOFOLLOW`).
+4. **Sensitive Window Privacy Shield**: Automatically blocks automated capture, AX inspection, and recording of password managers, Keychain, and System Settings, excluding them at the WindowServer layer during full-screen automation captures.
 
 ### 1. Command-Line Interface (CLI)
-Symlink `tools/anshot` into your `PATH` (it automatically prefers your local build output and falls back to `/Applications/anShot.app`):
 
 ```bash
 mkdir -p ~/.local/bin
 ln -sfn "<path-to-anShot>/tools/anshot" ~/.local/bin/anshot
-```
 
-Common commands (`stdout` always returns structured JSON; existing files are never overwritten):
-
-```bash
-# Inspect displays, desktop spaces, and windows
+# Inspect displays, Spaces, and windows
 anshot list-displays
 anshot list-desktops
 anshot list-windows
 
-# Capture an app, window, region, or full screen (works even on occluded windows)
+# Capture an app, window (even occluded), region, or full screen
 anshot capture --app "Safari" --out /tmp/safari.png
 anshot capture --window 1234 --coordinate-grid --out /tmp/window.png
 anshot capture --region 0,0,800,600 --format jpeg --quality 82 --out /tmp/region.jpg
-anshot capture --max-size 0 --out /tmp/full-native.png
 
-# Offline OCR from screen or local image
+# Offline OCR, Accessibility UI tree inspection, and bounded recording (1...15s)
 anshot ocr --app "Safari"
-anshot ocr --image /tmp/screen.png --lang zh-Hans,en-US
-
-# Inspect the Accessibility (AX) UI hierarchy of an app or window
 anshot elements --app "Safari" --max-depth 4
-
-# Bounded screen recording (1...15 seconds) to GIF or MP4
 anshot record --app "Safari" --duration 4 --format gif --out /tmp/demo.gif
 ```
 
-### 2. MCP Server Setup (Cursor / Claude Desktop / Claude Code / Windsurf)
+### 2. MCP Server Setup (Cursor / Claude Code / Claude Desktop / Windsurf)
 
-**Installed App (Recommended; include the `env` block if **Require Access Token** is enabled in Settings, or use **Copy MCP Config** in Settings)**:
+Copy the pre-filled configuration directly from **Settings → General**, or configure manually:
 
 ```json
 {
@@ -147,21 +161,8 @@ anshot record --app "Safari" --duration 4 --format gif --out /tmp/demo.gif
       "command": "/Applications/anShot.app/Contents/MacOS/anShot",
       "args": ["--mcp"],
       "env": {
-        "ANSHOT_MCP_TOKEN": "optional: paste token from anShot Settings"
+        "ANSHOT_MCP_TOKEN": "optional: paste token if token guard is enabled"
       }
-    }
-  }
-}
-```
-
-**Local Source Build** (uses the wrapper script—note `"mcp"` without dashes—or run `tools/anshot path` to get the binary path):
-
-```json
-{
-  "mcpServers": {
-    "anshot": {
-      "command": "<path-to-anShot>/tools/anshot",
-      "args": ["mcp"]
     }
   }
 }
@@ -170,35 +171,41 @@ anshot record --app "Safari" --duration 4 --format gif --out /tmp/demo.gif
 #### 7 Built-in MCP Tools
 
 | Tool | Description |
-|---|---|
-| `list_displays` | Lists all displays with ID, logical size, physical pixel size, scale factor, and global origin |
-| `list_desktops` | Lists macOS Spaces / full-screen desktops per display (`id`, `displayID`, `isCurrent`) |
-| `list_windows` | Lists windows across spaces sorted by on-screen priority and area (`id`, `appName`, `title`, `frame`, `spaceIDs`) |
-| `capture_screenshot` | Captures a window, app, region, or display. Supports `format` (`png`/`jpeg`), `quality`, `coordinate_grid` rulers, and `include_image: false` silent disk-only mode (with `save_path` to avoid base64 token overhead). Defaults to `max_size=1568` (`0` for native resolution) and auto-falls back to JPEG (`quality=82`) when an unconstrained PNG exceeds `3.5 MiB` |
-| `ocr_screenshot` | Runs offline OCR on a screen target or local image file, returning full text and line-level pixel bounding boxes |
-| `inspect_window_elements` | Traverses the Accessibility (AX) element tree of a target window or app (role, title, logical frame) |
-| `record_screen` | Records a bounded clip (`1...15` seconds) of a screen/region/window to GIF or MP4 for verifying animations and UI transitions |
+| :--- | :--- |
+| `list_displays` | Lists all displays with ID, logical & physical resolution, scale factor, and global origin |
+| `list_desktops` | Lists macOS Spaces / full-screen desktops per display and active state |
+| `list_windows` | Lists windows across Spaces sorted by on-screen priority and area |
+| `capture_screenshot` | Captures a window, app, region, or display with `format`, `quality`, `coordinate_grid`, and disk-only `include_image: false` mode |
+| `ocr_screenshot` | Runs offline OCR on a screen target or local image and returns text with line bounding boxes |
+| `inspect_window_elements` | Inspects the Accessibility (AX) element tree of a target window or app |
+| `record_screen` | Records a bounded clip (`1...15` seconds) to GIF or MP4 for verifying UI motion |
 
 ### 3. Install the Companion Agent Skill
-The repository includes a ready-to-use Agent Skill in `skills/anshot-screenshot/`. Install it globally to `~/.agents/skills/` (and auto-link into existing `~/.claude/skills` and `~/.codex/skills` directories):
 
 ```bash
 ./tools/install-skill.sh
 ```
 
+Installs [skills/anshot-screenshot/SKILL.md](skills/anshot-screenshot/SKILL.md) to `~/.agents/skills/` and links it into existing Claude / Codex skill directories.
+
 ---
 
 ## 🚀 Download & Installation
 
-### Prebuilt DMG
-1. Download the latest `.dmg` release (e.g. `anShot-1.1.0.dmg`) from [GitHub Releases](https://github.com/zzhang-AL/anShot/releases).
-2. Open the DMG and drag `anShot.app` into `Applications`.
-3. Launch anShot and look for the camera icon 📸 in the top-right menu bar.
+Download prebuilt assets from **[GitHub Releases](https://github.com/zzhang-AL/anShot/releases/latest)**:
+
+| Platform / Component | Asset Name | Notes |
+| :--- | :--- | :--- |
+| **macOS (Recommended)** | `anShot-<version>.dmg` | Universal binary (Apple Silicon & Intel); drag into `Applications` |
+| **macOS (Archive)** | `anShot-<version>.zip` | `ditto` archive preserving bundle metadata & signatures |
+| **Android Sync App** | `anShot-Sync-Android.apk` | Native Kotlin + Material 3 client for QR pairing |
+| **Linux Sync Server** | `anshot-sync-server-linux-amd64` / `arm64` | Static zero-dependency binaries (multi-arch GHCR image also published) |
+| **Checksums** | `SHA256SUMS` | SHA-256 verification manifest for all release artifacts |
 
 > [!NOTE]
-> **First-Launch Gatekeeper Notice**  
-> Release builds are currently self-signed and not Apple-notarized. If macOS reports an unidentified developer or damaged app on first launch:
-> - Open **System Settings → Privacy & Security** and click **Open Anyway** near the bottom; or
+> **macOS First-Launch Gatekeeper Notice**  
+> Open-source builds are not Apple-notarized. If macOS blocks the first launch:
+> - Open **System Settings → Privacy & Security** and click **Open Anyway**; or
 > - Run in Terminal:
 >   ```bash
 >   xattr -dr com.apple.quarantine /Applications/anShot.app
@@ -207,10 +214,12 @@ The repository includes a ready-to-use Agent Skill in `skills/anshot-screenshot/
 ### Permissions
 
 | Permission | Requirement | Purpose |
-|---|---|---|
-| **Screen Recording** | Required | Screenshots, standalone window capture, scrolling capture, screen recording, and automation |
+| :--- | :--- | :--- |
+| **Screen Recording** | Required | Screenshots, standalone windows, scrolling capture, Recording Studio, and automation |
 | **Microphone** | Optional | Voiceover recording during screen capture |
-| **Accessibility** | Optional | UI element snapping, scrolling auto-scroll, selection translation, and AX tree inspection |
+| **Camera** | Optional | Live floating camera PiP bubble during recording |
+| **Accessibility** | Optional | UI element snapping, auto-scrolling capture, selection translate, and AX inspection |
+| **Local Network** | Optional | Zero-setup LAN multi-device encrypted sync |
 
 ---
 
@@ -218,109 +227,98 @@ The repository includes a ready-to-use Agent Skill in `skills/anshot-screenshot/
 
 ### Global Shortcuts (Fresh Install Defaults)
 
-| Shortcut | Action | Description |
-|---|---|---|
-| `⌃ ⇧ A` | **Capture Area / Window** | Opens the silent-freeze overlay to drag a region, snap to an element, or press `Space` for standalone windows |
-| `⌃ ⇧ S` | **Scrolling Capture** | Select a scrollable viewport and stitch manually or via auto-scroll |
-| `⌃ ⇧ O` | **Offline OCR** | Select a region to extract text and QR/barcodes into a floating card |
-| *Unbound by default* | **Standalone Window / Record Screen / Toggle Pins / Capture & Translate / Selection Translate** | Always accessible from the menu bar, or bind custom shortcuts on demand in **Settings → Shortcuts** |
+| Shortcut | Action | Notes |
+| :--- | :--- | :--- |
+| `⌃ ⇧ A` | **Capture Area / Window** | Opens silent-freeze overlay; drag, snap, or press `Space` for standalone windows |
+| `⌃ ⇧ S` | **Scrolling Capture** | Select scrollable area for manual or auto-scrolling stitch |
+| `⌃ ⇧ O` | **Offline OCR** | Select region for in-place text selection and QR/barcode extraction |
+| *Custom* | **Window / Record / Pins / Shelf / Translate** | Available from the menu bar panel or bindable in **Settings → Shortcuts** (`F1`–`F20` supported) |
 
-> [!TIP]
-> - Fresh installs (Schema v3) enable only 3 low-conflict core shortcuts (`⌃⇧A` / `⌃⇧S` / `⌃⇧O`) to avoid collisions with macOS Mission Control (`⌃1`–`⌃4`) and terminal/Emacs editing keys (`⌃A/⌃D/⌃F/⌃R`). Users upgrading from earlier versions (v1 / v2) automatically keep their existing bindings.
-> - Every shortcut can be customized, cleared/unbound, or reset in **Settings → Shortcuts**, including single-key **`F1`–`F20`** bindings.
-
-### Overlay Shortcuts
+### Overlay & Recording Shortcuts
 
 | Shortcut | Action |
-|---|---|
-| `Space` | Toggle between Area and Standalone Window mode (before selecting); `Space + Drag` pans the selection |
-| `Mouse Wheel` / `⌘ A` | Scroll wheel before dragging to cycle *Element → Window → Full Screen*; press `⌘ A` to select the full display |
-| `Tab` / `⇧ Tab` | Cycle through stacked windows beneath the cursor in window mode |
-| `⌥ + Click` | Temporarily invert window drop-shadow setting during standalone window capture |
+| :--- | :--- |
+| `Space` | Toggle Area / Standalone Window mode (before dragging); `Space + Drag` pans selection |
+| `Mouse Wheel` / `⌘ A` | Cycle *Element → Window → Full Screen*; `⌘ A` selects the entire display |
+| `Tab` / `⇧ Tab` | Cycle stacked windows beneath the cursor in standalone window mode |
+| `⌥ + Click` | Temporarily toggle window drop shadow during standalone window capture |
 | `C` / `⇧ C` | Copy `HEX` / `RGB` color under the loupe crosshair |
-| `Enter` / `⌘ C` | Copy to clipboard and finish (double-clicking empty space inside selection also copies) |
-| `⌘ S` / `⌘ P` | Save to file / Pin to screen |
+| `Enter` / `⌘ C` / `⌘ S` / `⌘ P` | Copy & finish / Save to file / Pin to screen |
 | `⌘ Z` / `⇧ ⌘ Z` / `⌘ D` | Undo / Redo / Duplicate selected annotation |
-| `Arrow Keys` / `⌥ + Arrows` | Nudge selection or annotation by 1px (`⇧` = 10px); `⌥ + Arrows` resizes selection by 1px (`⇧` = 5px) |
-| `Esc` | Cancel session (prompts for confirmation when annotations are present) |
+| `` ` `` (Backtick) / `⌃ ⌥ C` | Toggle click-through during live annotation / Toggle camera presenter spotlight |
+| `Esc` | Exit session (confirms before discarding active annotations) |
 
 ---
 
-## 🛠️ Building from Source & Architecture
+## 🛠️ Building from Source & Releases
 
-anShot uses **XcodeGen + modular local Swift Packages**, with `project.yml` as the single source of truth and strict acyclic module boundaries.
+anShot uses **XcodeGen + modular local Swift Packages** in a multi-platform repository, with [project.yml](project.yml) as the single source of truth for the macOS app:
 
 ```text
 anShot/
-├── App/                          # App entry point, Info.plist, entitlements & icons
-├── Packages/                     # Modular local Swift Packages
-│   ├── AnShotCore/               # Pure core (no AppKit/SwiftUI): geometry, renderer, stitcher, history, contracts
-│   ├── AnShotCapture/            # Capture & encoding: ScreenCaptureKit, Vision OCR, translation, GIF/WebP/oxipng
-│   ├── AnShotUI/                 # UI layer: overlay, annotation bar, scrollshot/recording UI, OCR/translation cards, settings
-│   └── AnShotAutomation/         # Automation layer: MCP stdio server, CLI parser, permission-reusing IPC & AX inspector
-├── skills/anshot-screenshot/     # Companion Agent Skill definition
-├── tools/                        # Dev signing, release packaging, CLI wrapper & skill installer scripts
-├── docs/                         # Architecture plans, data contracts, task trackers & changelogs
-└── project.yml                   # XcodeGen project specification (single source of truth)
+├── App/                          # macOS app entry point, Info.plist, entitlements & icons
+├── Packages/                     # Acyclic local Swift Packages
+│   ├── AnShotCore/               # Pure core: geometry, annotation/ink renderer, stitcher, camera & history models
+│   ├── AnShotCapture/            # Capture & media: ScreenCaptureKit, GPU studio renderer, vDSP audio, Vision OCR/translation
+│   ├── AnShotUI/                 # UI layer: overlay, Recording Studio, top-edge Shelf, Image Studio, sync, 11-page Settings
+│   └── AnShotAutomation/         # Automation: MCP stdio server, CLI, secure IPC proxy & AX inspector
+├── mobile/android/               # Native Android sync app (Kotlin + Material 3)
+├── sync-server/                  # Zero-dependency Go encrypted sync relay, pairing page & one-line installer
+├── skills/anshot-screenshot/     # Companion Agent Skill specification
+├── tools/                        # Local signing cert, release packager, CLI wrapper & skill installer
+├── .github/workflows/            # Multi-platform CI gate, unified Release workflow & GHCR Docker publisher
+└── project.yml                   # XcodeGen project definition (single source of truth)
 ```
 
-### 1. Prerequisites
-- macOS 13.0 or later
-- Xcode 16.0 or later (Swift 6.0 toolchain)
-- Install XcodeGen:
-  ```bash
-  brew install xcodegen
-  ```
-- Create the local self-signed development certificate `"anShot Dev"` (keeps your macOS Screen Recording TCC permission intact across rebuilds):
-  ```bash
-  ./tools/setup-dev-cert.sh
-  ```
-  *To test compilation without signing, pass `CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""` to `xcodebuild`.*
+### 1. macOS Prerequisites & Build
+- **Requirements**: macOS 13.0+, Xcode 26+ (Swift 6.2+ toolchain)
+- Install XcodeGen and create the local self-signed development certificate (keeps macOS TCC permissions stable across rebuilds):
 
-### 2. Generate & Build
 ```bash
-git clone https://github.com/zzhang-AL/anShot.git
-cd anShot
+brew install xcodegen
+./tools/setup-dev-cert.sh
 xcodegen generate
 open anShot.xcodeproj
 ```
 
-### 3. Run the Test Suite
-All four local Swift packages include **810+ automated unit tests**:
+### 2. Run Automated Tests
 
 ```bash
+# macOS Swift Package test suites
 for pkg in AnShotCore AnShotCapture AnShotAutomation; do
   swift test --package-path "Packages/${pkg}"
 done
-# Run AnShotUI serially to avoid MainActor timer contention
 swift test --package-path Packages/AnShotUI --no-parallel
+
+# Go sync server tests
+(cd sync-server && go test -v -race ./...)
+
+# Android client unit tests
+(cd mobile/android && ./gradlew testDebugUnitTest)
 ```
 
-### 4. Release Packaging
-Run the release script (includes the unit-test gate, Universal `arm64 + x86_64` Release build, code signature & version verification) to generate `anShot-<version>.dmg`, `anShot-<version>.zip`, and `SHA256SUMS` under `dist/`:
-
-```bash
-./tools/make-release.sh
-```
-
-> To bundle MIT-licensed `oxipng` inside `Contents/Helpers/oxipng`, place the binary at `App/Helpers/oxipng` or run `OXIPNG_BIN=/path/to/oxipng ./tools/make-release.sh`.
-
-### 📚 Design Docs
-For detailed module contracts, algorithms, and milestone logs, see [docs/README.md](docs/README.md).
+### 3. Local Packaging & Automated GitHub Releases
+- **Local macOS DMG & ZIP build** (supports `--arch universal|arm64|x86_64` and `--signing identity|adhoc`):
+  ```bash
+  ./tools/make-release.sh
+  ```
+- **Automated Release Pipeline**:
+  - Push a version tag (e.g., `git tag v1.1.0 && git push origin v1.1.0`) or manually trigger the **`Release`** workflow in GitHub Actions.
+  - The pipeline builds and publishes macOS Universal `.dmg`/`.zip`, `anShot-Sync-Android.apk`, static Linux `amd64`/`arm64` sync-server binaries, GHCR multi-arch Docker images, and a unified `SHA256SUMS` manifest to GitHub Releases.
+  - Optional certificate signing in CI is supported via repository secrets (`MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`); when unset, CI automatically packages with verified Ad-hoc signing.
 
 ---
 
 ## 🤝 Contributing
 
-Issues and Pull Requests are welcome!
+Contributions via Issues and Pull Requests are welcome:
 
 1. Fork the repository and create a branch: `git checkout -b feat/your-feature`
-2. Implement your changes and ensure all four Swift package test suites pass
-3. Commit using Conventional Commits: `git commit -m 'feat: add awesome feature'`
-4. Push your branch and open a Pull Request
+2. Ensure all affected test suites (Swift / Go / Kotlin) pass with zero compiler warnings
+3. Commit using Conventional Commits and open a Pull Request
 
 ---
 
 ## 📄 License
 
-Released under the **[MIT License](LICENSE)** (strictly MIT-compatible dependencies throughout—no GPL dependencies). Free for both personal and commercial use.
+Released under the **[MIT License](LICENSE)** (strictly MIT-compatible dependencies throughout). Free for personal and commercial use.
