@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 圆角午夜蓝光学底板 -->
+    <path
+        android:fillColor="#141D31"
+        android:pathData="M26,0 H82 A26,26 0 0 1 108,26 V82 A26,26 0 0 1 82,108 H26 A26,26 0 0 1 0,82 V26 A26,26 0 0 1 26,0 Z" />
+    <!-- 四枚圆润取景角标 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M24,44.5 V35 A11,11 0 0 1 35,24 H44.5" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M63.5,24 H73 A11,11 0 0 1 84,35 V44.5" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M84,63.5 V73 A11,11 0 0 1 73,84 H63.5" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M44.5,84 H35 A11,11 0 0 1 24,73 V63.5" />
+    <!-- 居中天青快门星芒 -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,37.5 C54,49.5 58.5,54 70.5,54 C58.5,54 54,58.5 54,70.5 C54,58.5 49.5,54 37.5,54 C49.5,54 54,49.5 54,37.5 Z" />
+</vector>

@@ -1,0 +1,2794 @@
+//
+//  ShelfSyncService.swift
+//  AnShotUI
+//
+//  暂存坞多端实时加密同步引擎（macOS ↔ iOS / Android 自部署中继）。
+//
+//  ── 设计原则 ─────────────────────────────────────────────────
+//
+//  1. 零第三方依赖：原生 CryptoKit（HKDF-SHA256 + AES-256-GCM）+
+//     URLSessionWebSocketTask + CoreImage（CIQRCodeGenerator）。
+//  2. 毫秒级低延迟：单一 WebSocket 长连接实时收发，断线指数退避自动重连并
+//     按单调递增 seq 增量追平；支持监听系统唤醒立即恢复。
+//  3. 极低后台内存：
+//     - 未启用或关闭时 0 连接、0 Timer、0 URLSession、0 缓冲；
+//     - URLSessionConfiguration.ephemeral + urlCache = nil，杜绝大图片常驻内存缓存；
+//     - 图片不塞进 JSON，后台按需降采样压缩后加密为独立 Blob 流式上传/下载落盘，
+//       完成后立即释放临时 Data，主线程永不持有大图字节。
+//  4. 端到端加密（E2EE）与跨端 100% 字节互通：
+//     与 sync-server/web/crypto.js 共享同一套 HKDF-SHA256 盐值与 info，
+//     密文格式统一为 Base64(nonce12 || ciphertext || tag16)；
+//     二维码配对参数放在 URL `#s=` 片段中，不经过服务端。
+//
+
+import AppKit
+import CoreImage
+import CryptoKit
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+// MARK: - 跨端端到端加密与扫码配对工具
+
+/// 多端同步加密与配对工具（纯函数，线程安全）。
+public enum ShelfSyncCrypto: Sendable {
+
+    /// 与移动端 PWA（`sync-server/web/crypto.js`）严格对齐的 HKDF 固定盐。
+    public static let hkdfSalt = Data("anShot-sync-v1-salt".utf8)
+
+    /// 从同步口令派生的三组用途隔离密钥。
+    public struct DerivedKeys: Sendable {
+        /// 房间标识（16 字节小写 hex，32 字符；仅此值与认证令牌发往服务端）。
+        public let roomID: String
+        /// 房间 Bearer 鉴权令牌（32 字节小写 hex，64 字符）。
+        public let authToken: String
+        /// 256-bit AES-GCM 内容加密密钥（永不离开客户端设备）。
+        public let aesKey: SymmetricKey
+    }
+
+    /// 通过 HKDF-SHA256 从单个用户同步口令派生房间号、鉴权令牌与 AES-256-GCM 密钥。
+    public static func deriveKeys(passphrase: String) -> DerivedKeys {
+        let ikm = SymmetricKey(data: Data(passphrase.utf8))
+        let roomKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: hkdfSalt,
+            info: Data("room".utf8),
+            outputByteCount: 16
+        )
+        let authKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: hkdfSalt,
+            info: Data("auth".utf8),
+            outputByteCount: 32
+        )
+        let aesKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: hkdfSalt,
+            info: Data("e2ee-aes256gcm".utf8),
+            outputByteCount: 32
+        )
+        return DerivedKeys(
+            roomID: hexString(from: roomKey),
+            authToken: hexString(from: authKey),
+            aesKey: aesKey
+        )
+    }
+
+    /// 使用 AES-256-GCM 加密字节序列，输出标准 `nonce(12) || ciphertext || tag(16)`。
+    public static func encrypt(
+        _ plaintext: Data,
+        using key: SymmetricKey,
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce ?? AES.GCM.Nonce())
+        guard let combined = sealed.combined else {
+            throw NSError(domain: "ShelfSyncCrypto", code: -1, userInfo: [NSLocalizedDescriptionKey: "AES-GCM 打包失败"])
+        }
+        return combined
+    }
+
+    /// 使用 AES-256-GCM 解密 `nonce(12) || ciphertext || tag(16)`。
+    public static func decrypt(_ combined: Data, using key: SymmetricKey) throws -> Data {
+        let box = try AES.GCM.SealedBox(combined: combined)
+        return try AES.GCM.open(box, using: key)
+    }
+
+    /// 生成易读高强度同步口令（5 组 4 字符，约 100+ bit 熵，排除易混淆字符）。
+    public static func generateStrongPassphrase() -> String {
+        let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
+        var groups: [String] = []
+        groups.reserveCapacity(5)
+        for _ in 0..<5 {
+            var chars: [Character] = []
+            chars.reserveCapacity(4)
+            for _ in 0..<4 {
+                let idx = Int.random(in: 0..<alphabet.count)
+                chars.append(alphabet[idx])
+            }
+            groups.append(String(chars))
+        }
+        return groups.joined(separator: "-")
+    }
+
+    /// 构造原生手机客户端配对协议链接：`anshot-sync://pair?s=<base64url(JSON)>`。
+    ///
+    /// 系统相机或 Android/iOS 原生「anShot 同步」客户端扫码后直接拉起 App 完成配对，不打开浏览器网页。
+    /// 支持可选 `fallbackServerURL` / `fallbackAccessKey`，用于「局域网优先 + 自部署/Tailscale 兜底」自动切网不断连。
+    public static func appPairingURL(
+        serverURL: String,
+        passphrase: String,
+        accessKey: String = "",
+        fallbackServerURL: String? = nil,
+        fallbackAccessKey: String = ""
+    ) -> URL? {
+        guard let encoded = encodePairingPayload(
+            serverURL: serverURL,
+            passphrase: passphrase,
+            accessKey: accessKey,
+            fallbackServerURL: fallbackServerURL,
+            fallbackAccessKey: fallbackAccessKey
+        ) else {
+            return nil
+        }
+        return URL(string: "anshot-sync://pair?s=\(encoded)")
+    }
+
+    /// 构造智能扫码配对与安装引导链接：`<pageBaseURL>/pair#s=<base64url(JSON)>`。
+    ///
+    /// 系统相机扫码打开后：
+    /// - 已安装 Android 原生客户端 → 自动唤起 `anshot-sync://pair` 秒配对（自动写入主地址与兜底地址）；
+    /// - 未安装 Android 客户端 → 引导从 GitHub Releases 下载 APK 并一键配对；
+    /// - iPhone → 引导一键安装免证书苹果官方签名快捷指令（支持文本与图片双向直写系统剪贴板）。
+    /// 配对参数位于 URL `#` 片段中，按 HTTP 规范不会发送到服务端或反向代理日志。
+    public static func smartPairingURL(
+        serverURL: String,
+        passphrase: String,
+        accessKey: String = "",
+        fallbackServerURL: String? = nil,
+        fallbackAccessKey: String = ""
+    ) -> URL? {
+        let trimmedServer = normalizeServerURLString(serverURL)
+        guard let encoded = encodePairingPayload(
+            serverURL: serverURL,
+            passphrase: passphrase,
+            accessKey: accessKey,
+            fallbackServerURL: fallbackServerURL,
+            fallbackAccessKey: fallbackAccessKey
+        ) else {
+            return nil
+        }
+        return URL(string: "\(trimmedServer)/pair#s=\(encoded)")
+    }
+
+    private static func encodePairingPayload(
+        serverURL: String,
+        passphrase: String,
+        accessKey: String,
+        fallbackServerURL: String? = nil,
+        fallbackAccessKey: String = ""
+    ) -> String? {
+        let trimmedServer = normalizeServerURLString(serverURL)
+        let trimmedPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedServer.isEmpty, !trimmedPass.isEmpty, URL(string: trimmedServer) != nil else {
+            return nil
+        }
+        var payload: [String: String] = [
+            "u": trimmedServer,
+            "p": trimmedPass,
+        ]
+        let trimmedKey = accessKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            payload["k"] = trimmedKey
+        }
+        if let rawFallback = fallbackServerURL {
+            let trimmedFallback = normalizeServerURLString(rawFallback)
+            if !trimmedFallback.isEmpty, trimmedFallback != trimmedServer, URL(string: trimmedFallback) != nil {
+                payload["f"] = trimmedFallback
+                let trimmedFallbackKey = fallbackAccessKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedFallbackKey.isEmpty {
+                    payload["fk"] = trimmedFallbackKey
+                }
+            }
+        }
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return nil
+        }
+        return jsonData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// 规范化服务器地址（去末尾斜杠，缺协议时默认补 `http://`）。
+    public static func normalizeServerURLString(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        if !s.contains("://") {
+            s = "http://" + s
+        }
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    /// 使用系统 CoreImage 生成带纯白静区的高清无模糊二维码图片。
+    @MainActor
+    public static func generateQRCodeImage(for text: String, size: CGFloat = 200) -> NSImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator")
+        else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        // 屏幕展示无物理污损，采用低密度 L 级纠错让每个二维码模块更大、手机对焦更轻松迅速
+        filter.setValue("L", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+
+        let extent = output.extent.integral
+        guard extent.width > 0, extent.height > 0 else { return nil }
+
+        let padding: CGFloat = 12
+        let drawSize = max(64, size - padding * 2)
+        let scale = max(1, floor(drawSize / max(extent.width, extent.height)))
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+
+        let canvasSize = NSSize(width: size, height: size)
+        let image = NSImage(size: canvasSize)
+        image.lockFocus()
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: NSRect(origin: .zero, size: canvasSize), xRadius: 10, yRadius: 10).fill()
+        NSGraphicsContext.current?.imageInterpolation = .none
+        let renderedW = CGFloat(cgImage.width)
+        let renderedH = CGFloat(cgImage.height)
+        let drawRect = NSRect(
+            x: floor((size - renderedW) / 2),
+            y: floor((size - renderedH) / 2),
+            width: renderedW,
+            height: renderedH
+        )
+        NSImage(cgImage: cgImage, size: NSSize(width: renderedW, height: renderedH))
+            .draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        image.unlockFocus()
+        return image
+    }
+
+    private static func hexString(from key: SymmetricKey) -> String {
+        key.withUnsafeBytes { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+}
+
+// MARK: - 持久化偏好
+
+/// 多端同步工作模式。
+public enum ShelfSyncMode: String, CaseIterable, Sendable {
+    /// 局域网直连：Mac 本机内置轻量中继，零服务器、零命令行、同一 Wi-Fi 扫码即用。
+    case lan
+    /// 局域网优先 + 自部署兜底：同 Wi-Fi 自动走 1ms 局域网直连，切 5G / 异地时自动切自部署服务器不断连。
+    case lanWithSelfHosted
+    /// 局域网优先 + Tailscale 兜底：同 Wi-Fi 自动走局域网直连，切 5G / 异地时自动通过 Tailscale 虚拟内网直连 Mac。
+    case lanWithTailscale
+    /// 纯自部署服务器：所有设备直连公网/私有部署的 sync-server，跨网络随时互通。
+    case selfHosted
+
+    public var displayName: String {
+        switch self {
+        case .lan: return "局域网直连（免部署）"
+        case .lanWithSelfHosted: return "局域网优先（自部署兜底）"
+        case .lanWithTailscale: return "局域网优先（Tailscale 兜底）"
+        case .selfHosted: return "自部署服务器"
+        }
+    }
+
+    public var segmentTitle: String {
+        switch self {
+        case .lan: return "局域网"
+        case .lanWithSelfHosted: return "局域网+自部署"
+        case .lanWithTailscale: return "局域网+Tailscale"
+        case .selfHosted: return "自部署"
+        }
+    }
+
+    /// 是否启动 Mac 本机局域网内置中继。
+    public var usesLANRelay: Bool {
+        switch self {
+        case .lan, .lanWithSelfHosted, .lanWithTailscale: return true
+        case .selfHosted: return false
+        }
+    }
+
+    /// 是否使用外部自部署 sync-server。
+    public var usesSelfHostedServer: Bool {
+        switch self {
+        case .selfHosted, .lanWithSelfHosted: return true
+        case .lan, .lanWithTailscale: return false
+        }
+    }
+
+    /// 是否使用 Tailscale 虚拟内网作为跨网兜底。
+    public var usesTailscaleFallback: Bool {
+        self == .lanWithTailscale
+    }
+}
+
+/// 扫码与快捷指令使用的解析后连接端点（支持主/备双通道无缝兜底）。
+public struct ShelfSyncPairingEndpoints: Equatable, Sendable {
+    public let primaryURL: String
+    public let primaryAccessKey: String
+    public let fallbackURL: String?
+    public let fallbackAccessKey: String
+    public let lanURL: String?
+    public let tailscaleURL: String?
+    public let selfHostedURL: String?
+}
+
+/// 多端同步偏好配置（独立 `UserDefaults` 前缀 `shelfSync.*`，支持单测注入独立 suite）。
+@MainActor
+public final class ShelfSyncPreferences {
+
+    public enum Keys {
+        public static let isEnabled = "shelfSync.isEnabled"
+        public static let mode = "shelfSync.mode"
+        public static let lanPort = "shelfSync.lanPort"
+        public static let lanPreferredInterface = "shelfSync.lanPreferredInterface"
+        public static let tailscaleHost = "shelfSync.tailscaleHost"
+        public static let serverURL = "shelfSync.serverURL"
+        public static let passphrase = "shelfSync.passphrase"
+        public static let serverAccessKey = "shelfSync.serverAccessKey"
+        public static let deviceName = "shelfSync.deviceName"
+        public static let deviceID = "shelfSync.deviceID"
+        public static let syncImages = "shelfSync.syncImages"
+        public static let maxSyncImageMB = "shelfSync.maxSyncImageMB"
+        public static let autoCopyRemoteToPasteboard = "shelfSync.autoCopyRemoteToPasteboard"
+        public static let syncPinnedAndFavorites = "shelfSync.syncPinnedAndFavorites"
+        public static let allowPlaintextShortcuts = "shelfSync.allowPlaintextShortcuts"
+        public static let lastSyncedSeq = "shelfSync.lastSyncedSeq"
+        public static let fallbackLastSyncedSeq = "shelfSync.fallbackLastSyncedSeq"
+    }
+
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// 是否开启多端实时同步（默认关闭：关闭时 0 网络连接、0 内存占用）。
+    public var isEnabled: Bool {
+        get { defaults.bool(forKey: Keys.isEnabled) }
+        set { defaults.set(newValue, forKey: Keys.isEnabled) }
+    }
+
+    /// 同步模式：默认「局域网直连（免部署）」；若曾填过服务器地址且未显式选模式则自动兼容为自部署。
+    public var mode: ShelfSyncMode {
+        get {
+            if let raw = defaults.string(forKey: Keys.mode), let parsed = ShelfSyncMode(rawValue: raw) {
+                return parsed
+            }
+            if !(defaults.string(forKey: Keys.serverURL) ?? "").isEmpty {
+                return .selfHosted
+            }
+            return .lan
+        }
+        set {
+            let old = mode
+            defaults.set(newValue.rawValue, forKey: Keys.mode)
+            if old != newValue {
+                lastSyncedSeq = 0
+                fallbackLastSyncedSeq = 0
+            }
+        }
+    }
+
+    /// 局域网直连首选端口（默认 8787，冲突时自动顺延）。
+    public var lanPort: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.lanPort)
+            return (1024...65535).contains(v) ? v : 8787
+        }
+        set {
+            let clamped = min(max(newValue, 1024), 65535)
+            defaults.set(clamped, forKey: Keys.lanPort)
+        }
+    }
+
+    /// 局域网直连优先使用的网卡名（空字符串表示自动选择主 Wi-Fi / 以太网 IP）。
+    public var lanPreferredInterface: String {
+        get { defaults.string(forKey: Keys.lanPreferredInterface) ?? "" }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.lanPreferredInterface) }
+    }
+
+    /// 可选自定义 Tailscale 地址（留空则自动探测本机 `100.64.0.0/10` IP；也可填 MagicDNS 如 `mac.tailxxx.ts.net` 或完整 `https://...`）。
+    public var tailscaleHost: String {
+        get { defaults.string(forKey: Keys.tailscaleHost) ?? "" }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.tailscaleHost) }
+    }
+
+    /// 自部署同步服务器地址（例如 `https://sync.example.com` 或 `http://192.168.1.10:8787`）。
+    public var serverURL: String {
+        get { defaults.string(forKey: Keys.serverURL) ?? "" }
+        set {
+            let normalized = ShelfSyncCrypto.normalizeServerURLString(newValue)
+            if normalized != (defaults.string(forKey: Keys.serverURL) ?? "") {
+                lastSyncedSeq = 0
+                fallbackLastSyncedSeq = 0
+            }
+            defaults.set(normalized, forKey: Keys.serverURL)
+        }
+    }
+
+    /// 端到端加密同步口令（同房间全部设备共享，仅存于本机）。
+    public var passphrase: String {
+        get { defaults.string(forKey: Keys.passphrase) ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != (defaults.string(forKey: Keys.passphrase) ?? "") {
+                lastSyncedSeq = 0
+                fallbackLastSyncedSeq = 0
+            }
+            defaults.set(trimmed, forKey: Keys.passphrase)
+        }
+    }
+
+    /// 可选全局服务器访问密钥（对应服务端 `ANSHOT_SERVER_ACCESS_KEY`）。
+    public var serverAccessKey: String {
+        get { defaults.string(forKey: Keys.serverAccessKey) ?? "" }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.serverAccessKey) }
+    }
+
+    /// 本机展示给手机端的设备名。
+    public var deviceName: String {
+        get {
+            if let saved = defaults.string(forKey: Keys.deviceName)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !saved.isEmpty
+            {
+                return saved
+            }
+            return Host.current().localizedName ?? "Mac"
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            defaults.set(trimmed, forKey: Keys.deviceName)
+        }
+    }
+
+    /// 本机稳定设备唯一 ID（用于防自回环）。
+    public var deviceID: String {
+        if let saved = defaults.string(forKey: Keys.deviceID), !saved.isEmpty {
+            return saved
+        }
+        let generated = "mac-\(UUID().uuidString.lowercased())"
+        defaults.set(generated, forKey: Keys.deviceID)
+        return generated
+    }
+
+    /// 是否同步图片（图片走独立加密 Blob 流式收发，不进 JSON）。
+    public var syncImages: Bool {
+        get {
+            guard defaults.object(forKey: Keys.syncImages) != nil else { return true }
+            return defaults.bool(forKey: Keys.syncImages)
+        }
+        set { defaults.set(newValue, forKey: Keys.syncImages) }
+    }
+
+    /// 单张图片同步上限（MB，默认 5MB，范围 1~20MB）。
+    public var maxSyncImageMB: Int {
+        get {
+            let v = defaults.integer(forKey: Keys.maxSyncImageMB)
+            return v > 0 ? min(max(v, 1), 20) : 5
+        }
+        set { defaults.set(min(max(newValue, 1), 20), forKey: Keys.maxSyncImageMB) }
+    }
+
+    /// 收到手机端同步过来的内容时，自动写入 Mac 系统剪贴板（实现手机复制、Mac 直接 ⌘V）。
+    public var autoCopyRemoteToPasteboard: Bool {
+        get {
+            guard defaults.object(forKey: Keys.autoCopyRemoteToPasteboard) != nil else { return true }
+            return defaults.bool(forKey: Keys.autoCopyRemoteToPasteboard)
+        }
+        set { defaults.set(newValue, forKey: Keys.autoCopyRemoteToPasteboard) }
+    }
+
+    /// 是否同步置顶与星标收藏状态。
+    public var syncPinnedAndFavorites: Bool {
+        get {
+            guard defaults.object(forKey: Keys.syncPinnedAndFavorites) != nil else { return true }
+            return defaults.bool(forKey: Keys.syncPinnedAndFavorites)
+        }
+        set { defaults.set(newValue, forKey: Keys.syncPinnedAndFavorites) }
+    }
+
+    /// 是否接受来自 iOS 快捷指令或第三方 HTTP 自动化工具的快捷明文通道推送（关闭则仅接收 E2EE 密文）。
+    public var allowPlaintextShortcuts: Bool {
+        get {
+            guard defaults.object(forKey: Keys.allowPlaintextShortcuts) != nil else { return true }
+            return defaults.bool(forKey: Keys.allowPlaintextShortcuts)
+        }
+        set { defaults.set(newValue, forKey: Keys.allowPlaintextShortcuts) }
+    }
+
+    /// 上次同步完成的服务端单调递增序列号（用于重启/断线后零遗漏增量追平）。
+    public var lastSyncedSeq: Int64 {
+        get { Int64(defaults.integer(forKey: Keys.lastSyncedSeq)) }
+        set { defaults.set(Int(max(0, newValue)), forKey: Keys.lastSyncedSeq) }
+    }
+
+    /// 双通道模式下自部署兜底服务器独立维护的序列号，避免与本机局域网中继序列号互相污染。
+    public var fallbackLastSyncedSeq: Int64 {
+        get { Int64(defaults.integer(forKey: Keys.fallbackLastSyncedSeq)) }
+        set { defaults.set(Int(max(0, newValue)), forKey: Keys.fallbackLastSyncedSeq) }
+    }
+
+    /// 规范化后的服务器基础 URL。
+    public var normalizedServerURL: URL? {
+        let s = ShelfSyncCrypto.normalizeServerURLString(serverURL)
+        guard !s.isEmpty else { return nil }
+        return URL(string: s)
+    }
+
+    /// 是否具备启动连接所需的最小配置。
+    public var isConfigured: Bool {
+        switch mode {
+        case .lan, .lanWithTailscale:
+            return !passphrase.isEmpty
+        case .selfHosted, .lanWithSelfHosted:
+            return normalizedServerURL != nil && !passphrase.isEmpty
+        }
+    }
+
+    /// 解析当前局域网中继基础地址（如 `http://192.168.1.25:8787`）。
+    public func resolveLANServerURL(
+        activeLANPort: UInt16? = nil,
+        interfaces: [ShelfLANInterface]? = nil
+    ) -> String? {
+        let list = interfaces ?? ShelfLANNetworkInspector.detectLocalIPv4Interfaces()
+        let chosen = list.first(where: { $0.name == lanPreferredInterface }) ?? list.first
+        guard let ip = chosen?.ipAddress else { return nil }
+        let port = Int(activeLANPort ?? 0) > 0 ? Int(activeLANPort!) : lanPort
+        return "http://\(ip):\(port)"
+    }
+
+    /// 解析本机 Tailscale 兜底访问地址：优先使用用户手填 `tailscaleHost`，留空则自动探测本机 `100.64.0.0/10` 地址。
+    public func resolveTailscaleServerURL(
+        activeLANPort: UInt16? = nil,
+        tailscaleInterfaces: [ShelfLANInterface]? = nil
+    ) -> String? {
+        let port = Int(activeLANPort ?? 0) > 0 ? Int(activeLANPort!) : lanPort
+        let custom = tailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            if custom.contains("://") {
+                return ShelfSyncCrypto.normalizeServerURLString(custom)
+            }
+            let stripped = custom.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !stripped.isEmpty else { return nil }
+            // 已自带端口号（如 100.88.1.2:8787 或 mac.tailxxx.ts.net:8787）则直接保留
+            if stripped.contains(":") {
+                return ShelfSyncCrypto.normalizeServerURLString("http://\(stripped)")
+            }
+            return "http://\(stripped):\(port)"
+        }
+        let tsList = tailscaleInterfaces ?? ShelfLANNetworkInspector.detectTailscaleInterfaces()
+        guard let ip = tsList.first?.ipAddress else { return nil }
+        return "http://\(ip):\(port)"
+    }
+
+    /// 按当前模式解析用于手机扫码配对的主地址与兜底地址。
+    public func resolvePairingEndpoints(
+        activeLANPort: UInt16? = nil,
+        interfaces: [ShelfLANInterface]? = nil,
+        tailscaleInterfaces: [ShelfLANInterface]? = nil
+    ) -> ShelfSyncPairingEndpoints? {
+        let lanURL = resolveLANServerURL(activeLANPort: activeLANPort, interfaces: interfaces)
+        let tsURL = resolveTailscaleServerURL(activeLANPort: activeLANPort, tailscaleInterfaces: tailscaleInterfaces)
+        let normSelf = ShelfSyncCrypto.normalizeServerURLString(serverURL)
+        let selfURL = normSelf.isEmpty ? nil : normSelf
+
+        switch mode {
+        case .lan:
+            guard let lanURL else { return nil }
+            return ShelfSyncPairingEndpoints(
+                primaryURL: lanURL,
+                primaryAccessKey: "",
+                fallbackURL: nil,
+                fallbackAccessKey: "",
+                lanURL: lanURL,
+                tailscaleURL: nil,
+                selfHostedURL: nil
+            )
+
+        case .selfHosted:
+            guard let selfURL else { return nil }
+            return ShelfSyncPairingEndpoints(
+                primaryURL: selfURL,
+                primaryAccessKey: serverAccessKey,
+                fallbackURL: nil,
+                fallbackAccessKey: "",
+                lanURL: nil,
+                tailscaleURL: nil,
+                selfHostedURL: selfURL
+            )
+
+        case .lanWithSelfHosted:
+            if let lanURL, let selfURL {
+                return ShelfSyncPairingEndpoints(
+                    primaryURL: lanURL,
+                    primaryAccessKey: "",
+                    fallbackURL: selfURL,
+                    fallbackAccessKey: serverAccessKey,
+                    lanURL: lanURL,
+                    tailscaleURL: nil,
+                    selfHostedURL: selfURL
+                )
+            }
+            if let selfURL {
+                return ShelfSyncPairingEndpoints(
+                    primaryURL: selfURL,
+                    primaryAccessKey: serverAccessKey,
+                    fallbackURL: nil,
+                    fallbackAccessKey: "",
+                    lanURL: nil,
+                    tailscaleURL: nil,
+                    selfHostedURL: selfURL
+                )
+            }
+            if let lanURL {
+                return ShelfSyncPairingEndpoints(
+                    primaryURL: lanURL,
+                    primaryAccessKey: "",
+                    fallbackURL: nil,
+                    fallbackAccessKey: "",
+                    lanURL: lanURL,
+                    tailscaleURL: nil,
+                    selfHostedURL: nil
+                )
+            }
+            return nil
+
+        case .lanWithTailscale:
+            if let lanURL, let tsURL {
+                return ShelfSyncPairingEndpoints(
+                    primaryURL: lanURL,
+                    primaryAccessKey: "",
+                    fallbackURL: tsURL,
+                    fallbackAccessKey: "",
+                    lanURL: lanURL,
+                    tailscaleURL: tsURL,
+                    selfHostedURL: nil
+                )
+            }
+            if let tsURL {
+                return ShelfSyncPairingEndpoints(
+                    primaryURL: tsURL,
+                    primaryAccessKey: "",
+                    fallbackURL: nil,
+                    fallbackAccessKey: "",
+                    lanURL: nil,
+                    tailscaleURL: tsURL,
+                    selfHostedURL: nil
+                )
+            }
+            if let lanURL {
+                return ShelfSyncPairingEndpoints(
+                    primaryURL: lanURL,
+                    primaryAccessKey: "",
+                    fallbackURL: nil,
+                    fallbackAccessKey: "",
+                    lanURL: lanURL,
+                    tailscaleURL: nil,
+                    selfHostedURL: nil
+                )
+            }
+            return nil
+        }
+    }
+
+    /// 解析用于手机扫码配对的服务器主地址（兼容旧接口）。
+    public func effectivePairingServerURL(
+        activeLANPort: UInt16? = nil,
+        interfaces: [ShelfLANInterface]? = nil
+    ) -> String? {
+        resolvePairingEndpoints(activeLANPort: activeLANPort, interfaces: interfaces)?.primaryURL
+    }
+
+    /// 派生当前房间密钥（口令为空返回 nil）。
+    public var derivedKeys: ShelfSyncCrypto.DerivedKeys? {
+        guard !passphrase.isEmpty else { return nil }
+        return ShelfSyncCrypto.deriveKeys(passphrase: passphrase)
+    }
+
+    /// 确保已有一个默认高强度同步口令（首次打开设置页或点击生成时调用）。
+    @discardableResult
+    public func ensurePassphraseIfEmpty() -> String {
+        if passphrase.isEmpty {
+            passphrase = ShelfSyncCrypto.generateStrongPassphrase()
+        }
+        return passphrase
+    }
+}
+
+// MARK: - 连接状态与跨端协议载荷
+
+/// 多端同步实时连接状态。
+public enum ShelfSyncConnectionState: Equatable, Sendable {
+    case disabled
+    case unconfigured(String)
+    case connecting
+    case connected(peers: Int, rttMs: Int?)
+    case reconnecting(attempt: Int, reason: String)
+    case error(String)
+
+    public var displayText: String {
+        switch self {
+        case .disabled:
+            return "未开启（后台零占用）"
+        case .unconfigured(let hint):
+            return hint
+        case .connecting:
+            return "正在建立加密通道…"
+        case .connected(let peers, let rttMs):
+            if let rttMs {
+                return "已连接 · \(peers) 台设备在线 · 延迟 \(rttMs) ms"
+            }
+            return "已连接 · \(peers) 台设备在线"
+        case .reconnecting(let attempt, let reason):
+            return "重连中（第 \(attempt) 次）· \(reason)"
+        case .error(let message):
+            return "连接异常：\(message)"
+        }
+    }
+
+    public var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+}
+
+/// 跨端同步明文 JSON 载荷（经 AES-256-GCM 加密后装入 `SyncEnvelopeDTO.payload`）。
+public struct SyncedItemPayload: Codable, Sendable, Equatable {
+    public var v: Int?
+    public var id: String?
+    public var kind: String
+    public var title: String?
+    public var textContent: String?
+    public var sourceAppName: String?
+    public var colorHex: String?
+    public var imageMime: String?
+    public var pixelWidth: Int?
+    public var pixelHeight: Int?
+    public var blobId: String?
+    public var isPinned: Bool?
+    public var isFavorite: Bool?
+    public var createdAtMs: Int64?
+    public var lastUsedAtMs: Int64?
+
+    public init(
+        v: Int? = 1,
+        id: String? = nil,
+        kind: String,
+        title: String? = nil,
+        textContent: String? = nil,
+        sourceAppName: String? = nil,
+        colorHex: String? = nil,
+        imageMime: String? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        blobId: String? = nil,
+        isPinned: Bool? = nil,
+        isFavorite: Bool? = nil,
+        createdAtMs: Int64? = nil,
+        lastUsedAtMs: Int64? = nil
+    ) {
+        self.v = v
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.textContent = textContent
+        self.sourceAppName = sourceAppName
+        self.colorHex = colorHex
+        self.imageMime = imageMime
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.blobId = blobId
+        self.isPinned = isPinned
+        self.isFavorite = isFavorite
+        self.createdAtMs = createdAtMs
+        self.lastUsedAtMs = lastUsedAtMs
+    }
+}
+
+/// 服务端信封 DTO（与 `sync-server/store.go` 的 `SyncEnvelope` 字段 1:1 对齐）。
+public struct SyncEnvelopeDTO: Codable, Sendable {
+    public var seq: Int64?
+    public var id: String
+    public var room: String?
+    public var originDeviceId: String?
+    public var originDeviceName: String?
+    public var platform: String?
+    public var op: String?
+    public var encrypted: Bool
+    public var payload: String?
+    public var blobId: String?
+    public var blobSize: Int64?
+    public var contentType: String?
+    public var createdAt: Int64?
+}
+
+private struct WSServerMessageDTO: Decodable, Sendable {
+    let type: String
+    let seq: Int64?
+    let peers: Int?
+    let item: SyncEnvelopeDTO?
+    let items: [SyncEnvelopeDTO]?
+    let ts: Int64?
+    let error: String?
+}
+
+private struct WSPushMessageDTO: Encodable, Sendable {
+    let type: String
+    let item: SyncEnvelopeDTO
+}
+
+private struct WSControlMessageDTO: Encodable, Sendable {
+    let type: String
+    let ts: Int64?
+    let since: Int64?
+}
+
+// MARK: - macOS 多端同步主服务
+
+/// macOS 端低延迟极低内存多端同步服务。
+@MainActor
+public final class ShelfSyncService {
+
+    public let preferences: ShelfSyncPreferences
+    public weak var store: ClipboardHistoryStore?
+
+    public private(set) var state: ShelfSyncConnectionState = .disabled {
+        didSet {
+            guard state != oldValue else { return }
+            onStateChange?(state)
+        }
+    }
+
+    public private(set) var lastSyncDate: Date? {
+        didSet {
+            if let lastSyncDate { onLastSyncChange?(lastSyncDate) }
+        }
+    }
+
+    public var onStateChange: (@MainActor (ShelfSyncConnectionState) -> Void)?
+    public var onLastSyncChange: (@MainActor (Date) -> Void)?
+
+    private enum TransportChannel {
+        case primary
+        case fallback
+    }
+
+    private var urlSession: URLSession?
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+
+    // 双活兜底通道（仅在 `lanWithSelfHosted` 模式下启用，复用同一无缓存 `urlSession`）
+    private var fallbackServerURL: URL?
+    private var fallbackWebSocketTask: URLSessionWebSocketTask?
+    private var fallbackReceiveTask: Task<Void, Never>?
+    private var fallbackHeartbeatTask: Task<Void, Never>?
+    private var fallbackReconnectTask: Task<Void, Never>?
+    private var fallbackReconnectAttempt = 0
+
+    private var isRunning = false
+    private var activeMode: ShelfSyncMode?
+    private var lanRelayServer: ShelfLANRelayServer?
+    private var lanStartTask: Task<Void, Never>?
+    private var didSeedLANHistory = false
+    private var reconnectAttempt = 0
+    private var primaryConnected = false
+    private var currentPeers = 1
+    private var currentRTTMs: Int?
+    private var activeKeys: ShelfSyncCrypto.DerivedKeys?
+    private var activeServerURL: URL?
+
+    /// 双通道模式下自部署兜底通道的实时连接状态（供设置页清晰呈现主/备健康度）。
+    public private(set) var fallbackConnected = false
+    public private(set) var fallbackPeers = 1
+    public private(set) var fallbackRTTMs: Int?
+    public private(set) var fallbackStatusMessage: String?
+
+    /// 局域网直连模式下实际绑定的监听端口（未启用局域网中继时为 0）。
+    public private(set) var activeLANPort: UInt16 = 0
+
+    /// 局域网模式是否启用 Bonjour 广播（单元测试可关闭避免局域网噪声）。
+    public var bonjourEnabledForLAN: Bool = true
+
+    /// 可选覆盖局域网监听端口（测试传入 `0` 由系统分配空闲端口；生产留 `nil` 读取 `preferences.lanPort`）。
+    public var lanPortOverrideForTesting: UInt16?
+
+    /// 环形去重集合（上限 256，防止长跑内存增长）。
+    private var seenEventKeys: [String] = []
+    private var seenEventSet: Set<String> = []
+
+    /// 避免并发重复下载同一个 Blob。
+    private var downloadingBlobIDs: Set<String> = []
+
+    /// 记录本地图片已上传过的 Blob ID（同一张图仅置顶/收藏变更时无需重复上传 Blob）。
+    private var uploadedBlobByItemID: [UUID: (blobId: String, size: Int64, mime: String)] = [:]
+    private var uploadedFallbackBlobByItemID: [UUID: (blobId: String, size: Int64, mime: String)] = [:]
+
+    /// 线程安全保存最近 1 条用于 iOS 快捷指令拉取的剪贴板快照。
+    ///
+    /// **内存纪律**：本地图片仅存轻量文件路径引用（0 字节常驻图片 Data），仅在手机实际请求
+    /// `/api/v1/shortcuts/latest` 时按需读取；仅文本或无本地路径的小快照直接存内联数据。
+    private final class LatestShortcutSnapshotBox: @unchecked Sendable {
+        private enum Storage {
+            case inline(LANShortcutClipboardSnapshot)
+            case imageFile(url: URL, maxBytes: Int, createdAtMs: Int64)
+        }
+
+        private let lock = NSLock()
+        private var storage: Storage?
+
+        func get() -> LANShortcutClipboardSnapshot? {
+            let current: Storage? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }()
+            guard let current else { return nil }
+            switch current {
+            case .inline(let snap):
+                return snap
+            case .imageFile(let url, let maxBytes, let createdAtMs):
+                guard let compact = ShelfSyncService.prepareCompactImageData(at: url, maxBytes: maxBytes) else {
+                    return nil
+                }
+                return LANShortcutClipboardSnapshot(
+                    contentType: compact.mime,
+                    data: compact.data,
+                    createdAtMs: createdAtMs
+                )
+            }
+        }
+
+        func set(_ newValue: LANShortcutClipboardSnapshot?) {
+            lock.lock()
+            defer { lock.unlock() }
+            storage = newValue.map(Storage.inline)
+        }
+
+        func setImageFile(url: URL, maxBytes: Int, createdAtMs: Int64) {
+            lock.lock()
+            defer { lock.unlock() }
+            storage = .imageFile(url: url, maxBytes: maxBytes, createdAtMs: createdAtMs)
+        }
+    }
+
+    private let latestShortcutSnapshotBox = LatestShortcutSnapshotBox()
+    /// 局域网首次建连串行预热任务句柄（避免冷启动并发压多张大图冲高内存峰值，停止时即刻取消）。
+    private var lanSeedTask: Task<Void, Never>?
+
+    public init(preferences: ShelfSyncPreferences, store: ClipboardHistoryStore) {
+        self.preferences = preferences
+        self.store = store
+    }
+
+    isolated deinit {
+        stopInternal(resetState: false)
+    }
+
+    // MARK: 生命周期
+
+    /// 按当前偏好启停或重连同步服务。
+    public func applyPreferences() {
+        guard preferences.isEnabled else {
+            stop()
+            return
+        }
+        preferences.ensurePassphraseIfEmpty()
+        guard let keys = preferences.derivedKeys else {
+            stopInternal(resetState: false)
+            state = .unconfigured("请设置或生成端到端同步口令")
+            return
+        }
+
+        switch preferences.mode {
+        case .lan, .lanWithTailscale:
+            let desiredPort = lanPortOverrideForTesting ?? UInt16(preferences.lanPort)
+            if isRunning,
+               activeMode == preferences.mode,
+               activeKeys?.roomID == keys.roomID,
+               activeKeys?.authToken == keys.authToken,
+               lanRelayServer?.isRunning == true
+            {
+                return
+            }
+            startLANMode(preferredPort: desiredPort, keys: keys, mode: preferences.mode)
+
+        case .lanWithSelfHosted:
+            guard let fallbackURL = preferences.normalizedServerURL else {
+                stopInternal(resetState: false)
+                state = .unconfigured("请填写兜底自部署同步服务器地址")
+                return
+            }
+            let desiredPort = lanPortOverrideForTesting ?? UInt16(preferences.lanPort)
+            if isRunning,
+               activeMode == .lanWithSelfHosted,
+               fallbackServerURL == fallbackURL,
+               activeKeys?.roomID == keys.roomID,
+               activeKeys?.authToken == keys.authToken,
+               lanRelayServer?.isRunning == true
+            {
+                return
+            }
+            startHybridSelfHostedMode(preferredPort: desiredPort, fallbackURL: fallbackURL, keys: keys)
+
+        case .selfHosted:
+            guard let serverURL = preferences.normalizedServerURL else {
+                stopInternal(resetState: false)
+                state = .unconfigured("请填写自部署同步服务器地址")
+                return
+            }
+            if isRunning,
+               activeMode == .selfHosted,
+               activeServerURL == serverURL,
+               activeKeys?.roomID == keys.roomID,
+               activeKeys?.authToken == keys.authToken
+            {
+                return
+            }
+            startSelfHostedMode(serverURL: serverURL, keys: keys)
+        }
+    }
+
+    /// 立即启动（或以新配置重启）WebSocket 实时同步。
+    public func restart() {
+        stopInternal(resetState: false)
+        applyPreferences()
+    }
+
+    /// 彻底停止并释放全部网络资源、Task 与临时状态，保证关闭后 0 内存残留。
+    public func stop() {
+        stopInternal(resetState: true)
+    }
+
+    /// 立即触发一次增量拉取；若未连接则立刻尝试重连。
+    public func syncNow() {
+        guard preferences.isEnabled else { return }
+        guard isRunning else {
+            applyPreferences()
+            return
+        }
+        if let ws = webSocketTask, ws.state == .running {
+            sendControlMessage(WSControlMessageDTO(type: "sync", ts: nil, since: preferences.lastSyncedSeq))
+            sendControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+        } else if activeServerURL != nil {
+            reconnectAttempt = 0
+            openWebSocketIfRunning()
+        }
+        if activeMode == .lanWithSelfHosted {
+            if let fbWs = fallbackWebSocketTask, fbWs.state == .running {
+                sendFallbackControlMessage(WSControlMessageDTO(type: "sync", ts: nil, since: preferences.fallbackLastSyncedSeq))
+                sendFallbackControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+            } else if fallbackServerURL != nil {
+                fallbackReconnectAttempt = 0
+                openFallbackWebSocketIfRunning()
+            }
+        }
+    }
+
+    /// 主动探测服务器健康度、延迟与房间鉴权状态（设置页「测试连接」按钮使用）。
+    public func testConnection() async -> Result<(rttMs: Int, version: String), Error> {
+        let targetBaseURL: URL
+        let useAccessKey: Bool
+        switch preferences.mode {
+        case .lan:
+            if activeLANPort > 0, let lanLocal = URL(string: "http://127.0.0.1:\(activeLANPort)") {
+                targetBaseURL = lanLocal
+                useAccessKey = false
+            } else {
+                return .failure(NSError(domain: "ShelfSync", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先打开上方「开启多端实时同步」总开关以启动本机局域网服务"]))
+            }
+        case .lanWithTailscale:
+            guard activeLANPort > 0 else {
+                return .failure(NSError(domain: "ShelfSync", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先打开上方「开启多端实时同步」总开关以启动本机服务"]))
+            }
+            if let tsStr = preferences.resolveTailscaleServerURL(activeLANPort: activeLANPort),
+               let tsURL = URL(string: tsStr)
+            {
+                targetBaseURL = tsURL
+                useAccessKey = false
+            } else {
+                return .failure(NSError(domain: "ShelfSync", code: -1, userInfo: [NSLocalizedDescriptionKey: "未检测到本机 Tailscale（请先启动 Tailscale 或手动填写 Tailscale 地址）"]))
+            }
+        case .selfHosted, .lanWithSelfHosted:
+            guard let baseURL = preferences.normalizedServerURL else {
+                return .failure(NSError(domain: "ShelfSync", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先输入有效的服务器地址（如 https://sync.example.com）"]))
+            }
+            targetBaseURL = baseURL
+            useAccessKey = true
+        }
+        let baseURL = targetBaseURL
+        guard let keys = preferences.derivedKeys else {
+            return .failure(NSError(domain: "ShelfSync", code: -2, userInfo: [NSLocalizedDescriptionKey: "请先设置同步口令"]))
+        }
+        let accessKey = useAccessKey ? preferences.serverAccessKey : ""
+        let ownedSession: URLSession?
+        let session: URLSession
+        if let existing = urlSession {
+            session = existing
+            ownedSession = nil
+        } else {
+            let temp = Self.makeEphemeralSession(timeout: 8)
+            session = temp
+            ownedSession = temp
+        }
+        defer { ownedSession?.invalidateAndCancel() }
+
+        do {
+            // 1) 健康检查并预热 TCP / TLS 长连接
+            let healthURL = baseURL.appendingPathComponent("healthz")
+            var healthReq = URLRequest(url: healthURL)
+            healthReq.timeoutInterval = 8
+            let (healthData, healthResp) = try await session.data(for: healthReq)
+            guard let httpHealth = healthResp as? HTTPURLResponse, httpHealth.statusCode == 200 else {
+                let code = (healthResp as? HTTPURLResponse)?.statusCode ?? -1
+                throw NSError(domain: "ShelfSync", code: code, userInfo: [NSLocalizedDescriptionKey: "服务器健康检查失败（HTTP \(code)）"])
+            }
+            var version = "1.0.0"
+            if let obj = try? JSONSerialization.jsonObject(with: healthData) as? [String: Any],
+               let v = obj["version"] as? String
+            {
+                version = v
+            }
+
+            // 2) 复用同一热连接校验房间口令鉴权与访问密钥，并单独测算真实单次往返 RTT
+            var comps = URLComponents(url: baseURL.appendingPathComponent("api/v1/items"), resolvingAgainstBaseURL: false)
+            comps?.queryItems = [
+                URLQueryItem(name: "since", value: "0"),
+                URLQueryItem(name: "limit", value: "1"),
+            ]
+            guard let itemsURL = comps?.url else {
+                throw NSError(domain: "ShelfSync", code: -3, userInfo: [NSLocalizedDescriptionKey: "服务器地址格式无效"])
+            }
+            var req = URLRequest(url: itemsURL)
+            req.timeoutInterval = 8
+            req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+            req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+            if !accessKey.isEmpty {
+                req.setValue(accessKey, forHTTPHeaderField: "X-Access-Key")
+            }
+            let rttStart = Date()
+            let (_, authResp) = try await session.data(for: req)
+            guard let httpAuth = authResp as? HTTPURLResponse else {
+                throw NSError(domain: "ShelfSync", code: -4, userInfo: [NSLocalizedDescriptionKey: "未收到有效 HTTP 响应"])
+            }
+            if httpAuth.statusCode == 403 {
+                throw NSError(domain: "ShelfSync", code: 403, userInfo: [NSLocalizedDescriptionKey: "服务器访问密钥（Access Key）不正确"])
+            }
+            if httpAuth.statusCode == 401 {
+                throw NSError(domain: "ShelfSync", code: 401, userInfo: [NSLocalizedDescriptionKey: "同步口令与该房间已有密钥不匹配"])
+            }
+            guard httpAuth.statusCode == 200 else {
+                throw NSError(domain: "ShelfSync", code: httpAuth.statusCode, userInfo: [NSLocalizedDescriptionKey: "鉴权接口返回异常（HTTP \(httpAuth.statusCode)）"])
+            }
+            let rtt = max(1, Int(Date().timeIntervalSince(rttStart) * 1000))
+            return .success((rttMs: rtt, version: version))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: 本地变更实时上行推送
+
+    /// 将本地新增/更新的暂存坞条目加密并实时推送至服务端。
+    public func pushLocalItem(_ item: ShelfClipboardItem) {
+        guard isRunning,
+              preferences.isEnabled,
+              let keys = activeKeys,
+              let primaryURL = activeServerURL ?? fallbackServerURL
+        else { return }
+
+        // 本地文件路径（如桌面大文件引用）仅在本机有效，不推送文件内容。
+        if item.kind == .file { return }
+        if item.kind == .image, !preferences.syncImages { return }
+
+        let deviceID = preferences.deviceID
+        let deviceName = preferences.deviceName
+        let accessKey = preferences.serverAccessKey
+        let syncPinFav = preferences.syncPinnedAndFavorites
+        let maxImageBytes = preferences.maxSyncImageMB * 1024 * 1024
+        let cachedBlob = uploadedBlobByItemID[item.id]
+
+        if item.kind == .image {
+            guard let path = item.imagePath, !path.isEmpty else { return }
+            let imageURL = URL(fileURLWithPath: path)
+            Task { [weak self] in
+                await self?.pushLocalImageItem(
+                    item,
+                    imageURL: imageURL,
+                    maxImageBytes: maxImageBytes,
+                    cachedBlob: cachedBlob,
+                    deviceID: deviceID,
+                    deviceName: deviceName,
+                    serverURL: primaryURL,
+                    keys: keys,
+                    accessKey: accessKey,
+                    syncPinFav: syncPinFav
+                )
+            }
+            return
+        }
+
+        let textValue = item.textContent ?? item.title
+        let payload = SyncedItemPayload(
+            v: 1,
+            id: item.id.uuidString,
+            kind: item.kind.rawValue,
+            title: item.displayTitle,
+            textContent: textValue,
+            sourceAppName: item.sourceAppName ?? deviceName,
+            colorHex: item.colorHex,
+            imageMime: nil,
+            pixelWidth: nil,
+            pixelHeight: nil,
+            blobId: nil,
+            isPinned: syncPinFav ? item.isPinned : false,
+            isFavorite: syncPinFav ? item.isFavorite : false,
+            createdAtMs: Int64(item.createdAt.timeIntervalSince1970 * 1000),
+            lastUsedAtMs: Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
+        )
+        encryptAndTransmit(
+            itemID: item.id.uuidString,
+            payload: payload,
+            blobID: nil,
+            blobSize: nil,
+            contentType: nil,
+            keys: keys,
+            deviceID: deviceID,
+            deviceName: deviceName,
+            serverURL: primaryURL,
+            accessKey: accessKey
+        )
+        if preferences.allowPlaintextShortcuts, !textValue.isEmpty {
+            recordAndPublishShortcutSnapshot(
+                contentType: "text/plain; charset=utf-8",
+                data: Data(textValue.utf8),
+                createdAtMs: Int64(item.lastActivityAt.timeIntervalSince1970 * 1000),
+                serverURL: fallbackServerURL ?? primaryURL,
+                keys: keys,
+                accessKey: accessKey
+            )
+        }
+    }
+
+    /// 同步本地删除事件到其他设备。
+    public func pushLocalDelete(id: UUID) {
+        uploadedBlobByItemID.removeValue(forKey: id)
+        uploadedFallbackBlobByItemID.removeValue(forKey: id)
+        guard isRunning,
+              preferences.isEnabled,
+              let keys = activeKeys,
+              let primaryURL = activeServerURL ?? fallbackServerURL
+        else { return }
+
+        let env = SyncEnvelopeDTO(
+            seq: nil,
+            id: id.uuidString,
+            room: keys.roomID,
+            originDeviceId: preferences.deviceID,
+            originDeviceName: preferences.deviceName,
+            platform: "macos",
+            op: "delete",
+            encrypted: true,
+            payload: nil,
+            blobId: nil,
+            blobSize: nil,
+            contentType: nil,
+            createdAt: Self.epochMsNow()
+        )
+        transmitEnvelope(env, serverURL: primaryURL, keys: keys, accessKey: preferences.serverAccessKey)
+    }
+
+    /// 串行/单图上行封装：同一张图只压缩一次，局域网热槽按需读盘（零常驻图片内存），双活模式下同时异步镜像到兜底自部署服务器。
+    private func pushLocalImageItem(
+        _ item: ShelfClipboardItem,
+        imageURL: URL,
+        maxImageBytes: Int,
+        cachedBlob: (blobId: String, size: Int64, mime: String)?,
+        deviceID: String,
+        deviceName: String,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String,
+        syncPinFav: Bool
+    ) async {
+        guard isRunning else { return }
+        let isHybrid = (activeMode == .lanWithSelfHosted && fallbackServerURL != nil)
+        let needsRemoteShortcutBytes = preferences.allowPlaintextShortcuts && (activeMode == .selfHosted || isHybrid)
+        let primaryAccessKey = activeMode == .selfHosted ? accessKey : ""
+        let uploaded: (blobId: String, size: Int64, mime: String, width: Int, height: Int, shortcutData: Data?, encryptedData: Data?)?
+        if let cachedBlob {
+            uploaded = (cachedBlob.blobId, cachedBlob.size, cachedBlob.mime, 0, 0, nil, nil)
+        } else {
+            let sharedSession = urlSession
+            uploaded = await Self.prepareAndUploadEncryptedImage(
+                fileURL: imageURL,
+                maxBytes: maxImageBytes,
+                serverURL: serverURL,
+                keys: keys,
+                accessKey: primaryAccessKey,
+                keepCompactDataForShortcut: needsRemoteShortcutBytes,
+                keepEncryptedDataForMirror: isHybrid,
+                session: sharedSession
+            )
+        }
+        guard let uploaded, isRunning else { return }
+        uploadedBlobByItemID[item.id] = (uploaded.blobId, uploaded.size, uploaded.mime)
+        if uploadedBlobByItemID.count > 128 {
+            uploadedBlobByItemID.removeAll(keepingCapacity: false)
+        }
+        let payload = SyncedItemPayload(
+            v: 1,
+            id: item.id.uuidString,
+            kind: item.kind.rawValue,
+            title: item.displayTitle,
+            textContent: nil,
+            sourceAppName: item.sourceAppName ?? deviceName,
+            colorHex: nil,
+            imageMime: uploaded.mime,
+            pixelWidth: uploaded.width > 0 ? uploaded.width : nil,
+            pixelHeight: uploaded.height > 0 ? uploaded.height : nil,
+            blobId: uploaded.blobId,
+            isPinned: syncPinFav ? item.isPinned : false,
+            isFavorite: syncPinFav ? item.isFavorite : false,
+            createdAtMs: Int64(item.createdAt.timeIntervalSince1970 * 1000),
+            lastUsedAtMs: Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
+        )
+        // 若为双活模式，先仅向局域网秒发（不等待公网上传）；公网 Blob 传完后再向兜底通道广播同一信封，避免 5G 端拿到 404 Blob。
+        encryptAndTransmit(
+            itemID: item.id.uuidString,
+            payload: payload,
+            blobID: uploaded.blobId,
+            blobSize: uploaded.size,
+            contentType: uploaded.mime,
+            keys: keys,
+            deviceID: deviceID,
+            deviceName: deviceName,
+            serverURL: serverURL,
+            accessKey: primaryAccessKey,
+            mirrorToFallback: !isHybrid
+        )
+
+        if isHybrid, let fbURL = fallbackServerURL {
+            let cachedFallback = uploadedFallbackBlobByItemID[item.id]
+            if cachedFallback != nil {
+                // 同一张图置顶/收藏变更：Blob 已在自部署服务器，直接转发元数据更新信封。
+                if let env = makeEncryptedEnvelope(
+                    itemID: item.id.uuidString,
+                    payload: payload,
+                    blobID: uploaded.blobId,
+                    blobSize: uploaded.size,
+                    contentType: uploaded.mime,
+                    keys: keys,
+                    deviceID: deviceID,
+                    deviceName: deviceName
+                ) {
+                    transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
+                }
+            } else if let encryptedMirror = uploaded.encryptedData {
+                let sharedSession = urlSession
+                let blobID = uploaded.blobId
+                let blobSize = uploaded.size
+                let mime = uploaded.mime
+                let itemID = item.id
+                let mirrorEnv = makeEncryptedEnvelope(
+                    itemID: item.id.uuidString,
+                    payload: payload,
+                    blobID: blobID,
+                    blobSize: blobSize,
+                    contentType: mime,
+                    keys: keys,
+                    deviceID: deviceID,
+                    deviceName: deviceName
+                )
+                Task.detached(priority: .utility) { [weak self] in
+                    let ok = await Self.uploadEncryptedBlobBytes(
+                        encryptedMirror,
+                        blobID: blobID,
+                        serverURL: fbURL,
+                        keys: keys,
+                        accessKey: accessKey,
+                        session: sharedSession
+                    )
+                    guard ok, let mirrorEnv else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.isRunning else { return }
+                        self.uploadedFallbackBlobByItemID[itemID] = (blobID, blobSize, mime)
+                        if self.uploadedFallbackBlobByItemID.count > 128 {
+                            self.uploadedFallbackBlobByItemID.removeAll(keepingCapacity: false)
+                        }
+                        self.transmitEnvelopeToFallback(mirrorEnv, serverURL: fbURL, keys: keys, accessKey: accessKey)
+                    }
+                }
+            }
+        }
+
+        if preferences.allowPlaintextShortcuts {
+            let ts = Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
+            // 局域网仅登记轻量文件引用（零常驻图片 Data），真正被手机拉取时才按需读取
+            latestShortcutSnapshotBox.setImageFile(url: imageURL, maxBytes: maxImageBytes, createdAtMs: ts)
+            if activeMode == .selfHosted || isHybrid, let remoteURL = fallbackServerURL ?? activeServerURL {
+                if let reused = uploaded.shortcutData {
+                    publishShortcutSnapshotToSelfHosted(
+                        contentType: uploaded.mime,
+                        data: reused,
+                        serverURL: remoteURL,
+                        keys: keys,
+                        accessKey: accessKey
+                    )
+                } else if let compact = Self.prepareCompactImageData(at: imageURL, maxBytes: maxImageBytes) {
+                    publishShortcutSnapshotToSelfHosted(
+                        contentType: compact.mime,
+                        data: compact.data,
+                        serverURL: remoteURL,
+                        keys: keys,
+                        accessKey: accessKey
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: 内部连接与收发循环
+
+    private func startLANMode(preferredPort: UInt16, keys: ShelfSyncCrypto.DerivedKeys, mode: ShelfSyncMode = .lan) {
+        stopInternal(resetState: false)
+        isRunning = true
+        activeMode = mode
+        activeKeys = keys
+        didSeedLANHistory = false
+        state = .connecting
+
+        let relay = ShelfLANRelayServer(
+            bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil
+        )
+        seedLatestShortcutSnapshotFromStore()
+        let snapshotBox = latestShortcutSnapshotBox
+        relay.latestClipboardProvider = { [weak snapshotBox] in
+            snapshotBox?.get()
+        }
+        lanRelayServer = relay
+        lanStartTask = Task { @MainActor [weak self, weak relay] in
+            guard let self, let relay else { return }
+            do {
+                let boundPort = try await relay.start(preferredPort: preferredPort)
+                guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else {
+                    relay.stop()
+                    return
+                }
+                self.activeLANPort = boundPort
+                // 快捷指令签名改为按需触发（手机打开 /pair 或用户在设置页导出时才签名并缓存），
+                // 避免每次 App 冷启动无条件派生 `/usr/bin/shortcuts` 外部子进程浪费 CPU 与内存。
+                guard let localURL = URL(string: "http://127.0.0.1:\(boundPort)") else { return }
+                self.activeServerURL = localURL
+                self.reconnectAttempt = 0
+                self.urlSession = Self.makeEphemeralSession(timeout: 30)
+                self.bindStoreHooks()
+                self.observeSystemWake()
+                self.openWebSocketIfRunning()
+                self.onStateChange?(self.state)
+            } catch {
+                guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else { return }
+                self.state = .error("本机局域网服务启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 双活模式：同时启动本机局域网极速中继 + 外部自部署兜底长连接，手机在 Wi-Fi 与 5G 间切换永不断连。
+    private func startHybridSelfHostedMode(
+        preferredPort: UInt16,
+        fallbackURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys
+    ) {
+        stopInternal(resetState: false)
+        isRunning = true
+        activeMode = .lanWithSelfHosted
+        fallbackServerURL = fallbackURL
+        activeKeys = keys
+        didSeedLANHistory = false
+        reconnectAttempt = 0
+        fallbackReconnectAttempt = 0
+        state = .connecting
+        urlSession = Self.makeEphemeralSession(timeout: 30)
+        seedLatestShortcutSnapshotFromStore()
+        bindStoreHooks()
+        observeSystemWake()
+
+        // 先行建立自部署兜底长连接，不阻塞局域网端口绑定
+        openFallbackWebSocketIfRunning()
+
+        let relay = ShelfLANRelayServer(
+            bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil
+        )
+        let snapshotBox = latestShortcutSnapshotBox
+        relay.latestClipboardProvider = { [weak snapshotBox] in
+            snapshotBox?.get()
+        }
+        lanRelayServer = relay
+        lanStartTask = Task { @MainActor [weak self, weak relay] in
+            guard let self, let relay else { return }
+            do {
+                let boundPort = try await relay.start(preferredPort: preferredPort)
+                guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else {
+                    relay.stop()
+                    return
+                }
+                self.activeLANPort = boundPort
+                guard let localURL = URL(string: "http://127.0.0.1:\(boundPort)") else { return }
+                self.activeServerURL = localURL
+                self.reconnectAttempt = 0
+                self.openWebSocketIfRunning()
+                self.onStateChange?(self.state)
+            } catch {
+                guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else { return }
+                // 局域网中继偶发启动失败时，兜底自部署通道保持工作不中断
+                self.primaryConnected = false
+                if !self.fallbackConnected {
+                    self.state = .error("本机局域网启动失败，正在通过自部署兜底重连：\(error.localizedDescription)")
+                } else {
+                    self.refreshAggregatedState()
+                }
+            }
+        }
+    }
+
+    private func startSelfHostedMode(serverURL: URL, keys: ShelfSyncCrypto.DerivedKeys) {
+        stopInternal(resetState: false)
+        isRunning = true
+        activeMode = .selfHosted
+        activeServerURL = serverURL
+        activeKeys = keys
+        reconnectAttempt = 0
+        urlSession = Self.makeEphemeralSession(timeout: 30)
+        bindStoreHooks()
+        observeSystemWake()
+        openWebSocketIfRunning()
+    }
+
+    private func stopInternal(resetState: Bool) {
+        isRunning = false
+        activeMode = nil
+        didSeedLANHistory = false
+        lanStartTask?.cancel()
+        lanStartTask = nil
+        lanSeedTask?.cancel()
+        lanSeedTask = nil
+        lanRelayServer?.stop()
+        lanRelayServer = nil
+        activeLANPort = 0
+
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+
+        fallbackReconnectTask?.cancel()
+        fallbackReconnectTask = nil
+        fallbackHeartbeatTask?.cancel()
+        fallbackHeartbeatTask = nil
+        fallbackReceiveTask?.cancel()
+        fallbackReceiveTask = nil
+        fallbackWebSocketTask?.cancel(with: .goingAway, reason: nil)
+        fallbackWebSocketTask = nil
+        fallbackServerURL = nil
+        fallbackReconnectAttempt = 0
+        primaryConnected = false
+        fallbackConnected = false
+        fallbackPeers = 1
+        fallbackRTTMs = nil
+        fallbackStatusMessage = nil
+
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+
+        store?.onLocalItemUpserted = nil
+        store?.onLocalItemDeleted = nil
+        store?.setPollInterval(ClipboardHistoryStore.defaultPollInterval)
+
+        activeKeys = nil
+        activeServerURL = nil
+        latestShortcutSnapshotBox.set(nil)
+        downloadingBlobIDs.removeAll(keepingCapacity: false)
+        uploadedBlobByItemID.removeAll(keepingCapacity: false)
+        uploadedFallbackBlobByItemID.removeAll(keepingCapacity: false)
+        seenEventKeys.removeAll(keepingCapacity: false)
+        seenEventSet.removeAll(keepingCapacity: false)
+
+        if resetState {
+            state = .disabled
+        }
+    }
+
+    private func bindStoreHooks() {
+        store?.onLocalItemUpserted = { [weak self] item in
+            self?.pushLocalItem(item)
+        }
+        store?.onLocalItemDeleted = { [weak self] id in
+            self?.pushLocalDelete(id: id)
+        }
+        // 多端同步开启期间将剪贴板变更检测提速至 0.25s（未变化仅比较整数 changeCount，0 分配 0 CPU），
+        // 做到 Mac 复制后极低延迟同步至手机并直接可粘贴。
+        store?.setPollInterval(0.25)
+    }
+
+    private func observeSystemWake() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else { return }
+                self.reconnectAttempt = 0
+                self.openWebSocketIfRunning()
+                if self.activeMode == .lanWithSelfHosted {
+                    self.fallbackReconnectAttempt = 0
+                    self.openFallbackWebSocketIfRunning()
+                }
+            }
+        }
+    }
+
+    private func openWebSocketIfRunning() {
+        guard isRunning,
+              let serverURL = activeServerURL,
+              let keys = activeKeys,
+              let session = urlSession
+        else { return }
+
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+
+        let useAccessKey = (activeMode == .selfHosted)
+        guard let wsURL = buildWebSocketURL(
+            baseURL: serverURL,
+            keys: keys,
+            sinceSeq: preferences.lastSyncedSeq,
+            accessKey: useAccessKey ? preferences.serverAccessKey : ""
+        ) else {
+            if activeMode != .lanWithSelfHosted || !fallbackConnected {
+                state = .error("服务器地址无法转换为 WebSocket 地址")
+            }
+            return
+        }
+
+        if activeMode != .lanWithSelfHosted || !fallbackConnected {
+            state = reconnectAttempt == 0 ? .connecting : .reconnecting(attempt: reconnectAttempt, reason: "正在重新连接")
+        }
+
+        var request = URLRequest(url: wsURL)
+        request.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+        request.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+        if useAccessKey, !preferences.serverAccessKey.isEmpty {
+            request.setValue(preferences.serverAccessKey, forHTTPHeaderField: "X-Access-Key")
+        }
+
+        let wsTask = session.webSocketTask(with: request)
+        wsTask.maximumMessageSize = 2 * 1024 * 1024
+        self.webSocketTask = wsTask
+        wsTask.resume()
+
+        // 首次 RTT 在收到服务端 hello（WebSocket 握手彻底完成）后立刻探测，避免将冷握手耗时误算为 RTT。
+        startHeartbeatLoop(for: wsTask)
+        startReceiveLoop(for: wsTask)
+    }
+
+    private func openFallbackWebSocketIfRunning() {
+        guard isRunning,
+              activeMode == .lanWithSelfHosted,
+              let serverURL = fallbackServerURL,
+              let keys = activeKeys,
+              let session = urlSession
+        else { return }
+
+        fallbackReconnectTask?.cancel()
+        fallbackReconnectTask = nil
+        fallbackHeartbeatTask?.cancel()
+        fallbackHeartbeatTask = nil
+        fallbackReceiveTask?.cancel()
+        fallbackReceiveTask = nil
+        fallbackWebSocketTask?.cancel(with: .goingAway, reason: nil)
+        fallbackWebSocketTask = nil
+
+        guard let wsURL = buildWebSocketURL(
+            baseURL: serverURL,
+            keys: keys,
+            sinceSeq: preferences.fallbackLastSyncedSeq,
+            accessKey: preferences.serverAccessKey
+        ) else {
+            fallbackConnected = false
+            fallbackStatusMessage = "自部署兜底地址无效"
+            refreshAggregatedState()
+            return
+        }
+
+        fallbackStatusMessage = fallbackReconnectAttempt == 0 ? "自部署连接中…" : "自部署重连中…"
+        var request = URLRequest(url: wsURL)
+        request.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+        request.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+        if !preferences.serverAccessKey.isEmpty {
+            request.setValue(preferences.serverAccessKey, forHTTPHeaderField: "X-Access-Key")
+        }
+
+        let wsTask = session.webSocketTask(with: request)
+        wsTask.maximumMessageSize = 2 * 1024 * 1024
+        self.fallbackWebSocketTask = wsTask
+        wsTask.resume()
+
+        startFallbackHeartbeatLoop(for: wsTask)
+        startFallbackReceiveLoop(for: wsTask)
+    }
+
+    private func startFallbackHeartbeatLoop(for wsTask: URLSessionWebSocketTask) {
+        fallbackHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(25))
+                guard !Task.isCancelled, let self, self.fallbackWebSocketTask === wsTask else { return }
+                self.sendFallbackControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+            }
+        }
+    }
+
+    private func startFallbackReceiveLoop(for wsTask: URLSessionWebSocketTask) {
+        fallbackReceiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await wsTask.receive()
+                    guard let self, self.fallbackWebSocketTask === wsTask else { return }
+                    switch message {
+                    case .string(let text):
+                        if let data = text.data(using: .utf8) {
+                            self.handleInboundMessageData(data, channel: .fallback)
+                        }
+                    case .data(let data):
+                        self.handleInboundMessageData(data, channel: .fallback)
+                    @unknown default:
+                        break
+                    }
+                } catch {
+                    guard !Task.isCancelled, let self, self.isRunning, self.fallbackWebSocketTask === wsTask else { return }
+                    self.scheduleFallbackReconnect(reason: error.localizedDescription)
+                    return
+                }
+            }
+        }
+    }
+
+    private func scheduleFallbackReconnect(reason: String) {
+        fallbackHeartbeatTask?.cancel()
+        fallbackHeartbeatTask = nil
+        fallbackWebSocketTask?.cancel(with: .abnormalClosure, reason: nil)
+        fallbackWebSocketTask = nil
+        fallbackConnected = false
+
+        fallbackReconnectAttempt += 1
+        let delaySec = min(30, Int(pow(2.0, Double(min(fallbackReconnectAttempt - 1, 5)))))
+        let rawReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compactReason = rawReason.localizedCaseInsensitiveContains("bad response")
+            ? "服务器拒绝连接，请检查访问密钥或同步口令"
+            : rawReason
+        fallbackStatusMessage = compactReason.isEmpty ? "自部署 \(delaySec)s 后重连" : "自部署异常：\(compactReason)"
+        refreshAggregatedState(fallbackReconnectReason: "\(compactReason)（\(delaySec)s 后重试）")
+
+        fallbackReconnectTask?.cancel()
+        fallbackReconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySec))
+            guard !Task.isCancelled, let self, self.isRunning, self.activeMode == .lanWithSelfHosted else { return }
+            self.openFallbackWebSocketIfRunning()
+        }
+    }
+
+    private func refreshAggregatedState(primaryReconnectReason: String? = nil, fallbackReconnectReason: String? = nil) {
+        guard isRunning else { return }
+        if activeMode != .lanWithSelfHosted {
+            if primaryConnected {
+                state = .connected(peers: currentPeers, rttMs: currentRTTMs)
+            } else if let reason = primaryReconnectReason {
+                state = .reconnecting(attempt: max(1, reconnectAttempt), reason: reason)
+            }
+            return
+        }
+
+        // 双活模式状态汇总：任意一条通道在线即视为已连接，确保切网零中断感知。
+        if primaryConnected || fallbackConnected {
+            let lanExternal = primaryConnected ? max(0, currentPeers - 1) : 0
+            let fbExternal = fallbackConnected ? max(0, fallbackPeers - 1) : 0
+            let totalPeers = 1 + lanExternal + fbExternal
+            let displayRTT: Int?
+            if lanExternal > 0 {
+                displayRTT = currentRTTMs
+            } else if fbExternal > 0 {
+                displayRTT = fallbackRTTMs
+            } else {
+                displayRTT = fallbackRTTMs ?? currentRTTMs
+            }
+            let nextState: ShelfSyncConnectionState = .connected(peers: totalPeers, rttMs: displayRTT)
+            if state == nextState {
+                // 即使 peers/rtt 未变，兜底状态变更也主动通知设置页刷新展示文案。
+                onStateChange?(nextState)
+            } else {
+                state = nextState
+            }
+        } else if let reason = fallbackReconnectReason ?? primaryReconnectReason {
+            state = .reconnecting(attempt: max(1, max(reconnectAttempt, fallbackReconnectAttempt)), reason: reason)
+        } else {
+            state = .connecting
+        }
+    }
+
+    private func startHeartbeatLoop(for wsTask: URLSessionWebSocketTask) {
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(25))
+                guard !Task.isCancelled, let self, self.webSocketTask === wsTask else { return }
+                self.sendControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+            }
+        }
+    }
+
+    private func startReceiveLoop(for wsTask: URLSessionWebSocketTask) {
+        receiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await wsTask.receive()
+                    guard let self, self.webSocketTask === wsTask else { return }
+                    switch message {
+                    case .string(let text):
+                        if let data = text.data(using: .utf8) {
+                            self.handleInboundMessageData(data, channel: .primary)
+                        }
+                    case .data(let data):
+                        self.handleInboundMessageData(data, channel: .primary)
+                    @unknown default:
+                        break
+                    }
+                } catch {
+                    guard !Task.isCancelled, let self, self.isRunning, self.webSocketTask === wsTask else { return }
+                    self.scheduleReconnect(reason: error.localizedDescription)
+                    return
+                }
+            }
+        }
+    }
+
+    private func scheduleReconnect(reason: String) {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        webSocketTask?.cancel(with: .abnormalClosure, reason: nil)
+        webSocketTask = nil
+        primaryConnected = false
+
+        reconnectAttempt += 1
+        let delaySec = min(30, Int(pow(2.0, Double(min(reconnectAttempt - 1, 5)))))
+        let rawReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compactReason: String
+        if activeMode == .selfHosted, rawReason.localizedCaseInsensitiveContains("bad response") {
+            compactReason = "服务器拒绝连接，请检查访问密钥或同步口令"
+        } else {
+            compactReason = rawReason
+        }
+        let displayReason = compactReason.isEmpty ? "\(delaySec)s 后重试" : "\(compactReason)（\(delaySec)s 后重试）"
+        refreshAggregatedState(primaryReconnectReason: displayReason)
+
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySec))
+            guard !Task.isCancelled, let self, self.isRunning else { return }
+            self.openWebSocketIfRunning()
+        }
+    }
+
+    private func handleInboundMessageData(_ data: Data, channel: TransportChannel) {
+        guard let msg = try? JSONDecoder().decode(WSServerMessageDTO.self, from: data) else {
+            return
+        }
+        if let peers = msg.peers {
+            switch channel {
+            case .primary: currentPeers = max(1, peers)
+            case .fallback: fallbackPeers = max(1, peers)
+            }
+        }
+        switch msg.type {
+        case "hello", "snapshot":
+            switch channel {
+            case .primary:
+                reconnectAttempt = 0
+                primaryConnected = true
+                if msg.type == "hello" {
+                    // 握手已就绪：立即发送一次纯长连接 ping 测算真实 RTT，不掺杂 TCP/TLS 冷握手时间。
+                    sendControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+                }
+                if let seq = msg.seq, seq > preferences.lastSyncedSeq {
+                    preferences.lastSyncedSeq = seq
+                }
+            case .fallback:
+                fallbackReconnectAttempt = 0
+                fallbackConnected = true
+                fallbackStatusMessage = nil
+                if msg.type == "hello" {
+                    sendFallbackControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+                }
+                if let seq = msg.seq, seq > preferences.fallbackLastSyncedSeq {
+                    preferences.fallbackLastSyncedSeq = seq
+                }
+            }
+            refreshAggregatedState()
+            if let items = msg.items {
+                // 历史批量追平时不覆盖当前剪贴板，避免一上线就刷掉用户正在粘贴的文本。
+                for env in items {
+                    handleRemoteEnvelope(env, allowAutoCopy: false, channel: channel)
+                }
+            }
+            // 局域网中继首次建连：把 Mac 暂存坞最近 15 条文本/链接/色值/便签及最近 3 张图预热到本机房间，
+            // 让手机一扫码连接立即看到历史内容。
+            if channel == .primary, let mode = activeMode, mode.usesLANRelay, !didSeedLANHistory {
+                didSeedLANHistory = true
+                seedRecentItemsToLANRoom()
+            }
+            lastSyncDate = Date()
+
+        case "event":
+            switch channel {
+            case .primary:
+                reconnectAttempt = 0
+                primaryConnected = true
+                if let seq = msg.seq, seq > preferences.lastSyncedSeq {
+                    preferences.lastSyncedSeq = seq
+                }
+            case .fallback:
+                fallbackReconnectAttempt = 0
+                fallbackConnected = true
+                fallbackStatusMessage = nil
+                if let seq = msg.seq, seq > preferences.fallbackLastSyncedSeq {
+                    preferences.fallbackLastSyncedSeq = seq
+                }
+            }
+            refreshAggregatedState()
+            if let env = msg.item {
+                handleRemoteEnvelope(env, allowAutoCopy: preferences.autoCopyRemoteToPasteboard, channel: channel)
+            }
+            lastSyncDate = Date()
+
+        case "ack":
+            if let seq = msg.seq {
+                switch channel {
+                case .primary:
+                    if seq > preferences.lastSyncedSeq { preferences.lastSyncedSeq = seq }
+                case .fallback:
+                    if seq > preferences.fallbackLastSyncedSeq { preferences.fallbackLastSyncedSeq = seq }
+                }
+            }
+            lastSyncDate = Date()
+
+        case "pong":
+            switch channel {
+            case .primary:
+                if let ts = msg.ts {
+                    currentRTTMs = max(1, Int(Self.epochMsNow() - ts))
+                }
+                reconnectAttempt = 0
+                primaryConnected = true
+            case .fallback:
+                if let ts = msg.ts {
+                    fallbackRTTMs = max(1, Int(Self.epochMsNow() - ts))
+                }
+                fallbackReconnectAttempt = 0
+                fallbackConnected = true
+                fallbackStatusMessage = nil
+            }
+            refreshAggregatedState()
+
+        case "presence":
+            refreshAggregatedState()
+
+        default:
+            break
+        }
+    }
+
+    private func handleRemoteEnvelope(_ env: SyncEnvelopeDTO, allowAutoCopy: Bool, channel: TransportChannel) {
+        if let seq = env.seq {
+            switch channel {
+            case .primary:
+                if seq > preferences.lastSyncedSeq { preferences.lastSyncedSeq = seq }
+            case .fallback:
+                if seq > preferences.fallbackLastSyncedSeq { preferences.fallbackLastSyncedSeq = seq }
+            }
+        }
+        // 严格防自回环：忽略由本机发出的事件。
+        if env.originDeviceId == preferences.deviceID {
+            return
+        }
+
+        let sourceServerURL: URL? = (channel == .fallback) ? fallbackServerURL : activeServerURL
+        let sourceAccessKey: String = (channel == .fallback || activeMode == .selfHosted) ? preferences.serverAccessKey : ""
+
+        if env.op == "delete" {
+            let deleteKey = "\(env.id)#delete"
+            guard insertSeenKey(deleteKey) else { return }
+            if let uuid = UUID(uuidString: env.id) {
+                store?.applyRemoteDeletedItem(id: uuid)
+            }
+            bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
+            return
+        }
+
+        if !env.encrypted, !preferences.allowPlaintextShortcuts {
+            return
+        }
+
+        guard let keys = activeKeys, let rawPayload = env.payload, !rawPayload.isEmpty else {
+            return
+        }
+
+        let payloadData: Data
+        if env.encrypted {
+            guard let combined = Data(base64Encoded: rawPayload),
+                  let plain = try? ShelfSyncCrypto.decrypt(combined, using: keys.aesKey)
+            else {
+                return
+            }
+            payloadData = plain
+        } else {
+            payloadData = Data(rawPayload.utf8)
+        }
+
+        // 跨通道语义内容指纹去重（对明文 JSON 做 SHA-256）：
+        // - 同毫秒内连续修改置顶/收藏 → 明文不同、指纹不同，绝不误丢更新；
+        // - 同一条事件经局域网与自部署双通道到达（seq 与 AES nonce 均不同）→ 明文相同、指纹相同，100% 去重。
+        let payloadDigest = SHA256.hash(data: payloadData).prefix(16).map { String(format: "%02x", $0) }.joined()
+        let dedupKey = "\(env.id)#\(env.op ?? "upsert")#\(payloadDigest)"
+        guard insertSeenKey(dedupKey) else { return }
+
+        guard let payload = try? JSONDecoder().decode(SyncedItemPayload.self, from: payloadData) else {
+            return
+        }
+
+        let itemUUID = UUID(uuidString: env.id) ?? UUID()
+        let createdAt = Date(timeIntervalSince1970: Double(payload.createdAtMs ?? env.createdAt ?? Self.epochMsNow()) / 1000.0)
+        let lastUsedAt = payload.lastUsedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+        let sourceName = payload.sourceAppName ?? env.originDeviceName ?? "远端设备"
+        let isPinned = preferences.syncPinnedAndFavorites ? (payload.isPinned ?? false) : false
+        let isFavorite = preferences.syncPinnedAndFavorites ? (payload.isFavorite ?? false) : false
+
+        if payload.kind == ClipboardItemKind.image.rawValue || (payload.blobId ?? env.blobId) != nil {
+            guard preferences.syncImages,
+                  let blobID = payload.blobId ?? env.blobId,
+                  !blobID.isEmpty,
+                  let serverURL = sourceServerURL
+            else { return }
+            guard !downloadingBlobIDs.contains(blobID) else { return }
+            downloadingBlobIDs.insert(blobID)
+            let encrypted = env.encrypted
+            let mime = payload.imageMime ?? env.contentType ?? "image/jpeg"
+            let ext = mime.contains("png") ? "png" : "jpg"
+
+            Task { [weak self] in
+                defer {
+                    Task { @MainActor [weak self] in
+                        self?.downloadingBlobIDs.remove(blobID)
+                    }
+                }
+                let sharedSession = await MainActor.run { self?.urlSession }
+                let downloaded = await Self.downloadAndDecryptBlob(
+                    blobID: blobID,
+                    encrypted: encrypted,
+                    serverURL: serverURL,
+                    keys: keys,
+                    accessKey: sourceAccessKey,
+                    session: sharedSession
+                )
+                guard let self, let imageData = downloaded, let store = self.store else { return }
+                guard let localURL = store.storeRemoteImageData(imageData, fileExtension: ext) else { return }
+                let title = (payload.title?.isEmpty == false) ? payload.title! : "同步图片"
+                let item = ShelfClipboardItem(
+                    id: itemUUID,
+                    kind: .image,
+                    createdAt: createdAt,
+                    lastUsedAt: lastUsedAt,
+                    title: title,
+                    imagePath: localURL.path,
+                    sourceAppName: sourceName,
+                    isPinned: isPinned,
+                    isFavorite: isFavorite
+                )
+                store.applyRemoteSyncedItem(item, copyToPasteboard: allowAutoCopy)
+                let isFromShortcut = (env.originDeviceId ?? "").hasPrefix("shortcut-")
+                if self.preferences.allowPlaintextShortcuts {
+                    let ts = Int64(createdAt.timeIntervalSince1970 * 1000)
+                    let maxBytes = self.preferences.maxSyncImageMB * 1024 * 1024
+                    self.latestShortcutSnapshotBox.setImageFile(url: localURL, maxBytes: maxBytes, createdAtMs: ts)
+                    if !isFromShortcut, let remoteURL = self.selfHostedShortcutTargetURL() {
+                        self.publishShortcutSnapshotToSelfHosted(
+                            contentType: mime,
+                            data: imageData,
+                            serverURL: remoteURL,
+                            keys: keys,
+                            accessKey: self.preferences.serverAccessKey
+                        )
+                    }
+                }
+                // 双活桥接：把手机通过单通道发来的图片同步镜像到另一通道，确保切网后历史记录完整。
+                self.bridgeImageEnvelopeToOtherChannelIfHybrid(env, plainImageData: imageData, blobID: blobID, from: channel, keys: keys)
+            }
+            return
+        }
+
+        let resolvedKind = ClipboardItemKind(rawValue: payload.kind) ?? .text
+        let text = payload.textContent ?? payload.title ?? ""
+        guard !text.isEmpty else { return }
+        let title = (payload.title?.isEmpty == false)
+            ? payload.title!
+            : ShelfClipboardItem.previewTitle(for: text, maxLength: ClipboardHistoryStore.maximumPreviewLength)
+        let colorHex = payload.colorHex ?? (resolvedKind == .color ? ClipboardColorParser.parse(text)?.hex : nil)
+
+        let item = ShelfClipboardItem(
+            id: itemUUID,
+            kind: resolvedKind,
+            createdAt: createdAt,
+            lastUsedAt: lastUsedAt,
+            title: title,
+            textContent: text,
+            colorHex: colorHex,
+            sourceAppName: sourceName,
+            isPinned: isPinned,
+            isFavorite: isFavorite
+        )
+        store?.applyRemoteSyncedItem(item, copyToPasteboard: allowAutoCopy)
+        bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
+
+        let isFromShortcut = (env.originDeviceId ?? "").hasPrefix("shortcut-")
+        if preferences.allowPlaintextShortcuts, let srvURL = selfHostedShortcutTargetURL() ?? activeServerURL {
+            let ts = Int64(createdAt.timeIntervalSince1970 * 1000)
+            let data = Data(text.utf8)
+            if isFromShortcut {
+                latestShortcutSnapshotBox.set(
+                    LANShortcutClipboardSnapshot(contentType: "text/plain; charset=utf-8", data: data, createdAtMs: ts)
+                )
+            } else {
+                recordAndPublishShortcutSnapshot(
+                    contentType: "text/plain; charset=utf-8",
+                    data: data,
+                    createdAtMs: ts,
+                    serverURL: srvURL,
+                    keys: keys,
+                    accessKey: preferences.serverAccessKey
+                )
+            }
+        }
+    }
+
+    private func selfHostedShortcutTargetURL() -> URL? {
+        switch activeMode {
+        case .selfHosted:
+            return activeServerURL
+        case .lanWithSelfHosted:
+            return fallbackServerURL
+        case .lan, .lanWithTailscale, .none:
+            return nil
+        }
+    }
+
+    /// 双活模式跨通道透传文本/删除信封（保留原始 originDeviceId 防回环）。
+    private func bridgeEnvelopeToOtherChannelIfHybrid(_ env: SyncEnvelopeDTO, from source: TransportChannel) {
+        guard activeMode == .lanWithSelfHosted, let keys = activeKeys else { return }
+        var forwarded = env
+        forwarded.seq = nil
+        switch source {
+        case .primary:
+            if let fbURL = fallbackServerURL {
+                transmitEnvelopeToFallback(forwarded, serverURL: fbURL, keys: keys, accessKey: preferences.serverAccessKey)
+            }
+        case .fallback:
+            if let lanURL = activeServerURL {
+                transmitEnvelopeToPrimary(forwarded, serverURL: lanURL, keys: keys, accessKey: "")
+            }
+        }
+    }
+
+    /// 双活模式跨通道镜像图片 Blob + 信封（确保手机从 Wi-Fi 切 5G 或反之历史图均可见）。
+    private func bridgeImageEnvelopeToOtherChannelIfHybrid(
+        _ env: SyncEnvelopeDTO,
+        plainImageData: Data,
+        blobID: String,
+        from source: TransportChannel,
+        keys: ShelfSyncCrypto.DerivedKeys
+    ) {
+        guard activeMode == .lanWithSelfHosted else { return }
+        let targetURL: URL?
+        let targetAccessKey: String
+        switch source {
+        case .primary:
+            targetURL = fallbackServerURL
+            targetAccessKey = preferences.serverAccessKey
+        case .fallback:
+            targetURL = activeServerURL
+            targetAccessKey = ""
+        }
+        guard let dstURL = targetURL else { return }
+        var forwarded = env
+        forwarded.seq = nil
+        let sharedSession = urlSession
+        Task.detached(priority: .utility) { [weak self] in
+            let uploadBytes: Data
+            if forwarded.encrypted {
+                guard let enc = try? ShelfSyncCrypto.encrypt(plainImageData, using: keys.aesKey) else { return }
+                uploadBytes = enc
+            } else {
+                uploadBytes = plainImageData
+            }
+            let ok = await Self.uploadEncryptedBlobBytes(
+                uploadBytes,
+                blobID: blobID,
+                serverURL: dstURL,
+                keys: keys,
+                accessKey: targetAccessKey,
+                session: sharedSession
+            )
+            guard ok else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.isRunning else { return }
+                switch source {
+                case .primary:
+                    self.transmitEnvelopeToFallback(forwarded, serverURL: dstURL, keys: keys, accessKey: targetAccessKey)
+                case .fallback:
+                    self.transmitEnvelopeToPrimary(forwarded, serverURL: dstURL, keys: keys, accessKey: targetAccessKey)
+                }
+            }
+        }
+    }
+
+    /// 同步启动时从暂存坞最新一条预热 iOS 快捷指令快照（图片仅登记路径引用，冷启动零读盘零解码）。
+    private func seedLatestShortcutSnapshotFromStore() {
+        guard preferences.allowPlaintextShortcuts, let latest = store?.items.first else {
+            latestShortcutSnapshotBox.set(nil)
+            return
+        }
+        let ts = Int64(latest.lastActivityAt.timeIntervalSince1970 * 1000)
+        if latest.kind == .image, preferences.syncImages, let path = latest.imagePath, !path.isEmpty {
+            let maxBytes = preferences.maxSyncImageMB * 1024 * 1024
+            latestShortcutSnapshotBox.setImageFile(
+                url: URL(fileURLWithPath: path),
+                maxBytes: maxBytes,
+                createdAtMs: ts
+            )
+        } else if latest.kind != .file {
+            let text = latest.textContent ?? latest.title
+            if !text.isEmpty {
+                latestShortcutSnapshotBox.set(
+                    LANShortcutClipboardSnapshot(contentType: "text/plain; charset=utf-8", data: Data(text.utf8), createdAtMs: ts)
+                )
+            }
+        }
+    }
+
+    /// 记录最新快捷指令快照（局域网直接读本机内存；自部署模式顺手更新服务端纯内存热槽）。
+    private func recordAndPublishShortcutSnapshot(
+        contentType: String,
+        data: Data,
+        createdAtMs: Int64,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String
+    ) {
+        guard !data.isEmpty else { return }
+        latestShortcutSnapshotBox.set(
+            LANShortcutClipboardSnapshot(contentType: contentType, data: data, createdAtMs: createdAtMs)
+        )
+        guard let remoteURL = selfHostedShortcutTargetURL() else { return }
+        publishShortcutSnapshotToSelfHosted(
+            contentType: contentType,
+            data: data,
+            serverURL: remoteURL,
+            keys: keys,
+            accessKey: accessKey
+        )
+    }
+
+    private func publishShortcutSnapshotToSelfHosted(
+        contentType: String,
+        data: Data,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String
+    ) {
+        guard activeMode?.usesSelfHostedServer == true, !data.isEmpty else { return }
+        let endpoint = serverURL.appendingPathComponent("api/v1/shortcuts/latest")
+        let sharedSession = urlSession
+        Task.detached(priority: .utility) {
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "PUT"
+            req.timeoutInterval = 12
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+            req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+            if !accessKey.isEmpty {
+                req.setValue(accessKey, forHTTPHeaderField: "X-Access-Key")
+            }
+            req.httpBody = data
+            let tempSession = sharedSession == nil ? Self.makeEphemeralSession(timeout: 12) : nil
+            let session = sharedSession ?? tempSession!
+            defer { tempSession?.invalidateAndCancel() }
+            _ = try? await session.data(for: req)
+        }
+    }
+
+    private func makeEncryptedEnvelope(
+        itemID: String,
+        payload: SyncedItemPayload,
+        blobID: String?,
+        blobSize: Int64?,
+        contentType: String?,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        deviceID: String,
+        deviceName: String
+    ) -> SyncEnvelopeDTO? {
+        guard let plain = try? JSONEncoder().encode(payload),
+              let combined = try? ShelfSyncCrypto.encrypt(plain, using: keys.aesKey)
+        else { return nil }
+        return SyncEnvelopeDTO(
+            seq: nil,
+            id: itemID,
+            room: keys.roomID,
+            originDeviceId: deviceID,
+            originDeviceName: deviceName,
+            platform: "macos",
+            op: "upsert",
+            encrypted: true,
+            payload: combined.base64EncodedString(),
+            blobId: blobID,
+            blobSize: blobSize,
+            contentType: contentType,
+            createdAt: Self.epochMsNow()
+        )
+    }
+
+    private func encryptAndTransmit(
+        itemID: String,
+        payload: SyncedItemPayload,
+        blobID: String?,
+        blobSize: Int64?,
+        contentType: String?,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        deviceID: String,
+        deviceName: String,
+        serverURL: URL,
+        accessKey: String,
+        mirrorToFallback: Bool = true
+    ) {
+        guard let env = makeEncryptedEnvelope(
+            itemID: itemID,
+            payload: payload,
+            blobID: blobID,
+            blobSize: blobSize,
+            contentType: contentType,
+            keys: keys,
+            deviceID: deviceID,
+            deviceName: deviceName
+        ) else { return }
+        transmitEnvelope(
+            env,
+            serverURL: serverURL,
+            keys: keys,
+            accessKey: accessKey,
+            mirrorToFallback: mirrorToFallback
+        )
+    }
+
+    private func transmitEnvelope(
+        _ env: SyncEnvelopeDTO,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String,
+        mirrorToFallback: Bool = true
+    ) {
+        let primaryKey = (activeMode == .selfHosted) ? accessKey : ""
+        if activeServerURL != nil {
+            transmitEnvelopeToPrimary(env, serverURL: serverURL, keys: keys, accessKey: primaryKey)
+        }
+        if mirrorToFallback, activeMode == .lanWithSelfHosted, let fbURL = fallbackServerURL {
+            transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
+        }
+    }
+
+    private func transmitEnvelopeToPrimary(
+        _ env: SyncEnvelopeDTO,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String
+    ) {
+        if let ws = webSocketTask, ws.state == .running,
+           let jsonData = try? JSONEncoder().encode(WSPushMessageDTO(type: "push", item: env)),
+           let jsonString = String(data: jsonData, encoding: .utf8)
+        {
+            ws.send(.string(jsonString)) { [weak self] error in
+                if error != nil {
+                    Task { @MainActor [weak self] in
+                        self?.fallbackHTTPPush(env, serverURL: serverURL, keys: keys, accessKey: accessKey)
+                    }
+                }
+            }
+            return
+        }
+        fallbackHTTPPush(env, serverURL: serverURL, keys: keys, accessKey: accessKey)
+    }
+
+    private func transmitEnvelopeToFallback(
+        _ env: SyncEnvelopeDTO,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String
+    ) {
+        if let ws = fallbackWebSocketTask, ws.state == .running,
+           let jsonData = try? JSONEncoder().encode(WSPushMessageDTO(type: "push", item: env)),
+           let jsonString = String(data: jsonData, encoding: .utf8)
+        {
+            ws.send(.string(jsonString)) { [weak self] error in
+                if error != nil {
+                    Task { @MainActor [weak self] in
+                        self?.fallbackHTTPPush(env, serverURL: serverURL, keys: keys, accessKey: accessKey)
+                    }
+                }
+            }
+            return
+        }
+        fallbackHTTPPush(env, serverURL: serverURL, keys: keys, accessKey: accessKey)
+    }
+
+    private func fallbackHTTPPush(
+        _ env: SyncEnvelopeDTO,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String
+    ) {
+        guard let body = try? JSONEncoder().encode(env) else { return }
+        let sharedSession = urlSession
+        Task.detached(priority: .utility) {
+            let tempSession = sharedSession == nil ? Self.makeEphemeralSession(timeout: 15) : nil
+            let session = sharedSession ?? tempSession!
+            defer { tempSession?.invalidateAndCancel() }
+            var req = URLRequest(url: serverURL.appendingPathComponent("api/v1/items"))
+            req.httpMethod = "POST"
+            req.timeoutInterval = 15
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+            req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+            if !accessKey.isEmpty {
+                req.setValue(accessKey, forHTTPHeaderField: "X-Access-Key")
+            }
+            _ = try? await session.data(for: req)
+        }
+    }
+
+    private func sendControlMessage(_ msg: WSControlMessageDTO) {
+        guard let ws = webSocketTask, ws.state == .running,
+              let data = try? JSONEncoder().encode(msg),
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        ws.send(.string(text)) { _ in }
+    }
+
+    private func sendFallbackControlMessage(_ msg: WSControlMessageDTO) {
+        guard let ws = fallbackWebSocketTask, ws.state == .running,
+              let data = try? JSONEncoder().encode(msg),
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        ws.send(.string(text)) { _ in }
+    }
+
+    private func buildWebSocketURL(
+        baseURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        sinceSeq: Int64,
+        accessKey: String
+    ) -> URL? {
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        switch comps.scheme?.lowercased() {
+        case "https": comps.scheme = "wss"
+        case "http": comps.scheme = "ws"
+        case "wss", "ws": break
+        default: comps.scheme = "ws"
+        }
+        let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
+        comps.path = basePath + "/ws"
+        var items = [
+            URLQueryItem(name: "room", value: keys.roomID),
+            URLQueryItem(name: "token", value: keys.authToken),
+            URLQueryItem(name: "since", value: String(sinceSeq)),
+            URLQueryItem(name: "deviceId", value: preferences.deviceID),
+            URLQueryItem(name: "deviceName", value: preferences.deviceName),
+            URLQueryItem(name: "platform", value: "macos"),
+        ]
+        if !accessKey.isEmpty {
+            items.append(URLQueryItem(name: "accessKey", value: accessKey))
+        }
+        comps.queryItems = items
+        return comps.url
+    }
+
+    private func seedRecentItemsToLANRoom() {
+        guard let store,
+              isRunning,
+              let serverURL = activeServerURL,
+              let keys = activeKeys
+        else { return }
+
+        var textItems: [ShelfClipboardItem] = []
+        var imageItems: [ShelfClipboardItem] = []
+        // 按从旧到新顺序推送，保持时间线自然
+        let recent = Array(store.items.prefix(24)).reversed()
+        for item in recent {
+            if item.kind == .file { continue }
+            if item.kind == .image {
+                guard preferences.syncImages, imageItems.count < 3 else { continue }
+                imageItems.append(item)
+            } else {
+                guard textItems.count < 15 else { continue }
+                textItems.append(item)
+            }
+        }
+
+        // 文本轻量条目即时同步
+        for item in textItems {
+            pushLocalItem(item)
+        }
+
+        // 图片条目改为严格串行逐张推送（彻底消除冷启动 3 张大图并发解码叠加内存尖峰），
+        // 推送完成后主动归还临时堆页给系统，保持后台常驻极低 Footprint。
+        lanSeedTask?.cancel()
+        guard !imageItems.isEmpty else { return }
+        let deviceID = preferences.deviceID
+        let deviceName = preferences.deviceName
+        let accessKey = preferences.serverAccessKey
+        let syncPinFav = preferences.syncPinnedAndFavorites
+        let maxImageBytes = preferences.maxSyncImageMB * 1024 * 1024
+
+        lanSeedTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for item in imageItems {
+                guard !Task.isCancelled, self.isRunning else { return }
+                guard let path = item.imagePath, !path.isEmpty else { continue }
+                await self.pushLocalImageItem(
+                    item,
+                    imageURL: URL(fileURLWithPath: path),
+                    maxImageBytes: maxImageBytes,
+                    cachedBlob: self.uploadedBlobByItemID[item.id],
+                    deviceID: deviceID,
+                    deviceName: deviceName,
+                    serverURL: serverURL,
+                    keys: keys,
+                    accessKey: accessKey,
+                    syncPinFav: syncPinFav
+                )
+            }
+            guard !Task.isCancelled else { return }
+            IdleMemoryReclaimer.shared.schedule(after: 2.0)
+        }
+    }
+
+    private func insertSeenKey(_ key: String) -> Bool {
+        if seenEventSet.contains(key) { return false }
+        seenEventSet.insert(key)
+        seenEventKeys.append(key)
+        if seenEventKeys.count > 256 {
+            let oldest = seenEventKeys.removeFirst()
+            seenEventSet.remove(oldest)
+        }
+        return true
+    }
+
+    // MARK: 后台低内存图片压缩、加密上传与流式下载解密
+
+    private nonisolated static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = max(timeout, 60)
+        return URLSession(configuration: cfg)
+    }
+
+    private nonisolated static func epochMsNow() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    private nonisolated static func uploadEncryptedBlobBytes(
+        _ encrypted: Data,
+        blobID: String,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String,
+        session sharedSession: URLSession? = nil
+    ) async -> Bool {
+        let url = serverURL.appendingPathComponent("api/v1/blobs/\(blobID)")
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 30
+        req.httpBody = encrypted
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+        req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+        if !accessKey.isEmpty {
+            req.setValue(accessKey, forHTTPHeaderField: "X-Access-Key")
+        }
+        let tempSession = sharedSession == nil ? makeEphemeralSession(timeout: 30) : nil
+        let session = sharedSession ?? tempSession!
+        defer { tempSession?.invalidateAndCancel() }
+        guard let (_, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200
+        else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func prepareAndUploadEncryptedImage(
+        fileURL: URL,
+        maxBytes: Int,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String,
+        keepCompactDataForShortcut: Bool = false,
+        keepEncryptedDataForMirror: Bool = false,
+        session sharedSession: URLSession? = nil
+    ) async -> (blobId: String, size: Int64, mime: String, width: Int, height: Int, shortcutData: Data?, encryptedData: Data?)? {
+        await Task.detached(priority: .utility) {
+            guard let prepared = prepareCompactImageData(at: fileURL, maxBytes: maxBytes) else {
+                return nil
+            }
+            guard let encrypted = try? ShelfSyncCrypto.encrypt(prepared.data, using: keys.aesKey) else {
+                return nil
+            }
+            let blobID = "mac-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(20)
+            let ok = await uploadEncryptedBlobBytes(
+                encrypted,
+                blobID: String(blobID),
+                serverURL: serverURL,
+                keys: keys,
+                accessKey: accessKey,
+                session: sharedSession
+            )
+            guard ok else { return nil }
+            let shortcutBytes = keepCompactDataForShortcut ? prepared.data : nil
+            let mirrorBytes = keepEncryptedDataForMirror ? encrypted : nil
+            return (String(blobID), Int64(encrypted.count), prepared.mime, prepared.width, prepared.height, shortcutBytes, mirrorBytes)
+        }.value
+    }
+
+    /// 用 ImageIO 零像素读取元数据并按需降采样压缩图片：
+    /// 原始 PNG/JPEG 体积已满足上限时直接透传原字节，彻底避免为读宽高白白解码 10+ MB RGBA 位图。
+    private nonisolated static func prepareCompactImageData(
+        at fileURL: URL,
+        maxBytes: Int
+    ) -> (data: Data, mime: String, width: Int, height: Int)? {
+        autoreleasepool {
+            let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, srcOpts) else {
+                return nil
+            }
+
+            // 1. 纯文件头读取像素尺寸（0 字节像素内存解码）
+            var width = 0
+            var height = 0
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                let rawW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+                let rawH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+                let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                if (5...8).contains(orientation) {
+                    width = rawH
+                    height = rawW
+                } else {
+                    width = rawW
+                    height = rawH
+                }
+            }
+
+            // 2. 若原文件已是标准 PNG/JPEG 且体积在上限内，直接发原图保真（完全跳过位图解码，零内存峰值）
+            let ext = fileURL.pathExtension.lowercased()
+            let isStandardWebFormat = (ext == "png" || ext == "jpg" || ext == "jpeg")
+            if isStandardWebFormat,
+               let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+               fileSize > 0, fileSize <= maxBytes,
+               let raw = try? Data(contentsOf: fileURL),
+               raw.count <= maxBytes
+            {
+                let mime = (ext == "jpg" || ext == "jpeg") ? "image/jpeg" : "image/png"
+                return (raw, mime, width, height)
+            }
+
+            // 3. 仅超限时才通过 ImageIO 硬件降采样并渐进压为高质量 JPEG
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceThumbnailMaxPixelSize: 2048,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+                return nil
+            }
+            let outW = cgImage.width
+            let outH = cgImage.height
+
+            for quality in [0.85, 0.72, 0.58] {
+                let outData = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(
+                    outData,
+                    UTType.jpeg.identifier as CFString,
+                    1,
+                    nil
+                ) else { continue }
+                let props = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+                CGImageDestinationAddImage(dest, cgImage, props)
+                if CGImageDestinationFinalize(dest), outData.length <= maxBytes {
+                    return (outData as Data, "image/jpeg", outW, outH)
+                }
+            }
+            return nil
+        }
+    }
+
+    private nonisolated static func downloadAndDecryptBlob(
+        blobID: String,
+        encrypted: Bool,
+        serverURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String,
+        session sharedSession: URLSession? = nil
+    ) async -> Data? {
+        await Task.detached(priority: .utility) {
+            let url = serverURL.appendingPathComponent("api/v1/blobs/\(blobID)")
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 30
+            req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+            req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+            if !accessKey.isEmpty {
+                req.setValue(accessKey, forHTTPHeaderField: "X-Access-Key")
+            }
+            let tempSession = sharedSession == nil ? makeEphemeralSession(timeout: 30) : nil
+            let session = sharedSession ?? tempSession!
+            defer { tempSession?.invalidateAndCancel() }
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse,
+                  http.statusCode == 200
+            else {
+                return nil
+            }
+            if encrypted {
+                return try? ShelfSyncCrypto.decrypt(data, using: keys.aesKey)
+            }
+            return data
+        }.value
+    }
+}

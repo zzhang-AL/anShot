@@ -1,0 +1,594 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// testWSClient 是一个轻量纯标准库 RFC 6455 测试客户端，用于验证服务端真实 WebSocket 行为。
+type testWSClient struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func dialTestWS(t *testing.T, wsURL string) *testWSClient {
+	t.Helper()
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		t.Fatalf("解析 WS URL 失败: %v", err)
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 3*time.Second)
+	if err != nil {
+		t.Fatalf("连接测试服务器失败: %v", err)
+	}
+	keyBytes := make([]byte, 16)
+	_, _ = rand.Read(keyBytes)
+	wsKey := base64.StdEncoding.EncodeToString(keyBytes)
+	path := u.RequestURI()
+	req := "GET " + path + " HTTP/1.1\r\n" +
+		"Host: " + u.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		_ = conn.Close()
+		t.Fatalf("发送 WS 握手失败: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("读取 WS 握手响应失败: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = conn.Close()
+		t.Fatalf("期望 101 Switching Protocols，实际 %d", resp.StatusCode)
+	}
+	h := sha1.Sum([]byte(wsKey + wsGUID))
+	expectedAccept := base64.StdEncoding.EncodeToString(h[:])
+	if got := resp.Header.Get("Sec-WebSocket-Accept"); got != expectedAccept {
+		_ = conn.Close()
+		t.Fatalf("Sec-WebSocket-Accept 不匹配: got=%s want=%s", got, expectedAccept)
+	}
+	return &testWSClient{conn: conn, br: br}
+}
+
+func (c *testWSClient) Close() { _ = c.conn.Close() }
+
+func (c *testWSClient) WriteJSON(t *testing.T, v any) {
+	t.Helper()
+	payload, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("JSON 序列化失败: %v", err)
+	}
+	var mask [4]byte
+	_, _ = rand.Read(mask[:])
+	var hdr bytes.Buffer
+	hdr.WriteByte(0x80 | wsOpText)
+	n := len(payload)
+	switch {
+	case n < 126:
+		hdr.WriteByte(0x80 | byte(n))
+	case n <= 65535:
+		hdr.WriteByte(0x80 | 126)
+		var ext [2]byte
+		binary.BigEndian.PutUint16(ext[:], uint16(n))
+		hdr.Write(ext[:])
+	default:
+		hdr.WriteByte(0x80 | 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(n))
+		hdr.Write(ext[:])
+	}
+	hdr.Write(mask[:])
+	masked := make([]byte, n)
+	for i := 0; i < n; i++ {
+		masked[i] = payload[i] ^ mask[i%4]
+	}
+	hdr.Write(masked)
+	if _, err := c.conn.Write(hdr.Bytes()); err != nil {
+		t.Fatalf("写 WS 帧失败: %v", err)
+	}
+}
+
+func (c *testWSClient) ReadMessage(t *testing.T, timeout time.Duration) wsOutboundMessage {
+	t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
+	for {
+		var h [2]byte
+		if _, err := io.ReadFull(c.br, h[:]); err != nil {
+			t.Fatalf("读 WS 帧头失败: %v", err)
+		}
+		op := h[0] & 0x0f
+		length := uint64(h[1] & 0x7f)
+		switch length {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+				t.Fatalf("读 WS 16位长度失败: %v", err)
+			}
+			length = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+				t.Fatalf("读 WS 64位长度失败: %v", err)
+			}
+			length = binary.BigEndian.Uint64(ext[:])
+		}
+		buf := make([]byte, length)
+		if _, err := io.ReadFull(c.br, buf); err != nil {
+			t.Fatalf("读 WS 载荷失败: %v", err)
+		}
+		if op == wsOpText {
+			var msg wsOutboundMessage
+			if err := json.Unmarshal(buf, &msg); err != nil {
+				t.Fatalf("解析服务端 WS 消息失败: %v", err)
+			}
+			return msg
+		}
+	}
+}
+
+func (c *testWSClient) ReadUntilType(t *testing.T, wantType string, timeout time.Duration) wsOutboundMessage {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		msg := c.ReadMessage(t, time.Until(deadline))
+		if msg.Type == wantType {
+			return msg
+		}
+	}
+	t.Fatalf("在超时时间内未收到类型 %s 的 WS 消息", wantType)
+	return wsOutboundMessage{}
+}
+
+func newTestServer(t *testing.T, maxItems int, maxBlobBytes int64, accessKey string) (*httptest.Server, *SyncStore, string) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := NewSyncStore(dir, maxItems, maxBlobBytes, 50*1024*1024)
+	if err != nil {
+		t.Fatalf("创建 SyncStore 失败: %v", err)
+	}
+	srv := NewSyncServer(store, accessKey)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return ts, store, dir
+}
+
+func TestHealthAndPWAStaticRoutes(t *testing.T) {
+	// RFC 6455 §4.2.2 官方握手向量回归校验
+	sum := sha1.Sum([]byte("dGhlIHNhbXBsZSBub25jZQ==" + wsGUID))
+	if got := base64.StdEncoding.EncodeToString(sum[:]); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("RFC 6455 wsGUID 校验失败: got=%s", got)
+	}
+	ts, _, _ := newTestServer(t, 100, 1024*1024, "")
+
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("请求 /healthz 失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz 状态码错误: %d", resp.StatusCode)
+	}
+
+	pairResp, err := http.Get(ts.URL + "/pair")
+	if err != nil {
+		t.Fatalf("请求 /pair 失败: %v", err)
+	}
+	defer pairResp.Body.Close()
+	body, _ := io.ReadAll(pairResp.Body)
+	if pairResp.StatusCode != http.StatusOK || !strings.Contains(string(body), "anShot") {
+		t.Fatalf("配对引导页入口异常: status=%d", pairResp.StatusCode)
+	}
+
+	cryptoResp, err := http.Get(ts.URL + "/crypto.js")
+	if err != nil {
+		t.Fatalf("请求 /crypto.js 失败: %v", err)
+	}
+	defer cryptoResp.Body.Close()
+	if cryptoResp.StatusCode != http.StatusOK {
+		t.Fatalf("crypto.js 未正确嵌入: status=%d", cryptoResp.StatusCode)
+	}
+
+	profileResp, err := http.Get(ts.URL + "/api/v1/shortcuts/profile")
+	if err != nil {
+		t.Fatalf("请求 /api/v1/shortcuts/profile 失败: %v", err)
+	}
+	defer profileResp.Body.Close()
+	var profile map[string]any
+	_ = json.NewDecoder(profileResp.Body).Decode(&profile)
+	if profileResp.StatusCode != http.StatusOK || !strings.Contains(profile["androidApkUrl"].(string), "github.com/zzhang-AL/anShot") {
+		t.Fatalf("shortcuts profile 异常: status=%d body=%+v", profileResp.StatusCode, profile)
+	}
+
+	scResp, err := http.Get(ts.URL + "/shortcuts/anShot-Sync.shortcut")
+	if err != nil {
+		t.Fatalf("请求预签名快捷指令失败: %v", err)
+	}
+	defer scResp.Body.Close()
+	scBytes, _ := io.ReadAll(scResp.Body)
+	if scResp.StatusCode != http.StatusOK || len(scBytes) < 4 || string(scBytes[:4]) != "AEA1" {
+		t.Fatalf("预签名快捷指令文件异常: status=%d len=%d", scResp.StatusCode, len(scBytes))
+	}
+	if !strings.Contains(scResp.Header.Get("Content-Disposition"), "anShot-Sync.shortcut") {
+		t.Fatalf("快捷指令响应缺少 attachment 头: %q", scResp.Header.Get("Content-Disposition"))
+	}
+}
+
+func TestRoomAuthAndAccessKeyEnforcement(t *testing.T) {
+	ts, _, _ := newTestServer(t, 100, 1024*1024, "secret-access-key")
+
+	// 无 Access Key 拒绝
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/items", nil)
+	req.Header.Set("X-Sync-Room", "room_test_00001")
+	req.Header.Set("Authorization", "Bearer token_valid_1234567890")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("缺少 accessKey 应返回 403，实际 %d", resp.StatusCode)
+	}
+
+	// 首次携带正确 Access Key 绑定房间成功
+	req.Header.Set("X-Access-Key", "secret-access-key")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("首次房间绑定应返回 200，实际 %d", resp2.StatusCode)
+	}
+
+	// 换错误房间令牌应返回 401
+	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/items", nil)
+	badReq.Header.Set("X-Access-Key", "secret-access-key")
+	badReq.Header.Set("X-Sync-Room", "room_test_00001")
+	badReq.Header.Set("Authorization", "Bearer token_wrong_9999999999")
+	resp3, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("错误房间令牌应返回 401，实际 %d", resp3.StatusCode)
+	}
+}
+
+func TestWebSocketRealtimeBroadcastAndCatchUp(t *testing.T) {
+	ts, _, _ := newTestServer(t, 100, 1024*1024, "")
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	room := "0123456789abcdef0123456789abcdef"
+	token := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+	mac := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&deviceId=mac-1&deviceName=Mac&platform=macos")
+	defer mac.Close()
+	hello1 := mac.ReadUntilType(t, "hello", 2*time.Second)
+	if hello1.Peers != 1 {
+		t.Fatalf("期望 1 台在线设备，实际 %d", hello1.Peers)
+	}
+
+	phone := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&deviceId=ios-1&deviceName=iPhone&platform=ios")
+	defer phone.Close()
+	hello2 := phone.ReadUntilType(t, "hello", 2*time.Second)
+	if hello2.Peers != 2 {
+		t.Fatalf("期望 2 台在线设备，实际 %d", hello2.Peers)
+	}
+
+	// Mac 推送一条加密信封，iPhone 应在极低延迟内收到 event
+	start := time.Now()
+	mac.WriteJSON(t, map[string]any{
+		"type":      "push",
+		"id":        "item-001",
+		"op":        "upsert",
+		"encrypted": true,
+		"payload":   "ZW5jcnlwdGVkLXBheWxvYWQ=",
+	})
+	ack := mac.ReadUntilType(t, "ack", 2*time.Second)
+	if ack.Seq != 1 {
+		t.Fatalf("期望 ack seq=1，实际 %d", ack.Seq)
+	}
+	ev := phone.ReadUntilType(t, "event", 2*time.Second)
+	elapsed := time.Since(start)
+	if ev.Item == nil || ev.Item.ID != "item-001" || ev.Item.Payload != "ZW5jcnlwdGVkLXBheWxvYWQ=" {
+		t.Fatalf("收到的广播内容异常: %+v", ev)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("本地广播延迟过高: %v", elapsed)
+	}
+
+	// 新设备携带 since=0 重连可立刻追平 seq=1 历史，携带 since=1 则无重复下发
+	android := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&since=0&deviceId=and-1&platform=android")
+	defer android.Close()
+	hello3 := android.ReadUntilType(t, "hello", 2*time.Second)
+	if len(hello3.Items) != 1 || hello3.Items[0].ID != "item-001" {
+		t.Fatalf("断线追平历史异常: %+v", hello3.Items)
+	}
+
+	androidCaughtUp := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&since=1&deviceId=and-2&platform=android")
+	defer androidCaughtUp.Close()
+	hello4 := androidCaughtUp.ReadUntilType(t, "hello", 2*time.Second)
+	if len(hello4.Items) != 0 || hello4.Seq != 1 {
+		t.Fatalf("since=1 应返回空增量且 seq=1，实际 len=%d seq=%d", len(hello4.Items), hello4.Seq)
+	}
+}
+
+func TestBlobStreamingLimitAndRetentionCleanup(t *testing.T) {
+	// 故意设置单房间最多保留 2 条，单 Blob 上限 1024 字节
+	ts, _, dataDir := newTestServer(t, 2, 1024, "")
+	room := "room_blob_test_001"
+	token := "token_blob_test_0123456789abcdef"
+
+	// 上传合法加密 Blob
+	blobData := bytes.Repeat([]byte{0x5A}, 512)
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/blobs/blob_first_0001", bytes.NewReader(blobData))
+	putReq.Header.Set("X-Sync-Room", room)
+	putReq.Header.Set("Authorization", "Bearer "+token)
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("上传 Blob 失败: %d", putResp.StatusCode)
+	}
+
+	// 下载校验内容完全一致
+	getReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/blobs/blob_first_0001", nil)
+	getReq.Header.Set("X-Sync-Room", room)
+	getReq.Header.Set("Authorization", "Bearer "+token)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBlob, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if !bytes.Equal(gotBlob, blobData) {
+		t.Fatalf("下载 Blob 数据不匹配")
+	}
+
+	// 超限 Blob 应被拒绝
+	bigReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/blobs/blob_too_big_01", bytes.NewReader(bytes.Repeat([]byte{1}, 2048)))
+	bigReq.Header.Set("X-Sync-Room", room)
+	bigReq.Header.Set("Authorization", "Bearer "+token)
+	bigResp, err := http.DefaultClient.Do(bigReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("超限 Blob 应返回 400，实际 %d", bigResp.StatusCode)
+	}
+
+	// 写入 3 条记录触发 maxItems=2 裁剪，第 1 条关联的 Blob 文件应自动从磁盘删除
+	postItem := func(id, blobID string) {
+		body, _ := json.Marshal(SyncEnvelope{ID: id, Encrypted: true, Payload: "e30=", BlobID: blobID, BlobSize: 512})
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/items", bytes.NewReader(body))
+		r.Header.Set("X-Sync-Room", room)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	postItem("it-1", "blob_first_0001")
+	postItem("it-2", "")
+	postItem("it-3", "")
+
+	droppedPath := filepath.Join(dataDir, "blobs", room, "blob_first_0001.bin")
+	if _, err := os.Stat(droppedPath); !os.IsNotExist(err) {
+		t.Fatalf("被裁剪条目的关联 Blob 应已从磁盘清理，但仍存在: %s", droppedPath)
+	}
+}
+
+func TestShortcutPushAndLatestEndpoints(t *testing.T) {
+	ts, _, _ := newTestServer(t, 50, 1024*1024, "")
+	room := "room_shortcut_001"
+	token := "token_shortcut_0123456789abcdef"
+
+	// 推送文本（模拟 iOS 快捷指令）
+	pushReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/shortcuts/push", strings.NewReader("来自 iPhone 快捷指令的验证码 849201"))
+	pushReq.Header.Set("X-Sync-Room", room)
+	pushReq.Header.Set("Authorization", "Bearer "+token)
+	pushReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	pushReq.Header.Set("X-Device-Name", "iPhone 16 Pro")
+	pushResp, err := http.DefaultClient.Do(pushReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushResp.Body.Close()
+	if pushResp.StatusCode != http.StatusOK {
+		t.Fatalf("快捷指令文本推送失败: %d", pushResp.StatusCode)
+	}
+
+	// 拉取最新文本
+	latestReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/shortcuts/latest", nil)
+	latestReq.Header.Set("X-Sync-Room", room)
+	latestReq.Header.Set("Authorization", "Bearer "+token)
+	latestResp, err := http.DefaultClient.Do(latestReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latestText, _ := io.ReadAll(latestResp.Body)
+	latestResp.Body.Close()
+	if string(latestText) != "来自 iPhone 快捷指令的验证码 849201" {
+		t.Fatalf("快捷指令拉取结果异常: %q", string(latestText))
+	}
+
+	// 推送图片二进制（模拟 iOS 快捷指令带 application/octet-stream 依靠魔数自动识别 PNG）
+	pngHeader := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03}
+	imgReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/shortcuts/push", bytes.NewReader(pngHeader))
+	imgReq.Header.Set("X-Sync-Room", room)
+	imgReq.Header.Set("Authorization", "Bearer "+token)
+	imgReq.Header.Set("Content-Type", "application/octet-stream")
+	imgResp, err := http.DefaultClient.Do(imgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved SyncEnvelope
+	_ = json.NewDecoder(imgResp.Body).Decode(&saved)
+	imgResp.Body.Close()
+	if imgResp.StatusCode != http.StatusOK || saved.BlobID == "" || saved.ContentType != "image/png" {
+		t.Fatalf("快捷指令图片魔数推送失败: status=%d env=%+v", imgResp.StatusCode, saved)
+	}
+
+	// Mac 端更新纯内存最新热槽 → iOS 快捷指令 GET 直接拿回最新文本/图片
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/shortcuts/latest", strings.NewReader("来自 Mac 端复制的新文本"))
+	putReq.Header.Set("X-Sync-Room", room)
+	putReq.Header.Set("Authorization", "Bearer "+token)
+	putReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("更新快捷指令热槽失败: %d", putResp.StatusCode)
+	}
+
+	getLatest2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/shortcuts/latest", nil)
+	getLatest2.Header.Set("X-Sync-Room", room)
+	getLatest2.Header.Set("Authorization", "Bearer "+token)
+	latestResp2, err := http.DefaultClient.Do(getLatest2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latestBytes2, _ := io.ReadAll(latestResp2.Body)
+	latestResp2.Body.Close()
+	if string(latestBytes2) != "来自 Mac 端复制的新文本" {
+		t.Fatalf("拉取 Mac 热槽文本异常: %q", string(latestBytes2))
+	}
+}
+
+func TestShortcutSmartSyncEndpoint(t *testing.T) {
+	ts, _, _ := newTestServer(t, 50, 2*1024*1024, "")
+	room := "room_smart_sync_01"
+	token := "token_smart_sync_0123456789abcdef"
+
+	callSync := func(body []byte, ct string, query string) (int, string, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/shortcuts/sync"+query, bytes.NewReader(body))
+		req.Header.Set("X-Sync-Room", room)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header.Get("X-AnShot-Action"), out
+	}
+
+	// 1) Mac 先更新最新文本 → 手机空剪贴板（含 {"text":""} JSON）同步应自动拉取，绝不误推送 JSON 字符串
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/shortcuts/latest", strings.NewReader("来自 Mac 的最新文本 A"))
+	putReq.Header.Set("X-Sync-Room", room)
+	putReq.Header.Set("Authorization", "Bearer "+token)
+	putReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	resp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	code, action, body := callSync([]byte(`{"text":""}`), "application/json", "")
+	if code != 200 || action != "pulled" || string(body) != "来自 Mac 的最新文本 A" {
+		t.Fatalf("空 JSON 剪贴板应拉取 Mac 文本，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
+
+	// 2) 手机未变再触发 → 应返回哨兵 noop，绝不重复推送
+	code, action, body = callSync([]byte(`{"text":"来自 Mac 的最新文本 A"}`), "application/json", "")
+	if code != 200 || action != "noop" || string(body) != shortcutSyncedSentinel {
+		t.Fatalf("相同内容应 noop，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
+
+	// 3) 手机复制新 URL 通过 JSON 推送 → 原样保存 URL，不被抓成 HTML
+	code, action, body = callSync([]byte(`{"text":"https://github.com/zzhang-AL/anShot"}`), "application/json", "")
+	if code != 200 || action != "pushed" || string(body) != shortcutSyncedSentinel {
+		t.Fatalf("手机 URL JSON 应自动推送，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
+
+	// 4) Mac 更新为新文本 C，而手机剪贴板仍停留在旧的 URL → 自动拉取 C
+	putReq2, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/shortcuts/latest", strings.NewReader("Mac 新复制内容 C"))
+	putReq2.Header.Set("X-Sync-Room", room)
+	putReq2.Header.Set("Authorization", "Bearer "+token)
+	putReq2.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	resp2, err := http.DefaultClient.Do(putReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+
+	code, action, body = callSync([]byte(`{"text":"https://github.com/zzhang-AL/anShot"}`), "application/json", "")
+	if code != 200 || action != "pulled" || string(body) != "Mac 新复制内容 C" {
+		t.Fatalf("手机未变且 Mac 更新时应自动拉取，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
+
+	// 5) 图片重编码防回环：Mac 放入 PNG，手机先拉取，再上传同一画面重编码后的 JPEG，应识别为同一张图返回 noop
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			if x < 32 && y < 32 {
+				img.Set(x, y, color.RGBA{R: 20, G: 30, B: 50, A: 255})
+			} else {
+				img.Set(x, y, color.RGBA{R: 230, G: 240, B: 250, A: 255})
+			}
+		}
+	}
+	var pngBuf, jpgBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	_ = jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 85})
+
+	putImgReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/shortcuts/latest", bytes.NewReader(pngBuf.Bytes()))
+	putImgReq.Header.Set("X-Sync-Room", room)
+	putImgReq.Header.Set("Authorization", "Bearer "+token)
+	putImgReq.Header.Set("Content-Type", "image/png")
+	respImg, err := http.DefaultClient.Do(putImgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respImg.Body.Close()
+
+	code, action, body = callSync([]byte("Mac 新复制内容 C"), "text/plain; charset=utf-8", "")
+	if code != 200 || action != "pulled" || len(body) != pngBuf.Len() {
+		t.Fatalf("应拉取 Mac 新 PNG，实际 code=%d action=%q len=%d", code, action, len(body))
+	}
+
+	code, action, body = callSync(jpgBuf.Bytes(), "application/octet-stream", "")
+	if code != 200 || action != "noop" || string(body) != shortcutSyncedSentinel {
+		t.Fatalf("iOS 重编码同图应识别防回环返回 noop，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
+
+	// 6) 共享菜单强制推送 force=push
+	code, action, body = callSync([]byte("来自相册/浏览器共享直传"), "text/plain; charset=utf-8", "?force=push")
+	if code != 200 || action != "pushed" || string(body) != shortcutSyncedSentinel {
+		t.Fatalf("force=push 应强制推送，实际 code=%d action=%q", code, action)
+	}
+}

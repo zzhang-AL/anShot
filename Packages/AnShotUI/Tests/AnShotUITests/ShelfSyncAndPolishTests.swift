@@ -1,0 +1,1046 @@
+import AnShotCore
+import AppKit
+import CryptoKit
+import Foundation
+import Testing
+
+@testable import AnShotUI
+
+@MainActor
+private final class SyncTestShortcutHost: ShortcutHosting {
+    func applyCaptureShortcut(_ shortcut: Shortcut) -> String? { nil }
+    func suspendCaptureShortcut() -> Bool { true }
+    func resumeCaptureShortcut() -> String? { nil }
+    func applyPinToggleShortcut(_ shortcut: Shortcut) -> String? { nil }
+    func suspendPinToggleShortcut() -> Bool { true }
+    func resumePinToggleShortcut() -> String? { nil }
+}
+
+@Suite("暂存坞优化与多端实时加密同步")
+@MainActor
+struct ShelfSyncAndPolishTests {
+
+    private func makeTemporaryRoot() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anshot-sync-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeDefaults() throws -> (UserDefaults, String) {
+        let suiteName = "com.anshot.test.sync.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        return (defaults, suiteName)
+    }
+
+    private func makeSmallPNG() throws -> Data {
+        let rep = try #require(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 32,
+                pixelsHigh: 24,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+        )
+        for y in 0..<24 {
+            for x in 0..<32 {
+                rep.setColor(NSColor(srgbRed: CGFloat(x) / 31, green: CGFloat(y) / 23, blue: 0.65, alpha: 1), atX: x, y: y)
+            }
+        }
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+
+    // MARK: 1. 跨端端到端加密协议字节级一致性（macOS CryptoKit ↔ PWA WebCrypto / 纯 JS / OpenSSL）
+
+    @Test("HKDF-SHA256 与 AES-256-GCM 与移动端 JS / OpenSSL 100% 字节级互通")
+    func crossPlatformCryptoVectorExactMatch() throws {
+        let passphrase = "anShot-demo-口令-2026!"
+        let keys = ShelfSyncCrypto.deriveKeys(passphrase: passphrase)
+
+        // 与 Node OpenSSL + sync-server/web/crypto.js 交叉核对过的确定性向量
+        #expect(keys.roomID == "d8da41e948ad8d8bcde6fc08907c4620")
+        #expect(keys.authToken == "4165a009eae37d727f3ca59af5382cbb6c7500f56a7a93aa46f334facaef0f7d")
+
+        // 直接使用 Swift CryptoKit 解密由移动端 JS 生成的 AES-256-GCM 密文
+        let jsCipherB64 = "AQIDBAUGBwgJCgsMfw/eCrmlqmfosPIX4Gk0eYYT8MJhHHLmnQODsZzOGTVS4jj2B3sOcQtgq1SJjClCJCx2Hh0HG81eFDRI+DeNn1vbem/rrnbAO7SE39MLHzDPe3CUq5CvaTmKwQdwD9oNig=="
+        let jsCombined = try #require(Data(base64Encoded: jsCipherB64))
+        let decrypted = try ShelfSyncCrypto.decrypt(jsCombined, using: keys.aesKey)
+        let text = String(data: decrypted, encoding: .utf8)
+        #expect(text == "你好 anShot 跨端加密同步测试 🚀 1234567890 abcdefghijklmnopqrstuvwxyz")
+
+        // 反向：使用相同固定 nonce 在 Swift 加密，密文必须与 JS/OpenSSL 完全逐字节一致
+        let nonce = try AES.GCM.Nonce(data: Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]))
+        let swiftCombined = try ShelfSyncCrypto.encrypt(
+            Data("你好 anShot 跨端加密同步测试 🚀 1234567890 abcdefghijklmnopqrstuvwxyz".utf8),
+            using: keys.aesKey,
+            nonce: nonce
+        )
+        #expect(swiftCombined.base64EncodedString() == jsCipherB64)
+
+        // 篡改密文任意 1 bit 必须抛错拒绝
+        var tampered = swiftCombined
+        tampered[15] ^= 0xFF
+        #expect(throws: (any Error).self) {
+            _ = try ShelfSyncCrypto.decrypt(tampered, using: keys.aesKey)
+        }
+    }
+
+    @Test("智能扫码引导链接使用 /pair#s= 片段编码，原生客户端协议使用 anshot-sync://pair 且均可生成清晰二维码")
+    func pairingURLAndQRCodeGeneration() throws {
+        _ = NSApplication.shared
+        let url = try #require(
+            ShelfSyncCrypto.smartPairingURL(
+                serverURL: "https://sync.example.com/",
+                passphrase: "abcd-efgh-2345",
+                accessKey: "my-key"
+            )
+        )
+        #expect(url.absoluteString.hasPrefix("https://sync.example.com/pair#s="))
+        let fragment = try #require(url.fragment)
+        #expect(fragment.hasPrefix("s="))
+
+        // 解码 base64url 验证参数无损
+        var b64 = String(fragment.dropFirst(2))
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        let jsonData = try #require(Data(base64Encoded: b64))
+        let obj = try #require(try JSONSerialization.jsonObject(with: jsonData) as? [String: String])
+        #expect(obj["u"] == "https://sync.example.com")
+        #expect(obj["p"] == "abcd-efgh-2345")
+        #expect(obj["k"] == "my-key")
+
+        let qr = ShelfSyncCrypto.generateQRCodeImage(for: url.absoluteString, size: 180)
+        #expect(qr != nil)
+        #expect(qr?.size.width == 180)
+        #expect(qr?.size.height == 180)
+
+        // 原生手机客户端扫码协议（anshot-sync://pair?s=...）
+        let appURL = try #require(
+            ShelfSyncCrypto.appPairingURL(
+                serverURL: "http://192.168.1.25:8788",
+                passphrase: "abcd-efgh-2345",
+                accessKey: "my-key"
+            )
+        )
+        #expect(appURL.scheme == "anshot-sync")
+        #expect(appURL.host == "pair")
+        #expect(appURL.query?.hasPrefix("s=") == true)
+
+        // 验证单一智能双向 iOS 快捷指令 plist 构造合法（无菜单弹窗、带智能双向同步接口与防覆盖哨兵）
+        let scConfig = IOSShortcutConfig(
+            serverURL: "http://192.168.1.25:8788",
+            roomID: "room_demo_123",
+            authToken: "token_demo_456"
+        )
+        let rawPlist = try IOSShortcutGenerator.buildUnsignedWorkflowData(kind: .sync, config: scConfig)
+        let parsed = try PropertyListSerialization.propertyList(from: rawPlist, format: nil) as? [String: Any]
+        let actions = try #require(parsed?["WFWorkflowActions"] as? [[String: Any]])
+        let actionIDs = actions.compactMap { $0["WFWorkflowActionIdentifier"] as? String }
+        #expect(!actionIDs.isEmpty)
+        #expect(!actionIDs.contains("is.workflow.actions.choosefrommenu"), "智能同步快捷指令不得弹出啰嗦的拉取/推送选择菜单")
+        #expect(actionIDs.contains("is.workflow.actions.getitemtype"), "必须先识别剪贴板本地类型，避免 URL 走 File Body 被自动抓成 HTML 网页源码")
+        #expect(actionIDs.contains("is.workflow.actions.text.match"))
+        #expect(actionIDs.contains("is.workflow.actions.downloadurl"))
+        #expect(actionIDs.contains("is.workflow.actions.conditional"))
+        #expect(actionIDs.contains("is.workflow.actions.setclipboard"))
+        let bodyTypes = actions.compactMap { ($0["WFWorkflowActionParameters"] as? [String: Any])?["WFHTTPBodyType"] as? String }
+        #expect(bodyTypes.contains("JSON"), "URL 与纯文本必须走 JSON Body，彻底杜绝网页 HTML 抓取")
+        #expect(bodyTypes.contains("File"), "图片分支仍需保留 File 二进制上传")
+        let urlValues = actions.compactMap { ($0["WFWorkflowActionParameters"] as? [String: Any])?["WFURL"] as? String }
+        #expect(urlValues.contains(where: { $0.contains("/api/v1/shortcuts/sync") }))
+        #expect(urlValues.contains(where: { $0.contains("force=push") }))
+    }
+
+    // MARK: 2. 暂存坞本轮交互修复验证（一键新建分组、设置页搜索与状态栏快照）
+
+    @Test("一键新建分组自动递增命名、避开重名并轮换色标")
+    func autoNamedCollectionCreation() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pb = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.pb.\(UUID().uuidString)"))
+        let store = ClipboardHistoryStore(directory: root, userDefaults: defaults, pasteboard: pb)
+
+        let c1 = store.createAutoNamedCollection()
+        let c2 = store.createAutoNamedCollection()
+        #expect(c1.name == "分组 1")
+        #expect(c2.name == "分组 2")
+        #expect(c1.colorHex != c2.colorHex)
+
+        // 手动改名与纯色圆点换色
+        #expect(store.updateCollection(id: c1.id, name: "工作常用", colorHex: "#EF4444"))
+        #expect(store.collection(for: c1.id)?.name == "工作常用")
+        #expect(store.collection(for: c1.id)?.colorHex == "#EF4444")
+
+        // 若「分组 3」已存在，下一个自动命名应跳过并生成「分组 4」
+        _ = store.createCollection(name: "分组 3")
+        let c4 = store.createAutoNamedCollection()
+        #expect(c4.name == "分组 4")
+    }
+
+    @Test("多端同步设置页可正常渲染与搜索命中，状态栏快照支持暂存坞展开与条数三态")
+    func syncSettingsPageAndStatusBarSnapshot() throws {
+        _ = NSApplication.shared
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(store: defaults)
+        let host = SyncTestShortcutHost()
+        let controller = SettingsWindowController(settings: settings, shortcutHost: host)
+        let window = try #require(controller.window)
+        defer { window.close() }
+
+        controller.showPageForDiagnostics(.sync)
+        #expect(controller.currentPageForDiagnostics == .sync)
+        controller.applySearchForTesting("Android")
+        #expect(controller.visibleSidebarPagesForTesting.contains(.sync))
+        controller.applySearchForTesting("自部署")
+        #expect(controller.visibleSidebarPagesForTesting.contains(.sync))
+        controller.applySearchForTesting("skill")
+        #expect(controller.visibleSidebarPagesForTesting.contains(.general))
+        controller.applySearchForTesting("mcp")
+        #expect(controller.visibleSidebarPagesForTesting.contains(.general))
+
+        // 验证内置 Agent Skill 单源可读且内容完整
+        let bundledSkill = try #require(SettingsWindowController.loadBundledAgentSkillMarkdown())
+        #expect(bundledSkill.contains("ocr_screenshot"))
+        #expect(bundledSkill.contains("inspect_window_elements"))
+        #expect(bundledSkill.contains("record_screen"))
+        #expect(bundledSkill.utf8.count < 4096)
+
+        // 验证同源原生 MCP / Skill 详情 Sheet 可正常构造并响应 Esc 关闭
+        var mcpClosed = false
+        let mcpSheet = SettingsDetailSheetPanel.makeMCPGuideSheet(onCopyConfig: {}, onClose: { mcpClosed = true })
+        mcpSheet.cancelOperation(nil)
+        #expect(mcpClosed == true)
+
+        var skillClosed = false
+        let skillSheet = SettingsDetailSheetPanel.makeSkillPreviewSheet(
+            skillMarkdown: bundledSkill,
+            onCopyAll: {},
+            onInstallToFolder: {},
+            onClose: { skillClosed = true }
+        )
+        skillSheet.cancelOperation(nil)
+        #expect(skillClosed == true)
+
+        let menuController = StatusBarMenuPopoverController()
+        let actions = StatusBarMenuActions(
+            onRequestPermission: {}, onOpenScreenRecordingSettings: {},
+            onDisableClickThrough: {}, onStopRecording: {},
+            onToggleRecordingPause: {}, onCancelRecording: {},
+            onCapture: {}, onWindowCapture: {}, onLongScreenshot: {},
+            onRecording: {}, onFullScreenRecording: {}, onOCR: {},
+            onOCRTranslate: {}, onSelectionTranslate: {},
+            onToggleSelectionTranslateFloating: {}, onToggleTopDockShelf: {},
+            onOpenImageStudio: {}, onStartDemoWhiteboard: {}, onOpenHistory: {},
+            makePinSubmenu: { NSMenu() }, makeMoreMenu: { NSMenu() },
+            onOpenSettings: {}, onQuit: {}
+        )
+        func labels(for snapshot: StatusBarMenuSnapshot) -> Set<String> {
+            let view = menuController.makeAuditViewForTesting(snapshot: snapshot, actions: actions)
+            var out: [String] = []
+            func walk(_ v: NSView) {
+                if let tf = v as? NSTextField { out.append(tf.stringValue) }
+                for child in v.subviews { walk(child) }
+            }
+            walk(view)
+            return Set(out)
+        }
+
+        let snapCollapsed = StatusBarMenuSnapshot(
+            permission: .granted, isRecording: false, isRecordingPaused: false,
+            recordingElapsedText: "", exportProgressPercent: nil, clickThroughPinCount: 0,
+            pinCount: 0, pinLimit: 8, historyCount: 12,
+            isTopDockShelfEnabled: true, isTopDockShelfVisible: false, shelfItemCount: 9,
+            isSelectionTranslateFloatingEnabled: false,
+            captureShortcut: "⌃1", windowCaptureShortcut: "⌃S", longScreenshotShortcut: "⌃D",
+            ocrShortcut: "⌃F", ocrTranslateShortcut: "⌥S", selectionTranslateShortcut: nil, recordingShortcut: "⌃R"
+        )
+        #expect(labels(for: snapCollapsed).contains("展开 · 9 条"))
+
+        var snapExpanded = snapCollapsed
+        snapExpanded.isTopDockShelfVisible = true
+        #expect(labels(for: snapExpanded).contains("已展开 · 点击收起"))
+
+        let snapDisabled = StatusBarMenuSnapshot(
+            permission: .granted, isRecording: false, isRecordingPaused: false,
+            recordingElapsedText: "", exportProgressPercent: nil, clickThroughPinCount: 0,
+            pinCount: 0, pinLimit: 8, historyCount: 12,
+            isTopDockShelfEnabled: false, isTopDockShelfVisible: false, shelfItemCount: 0,
+            isSelectionTranslateFloatingEnabled: false,
+            captureShortcut: "⌃1", windowCaptureShortcut: "⌃S", longScreenshotShortcut: "⌃D",
+            ocrShortcut: "⌃F", ocrTranslateShortcut: "⌥S", selectionTranslateShortcut: nil, recordingShortcut: "⌃R"
+        )
+        #expect(labels(for: snapDisabled).contains("已关闭 · 点击开启"))
+    }
+
+    // MARK: 3. 真实端到端联调：macOS ShelfSyncService ↔ Go 自部署中继服务端
+
+    @Test("端到端真实 WebSocket 实时加密同步：文本、图片 Blob、置顶收藏与 iOS 快捷指令")
+    func endToEndRealtimeEncryptedSyncWithGoServer() async throws {
+        // 定位仓库 sync-server 目录；若测试环境无 go 工具链则安全跳过。
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AnShotUITests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // AnShotUI
+            .deletingLastPathComponent() // Packages
+            .deletingLastPathComponent() // repo root
+        let syncServerDir = repoRoot.appendingPathComponent("sync-server")
+        guard FileManager.default.fileExists(atPath: syncServerDir.appendingPathComponent("go.mod").path) else {
+            return
+        }
+
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let binaryURL = workDir.appendingPathComponent("anshot-sync-server")
+        let dataDir = workDir.appendingPathComponent("server-data")
+
+        // 1) 编译 Go 同步服务端单二进制
+        let buildProc = Process()
+        buildProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        buildProc.arguments = ["go", "build", "-o", binaryURL.path, "."]
+        buildProc.currentDirectoryURL = syncServerDir
+        try buildProc.run()
+        buildProc.waitUntilExit()
+        try #require(buildProc.terminationStatus == 0, "编译 sync-server 失败")
+
+        // 2) 找一个本地空闲端口启动服务端
+        let port = Int.random(in: 28000...48000)
+        let serverURLString = "http://127.0.0.1:\(port)"
+        let serverProc = Process()
+        serverProc.executableURL = binaryURL
+        serverProc.arguments = ["-addr", "127.0.0.1:\(port)", "-data", dataDir.path]
+        serverProc.standardOutput = Pipe()
+        serverProc.standardError = Pipe()
+        try serverProc.run()
+        defer {
+            if serverProc.isRunning {
+                serverProc.terminate()
+                serverProc.waitUntilExit()
+            }
+        }
+
+        // 等待 /healthz 就绪（最多 3 秒）
+        var serverReady = false
+        for _ in 0..<30 {
+            if let (_, resp) = try? await URLSession.shared.data(from: URL(string: "\(serverURLString)/healthz")!),
+               (resp as? HTTPURLResponse)?.statusCode == 200
+            {
+                serverReady = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try #require(serverReady, "本地同步服务端未在规定时间内就绪")
+
+        // 3) 构造两套完全隔离的客户端（模拟 MacBook 与另一台设备）
+        let (defaultsA, suiteA) = try makeDefaults()
+        let (defaultsB, suiteB) = try makeDefaults()
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+        let pbA = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.syncA.\(UUID().uuidString)"))
+        let pbB = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.syncB.\(UUID().uuidString)"))
+        let storeA = ClipboardHistoryStore(directory: workDir.appendingPathComponent("storeA"), userDefaults: defaultsA, pasteboard: pbA)
+        let storeB = ClipboardHistoryStore(directory: workDir.appendingPathComponent("storeB"), userDefaults: defaultsB, pasteboard: pbB)
+
+        let sharedPass = ShelfSyncCrypto.generateStrongPassphrase()
+        let prefsA = ShelfSyncPreferences(defaults: defaultsA)
+        prefsA.isEnabled = true
+        prefsA.serverURL = serverURLString
+        prefsA.passphrase = sharedPass
+        prefsA.deviceName = "MacBook Pro"
+        prefsA.autoCopyRemoteToPasteboard = false
+
+        let prefsB = ShelfSyncPreferences(defaults: defaultsB)
+        prefsB.isEnabled = true
+        prefsB.serverURL = serverURLString
+        prefsB.passphrase = sharedPass
+        prefsB.deviceName = "iMac Studio"
+        prefsB.autoCopyRemoteToPasteboard = true
+
+        let serviceA = ShelfSyncService(preferences: prefsA, store: storeA)
+        let serviceB = ShelfSyncService(preferences: prefsB, store: storeB)
+        defer {
+            serviceA.stop()
+            serviceB.stop()
+        }
+
+        // 4) 验证 testConnection 探测
+        let probe = await serviceA.testConnection()
+        guard case .success(let probeInfo) = probe else {
+            Issue.record("测试连接应成功")
+            return
+        }
+        #expect(probeInfo.rttMs < 1000)
+
+        // 5) 双端建立实时 WebSocket 长连接
+        serviceA.applyPreferences()
+        serviceB.applyPreferences()
+        for _ in 0..<30 {
+            if serviceA.state.isConnected && serviceB.state.isConnected { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(serviceA.state.isConnected)
+        #expect(serviceB.state.isConnected)
+
+        // 6) 设备 A 新增文本 → 设备 B 实时解密落库并写入剪贴板（无自回环）
+        let textItem = try #require(storeA.addText("来自 MacBook 的端到端加密消息 9527"))
+        storeA.togglePin(id: textItem.id)
+        storeA.toggleFavorite(id: textItem.id)
+
+        var syncedTextOnB: ShelfClipboardItem?
+        for _ in 0..<40 {
+            if let found = storeB.items.first(where: { $0.textContent == "来自 MacBook 的端到端加密消息 9527" }),
+               found.isPinned && found.isFavorite
+            {
+                syncedTextOnB = found
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(syncedTextOnB != nil, "设备 B 必须毫秒级收到加密文本及置顶/收藏状态")
+        #expect(pbB.string(forType: .string) == "来自 MacBook 的端到端加密消息 9527")
+        #expect(storeA.items.count == 1, "设备 A 绝不能出现自回环重复条目")
+
+        // 7) 设备 A 写入图片 → 加密 Blob 上传 → 设备 B 下载解密落盘
+        let pngData = try makeSmallPNG()
+        let imgURL = workDir.appendingPathComponent("sample.png")
+        try pngData.write(to: imgURL)
+        _ = storeA.addImage(filePath: imgURL.path, title: "测试截图")
+
+        var syncedImageOnB: ShelfClipboardItem?
+        for _ in 0..<60 {
+            if let img = storeB.items.first(where: { $0.kind == .image }) {
+                syncedImageOnB = img
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let receivedImage = try #require(syncedImageOnB, "设备 B 必须收到加密图片 Blob 并落盘")
+        let receivedPath = try #require(receivedImage.imagePath)
+        #expect(FileManager.default.fileExists(atPath: receivedPath))
+
+        // 8) 模拟 iOS 快捷指令推送明文 → 设备 B 实时接收
+        let keys = ShelfSyncCrypto.deriveKeys(passphrase: sharedPass)
+        var shortcutReq = URLRequest(url: URL(string: "\(serverURLString)/api/v1/shortcuts/push")!)
+        shortcutReq.httpMethod = "POST"
+        shortcutReq.httpBody = Data("来自 iPhone 快捷指令的实时文字".utf8)
+        shortcutReq.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+        shortcutReq.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+        shortcutReq.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        shortcutReq.setValue("iPhone", forHTTPHeaderField: "X-Device-Name")
+        let (_, scResp) = try await URLSession.shared.data(for: shortcutReq)
+        #expect((scResp as? HTTPURLResponse)?.statusCode == 200)
+
+        var shortcutReceived = false
+        for _ in 0..<40 {
+            if storeB.items.contains(where: { $0.textContent == "来自 iPhone 快捷指令的实时文字" }) {
+                shortcutReceived = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(shortcutReceived, "macOS 应实时收到来自 iOS 快捷指令通道的推送")
+
+        // 9) 关闭同步 → 状态归零、Store 钩子彻底解绑（后台零占用）
+        serviceA.stop()
+        serviceB.stop()
+        #expect(serviceA.state == .disabled)
+        #expect(storeA.onLocalItemUpserted == nil)
+        #expect(storeB.onLocalItemDeleted == nil)
+    }
+
+    // MARK: 4. 局域网直连（免部署）内置中继全链路端到端验证
+
+    @Test("局域网免部署直连：自动起本机中继、提供智能配对引导页与快捷指令、历史预热、图文双向同步与关闭即停")
+    func lanDirectZeroDeployEndToEndSync() async throws {
+        // 1) 智能引导页、官方预签名快捷指令与局域网 IP 过滤校验
+        let webRoot = try #require(ShelfLANNetworkInspector.locateBundledWebRoot())
+        #expect(FileManager.default.fileExists(atPath: webRoot.appendingPathComponent("pair.html").path))
+        #expect(FileManager.default.fileExists(atPath: webRoot.appendingPathComponent("crypto.js").path))
+        #expect(FileManager.default.fileExists(atPath: webRoot.appendingPathComponent("shortcuts/anShot-Sync.shortcut").path))
+        #expect(!FileManager.default.fileExists(atPath: webRoot.appendingPathComponent("index.html").path))
+        for iface in ShelfLANNetworkInspector.detectLocalIPv4Interfaces() {
+            #expect(!iface.ipAddress.hasPrefix("127."))
+            #expect(!iface.ipAddress.hasPrefix("169.254."))
+        }
+
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let (defaultsMac, suiteMac) = try makeDefaults()
+        let (defaultsPhone, suitePhone) = try makeDefaults()
+        defer {
+            defaultsMac.removePersistentDomain(forName: suiteMac)
+            defaultsPhone.removePersistentDomain(forName: suitePhone)
+        }
+
+        let pbMac = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.lanMac.\(UUID().uuidString)"))
+        let pbPhone = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.lanPhone.\(UUID().uuidString)"))
+        let storeMac = ClipboardHistoryStore(directory: workDir.appendingPathComponent("mac"), userDefaults: defaultsMac, pasteboard: pbMac)
+        let storePhone = ClipboardHistoryStore(directory: workDir.appendingPathComponent("phone"), userDefaults: defaultsPhone, pasteboard: pbPhone)
+
+        // Mac 启动前暂存坞里已有历史记录 → 启用局域网直连后应自动预热给新连上来的手机
+        _ = storeMac.addText("Mac 预先存在的历史记录 6688")
+
+        let sharedPass = ShelfSyncCrypto.generateStrongPassphrase()
+        let prefsMac = ShelfSyncPreferences(defaults: defaultsMac)
+        prefsMac.mode = .lan
+        prefsMac.isEnabled = true
+        prefsMac.passphrase = sharedPass
+        prefsMac.deviceName = "My Mac"
+        prefsMac.autoCopyRemoteToPasteboard = true
+
+        let serviceMac = ShelfSyncService(preferences: prefsMac, store: storeMac)
+        serviceMac.bonjourEnabledForLAN = false
+        serviceMac.lanPortOverrideForTesting = 0 // 系统分配空闲端口，杜绝测试端口冲突
+        defer { serviceMac.stop() }
+
+        serviceMac.applyPreferences()
+        for _ in 0..<40 {
+            if serviceMac.state.isConnected && serviceMac.activeLANPort > 0 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let lanPort = serviceMac.activeLANPort
+        #expect(lanPort > 0, "局域网直连应自动启动内置中继并绑定有效端口")
+        #expect(serviceMac.state.isConnected)
+
+        let lanBase = "http://127.0.0.1:\(lanPort)"
+
+        // 2) 验证内置局域网服务提供智能配对引导页 /pair、crypto.js、GitHub APK 外链配置与 iOS 快捷指令实时拉取 Mac 最新剪贴板
+        let (pairData, pairResp) = try await URLSession.shared.data(from: URL(string: "\(lanBase)/pair")!)
+        #expect((pairResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(data: pairData, encoding: .utf8)?.contains("anShot") == true)
+
+        let (_, cryptoResp) = try await URLSession.shared.data(from: URL(string: "\(lanBase)/crypto.js")!)
+        #expect((cryptoResp as? HTTPURLResponse)?.statusCode == 200)
+
+        let (profileData, profileResp) = try await URLSession.shared.data(from: URL(string: "\(lanBase)/api/v1/shortcuts/profile")!)
+        #expect((profileResp as? HTTPURLResponse)?.statusCode == 200)
+        let profileObj = try #require(try JSONSerialization.jsonObject(with: profileData) as? [String: Any])
+        #expect((profileObj["androidApkUrl"] as? String)?.contains("github.com/zzhang-AL/anShot") == true)
+
+        // 验证 iOS 快捷指令在局域网模式下能实时拉取 Mac 本机最新文本（不再因房间加密而返回 204）
+        let lanKeys = ShelfSyncCrypto.deriveKeys(passphrase: sharedPass)
+        var latestReq = URLRequest(url: URL(string: "\(lanBase)/api/v1/shortcuts/latest?room=\(lanKeys.roomID)")!)
+        latestReq.setValue("Bearer \(lanKeys.authToken)", forHTTPHeaderField: "Authorization")
+        let (latestData, latestResp) = try await URLSession.shared.data(for: latestReq)
+        #expect((latestResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(data: latestData, encoding: .utf8) == "Mac 预先存在的历史记录 6688")
+
+        // 3) 模拟同一 Wi-Fi 下的手机连接 Mac 局域网中继，应立即收到预热的 Mac 历史记录
+        let prefsPhone = ShelfSyncPreferences(defaults: defaultsPhone)
+        prefsPhone.mode = .selfHosted
+        prefsPhone.isEnabled = true
+        prefsPhone.serverURL = lanBase
+        prefsPhone.passphrase = sharedPass
+        prefsPhone.deviceName = "Android 15"
+        prefsPhone.autoCopyRemoteToPasteboard = false
+
+        let servicePhone = ShelfSyncService(preferences: prefsPhone, store: storePhone)
+        defer { servicePhone.stop() }
+        servicePhone.applyPreferences()
+
+        var gotPreseeded = false
+        for _ in 0..<40 {
+            if storePhone.items.contains(where: { $0.textContent == "Mac 预先存在的历史记录 6688" }) {
+                gotPreseeded = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(gotPreseeded, "手机扫码接入局域网中继后应立即看到 Mac 预热的暂存坞历史")
+
+        // 4) 手机推送一条新文本 → Mac 毫秒级收到并自动写入 Mac 剪贴板
+        _ = storePhone.addText("来自同 Wi-Fi 手机的验证码 314159")
+        var macGotPhoneText = false
+        for _ in 0..<40 {
+            if storeMac.items.contains(where: { $0.textContent == "来自同 Wi-Fi 手机的验证码 314159" }) {
+                macGotPhoneText = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(macGotPhoneText)
+        #expect(pbMac.string(forType: .string) == "来自同 Wi-Fi 手机的验证码 314159")
+
+        // 5) Mac 发图片 → 经内置局域网中继加密 Blob → 手机下载解密落盘
+        let pngData = try makeSmallPNG()
+        let imgURL = workDir.appendingPathComponent("lan-shot.png")
+        try pngData.write(to: imgURL)
+        _ = storeMac.addImage(filePath: imgURL.path, title: "局域网截图")
+
+        var phoneGotImage: ShelfClipboardItem?
+        for _ in 0..<60 {
+            if let img = storePhone.items.first(where: { $0.kind == .image }) {
+                phoneGotImage = img
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let receivedLANImage = try #require(phoneGotImage, "手机端必须收到局域网加密图片并落盘")
+        #expect(FileManager.default.fileExists(atPath: receivedLANImage.imagePath ?? ""))
+
+        // 6) 关闭同步 → 局域网中继立即停止、端口清零、彻底释放
+        servicePhone.stop()
+        serviceMac.stop()
+        #expect(serviceMac.activeLANPort == 0)
+        #expect(serviceMac.state == .disabled)
+    }
+
+    @Test("回归：点击多端同步总开关与模式切换器不得被刷新逻辑弹回，端口被占时自动顺延")
+    func syncToggleAndModeSwitchDoNotBounceBackAndPortAutoAdvances() async throws {
+        _ = NSApplication.shared
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 备份并还原 standard 中多端同步状态，避免单测污染用户本机配置
+        let stdPrefs = ShelfSyncPreferences(defaults: .standard)
+        let savedEnabled = stdPrefs.isEnabled
+        let savedMode = stdPrefs.mode
+        defer {
+            stdPrefs.isEnabled = savedEnabled
+            stdPrefs.mode = savedMode
+        }
+        stdPrefs.isEnabled = false
+        stdPrefs.mode = .lan
+
+        let settings = AppSettings(store: defaults)
+        let controller = SettingsWindowController(settings: settings, shortcutHost: SyncTestShortcutHost())
+        let window = try #require(controller.window)
+        defer { window.close() }
+
+        controller.showPageForDiagnostics(.sync)
+        #expect(!controller.isSyncToggleOnForTesting)
+
+        // 模拟用户打开总开关：必须真正变为开启且不被弹回
+        controller.simulateSyncToggleForTesting(enabled: true)
+        #expect(controller.isSyncToggleOnForTesting, "点击启用多端同步开关不得被弹回关闭")
+        #expect(stdPrefs.isEnabled == true)
+
+        // 模拟在全部 4 种模式间切换：两套引导必须严格互斥分离且不弹回
+        #expect(controller.isSyncLANGuideVisibleForTesting)
+        #expect(!controller.isSyncSelfHostedGuideVisibleForTesting)
+
+        controller.simulateSyncModeSelectForTesting(.lanWithSelfHosted)
+        #expect(stdPrefs.mode == .lanWithSelfHosted)
+        #expect(controller.selectedSyncModeIndexForTesting == ShelfSyncMode.allCases.firstIndex(of: .lanWithSelfHosted))
+        #expect(!controller.isSyncLANGuideVisibleForTesting)
+        #expect(controller.isSyncSelfHostedGuideVisibleForTesting)
+
+        controller.simulateSyncModeSelectForTesting(.lanWithTailscale)
+        #expect(stdPrefs.mode == .lanWithTailscale)
+        #expect(controller.selectedSyncModeIndexForTesting == ShelfSyncMode.allCases.firstIndex(of: .lanWithTailscale))
+        #expect(controller.isSyncLANGuideVisibleForTesting)
+        #expect(!controller.isSyncSelfHostedGuideVisibleForTesting)
+
+        controller.simulateSyncModeSelectForTesting(.selfHosted)
+        #expect(stdPrefs.mode == .selfHosted)
+        #expect(controller.selectedSyncModeIndexForTesting == ShelfSyncMode.allCases.firstIndex(of: .selfHosted))
+        #expect(!controller.isSyncLANGuideVisibleForTesting)
+        #expect(controller.isSyncSelfHostedGuideVisibleForTesting)
+
+        controller.simulateSyncModeSelectForTesting(.lan)
+        #expect(stdPrefs.mode == .lan)
+        #expect(controller.selectedSyncModeIndexForTesting == 0)
+        #expect(controller.isSyncLANGuideVisibleForTesting)
+        #expect(!controller.isSyncSelfHostedGuideVisibleForTesting)
+
+        controller.simulateSyncToggleForTesting(enabled: false)
+        #expect(!controller.isSyncToggleOnForTesting)
+        #expect(stdPrefs.isEnabled == false)
+
+        // 端口冲突顺延验证：先启动一个局域网服务占住端口 P，再以首选端口 P 启动第二个服务必须自动顺延到 P+1
+        let relay1 = ShelfLANRelayServer(bonjourServiceName: nil)
+        let relay2 = ShelfLANRelayServer(bonjourServiceName: nil)
+        defer {
+            relay1.stop()
+            relay2.stop()
+        }
+        let port1 = try await relay1.start(preferredPort: 0)
+        #expect(ShelfLANRelayServer.isPortInUseLocally(port1))
+        let port2 = try await relay2.start(preferredPort: port1)
+        #expect(port2 != port1, "首选端口已被占用时必须自动顺延避冲突")
+    }
+
+    @Test("回归：暂存坞面板必须按需获取焦点且点击卡片自动粘贴前立即撤出搜索框焦点与窗口")
+    func shelfClickAutoPasteNeverTargetsSearchField() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pb = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.pb.\(UUID().uuidString)"))
+        let store = ClipboardHistoryStore(directory: root, userDefaults: defaults, pasteboard: pb)
+        let item = try #require(store.addText("需要直接输入到外部输入框的文本"))
+
+        let prefs = TopDockShelfPreferences(userDefaults: defaults)
+        prefs.isEnabled = true
+        prefs.autoPasteOnClick = true
+
+        let controller = TopDockShelfController(store: store, preferences: prefs)
+        controller.shelfAnimationDuration = 0.25
+        controller.accessibilityTrustProvider = { true }
+        defer { controller.discard() }
+
+        controller.syncWithPreferences()
+        controller.toggleShelf()
+
+        let panel = try #require(controller.panelWindowForTesting as? NSPanel)
+        #expect(panel.becomesKeyOnlyIfNeeded == true, "暂存坞 NSPanel 必须设置 becomesKeyOnlyIfNeeded 防止点击卡片时误聚焦搜索框")
+
+        // 模拟用户此前在暂存坞搜索框里输入过内容导致搜索框持有 firstResponder
+        func findSearchField(in view: NSView?) -> NSSearchField? {
+            guard let view else { return nil }
+            if let sf = view as? NSSearchField { return sf }
+            for sub in view.subviews {
+                if let found = findSearchField(in: sub) { return found }
+            }
+            return nil
+        }
+        let searchField = try #require(findSearchField(in: panel.contentView))
+        panel.makeFirstResponder(searchField)
+
+        var dispatched = false
+        var wasVisibleAtDispatch = true
+        var wasKeyAtDispatch = true
+        var firstResponderWasTextAtDispatch = true
+
+        controller.pasteCommandDispatcher = { (_: NSRunningApplication?) in
+            dispatched = true
+            wasVisibleAtDispatch = panel.isVisible || controller.isShelfVisible
+            wasKeyAtDispatch = panel.isKeyWindow
+            firstResponderWasTextAtDispatch = (panel.firstResponder is NSText) || (panel.firstResponder === searchField)
+            return true
+        }
+
+        let outcome = controller.activateCardWithOutcome(item, forceCopyOnly: false)
+        #expect(outcome == .pastedDirectly)
+        #expect(dispatched == true)
+        #expect(wasVisibleAtDispatch == false, "投递 ⌘V 瞬间暂存坞必须已立刻 orderOut 隐藏，绝不能等动画结束")
+        #expect(wasKeyAtDispatch == false, "投递 ⌘V 瞬间暂存坞绝不能仍是 keyWindow")
+        #expect(firstResponderWasTextAtDispatch == false, "投递 ⌘V 瞬间搜索框绝不能仍持有焦点，防止粘贴进搜索框")
+        #expect(pb.string(forType: .string) == "需要直接输入到外部输入框的文本")
+    }
+
+    @Test("智能双向同步端点（局域网中继）与同源品牌菜单栏图标验证")
+    func smartShortcutSyncAndBrandMenuBarIcon() async throws {
+        _ = NSApplication.shared
+
+        // 1) 验证同源菜单栏图标：Template 模板态、18×18pt 尺寸且实际绘制出居中对称图腾墨水
+        let menuIcon = AnShotBrandIcon.makeMenuBarIcon()
+        #expect(menuIcon.isTemplate == true)
+        #expect(menuIcon.size == NSSize(width: 18, height: 18))
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 36,
+            pixelsHigh: 36,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        menuIcon.draw(in: NSRect(x: 0, y: 0, width: 36, height: 36))
+        NSGraphicsContext.restoreGraphicsState()
+        // 正中央应有实心快门星芒像素，四周角标区域也应有墨水像素
+        let centerAlpha = rep.colorAt(x: 18, y: 18)?.alphaComponent ?? 0
+        #expect(centerAlpha > 0.8, "同源菜单栏图标正中必须绘制出居中快门星芒")
+        var opaqueCount = 0
+        for y in 0..<36 {
+            for x in 0..<36 where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 {
+                opaqueCount += 1
+            }
+        }
+        #expect(opaqueCount > 120 && opaqueCount < 700, "菜单栏图标视觉墨水密度应适中通透，实际 \(opaqueCount)")
+
+        // 2) 验证局域网中继 POST /api/v1/shortcuts/sync 的智能双向同步：拉取 → noop → 推送 → 再拉取
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let relay = ShelfLANRelayServer(blobDirectory: workDir.appendingPathComponent("blobs"), bonjourServiceName: nil)
+        let port = try await relay.start(preferredPort: 0)
+        defer { relay.stop() }
+
+        final class SnapshotBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: LANShortcutClipboardSnapshot?
+            func set(_ v: LANShortcutClipboardSnapshot?) { lock.lock(); value = v; lock.unlock() }
+            func get() -> LANShortcutClipboardSnapshot? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let snapBox = SnapshotBox()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        snapBox.set(LANShortcutClipboardSnapshot(
+            contentType: "text/plain; charset=utf-8",
+            data: Data("Mac 初始文本 1001".utf8),
+            createdAtMs: nowMs
+        ))
+        relay.latestClipboardProvider = { snapBox.get() }
+
+        let keys = ShelfSyncCrypto.deriveKeys(passphrase: ShelfSyncCrypto.generateStrongPassphrase())
+        let base = "http://127.0.0.1:\(port)"
+
+        func callSync(_ body: Data, contentType: String = "text/plain; charset=utf-8", extraQuery: String = "") async throws -> (Int, String, Data) {
+            var req = URLRequest(url: URL(string: "\(base)/api/v1/shortcuts/sync?room=\(keys.roomID)\(extraQuery)")!)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = try #require(resp as? HTTPURLResponse)
+            return (http.statusCode, http.value(forHTTPHeaderField: "X-AnShot-Action") ?? "", data)
+        }
+
+        // 2a) 空剪贴板（含 {"text":""} JSON 形态）同步 → 拉取 Mac 初始文本，绝不误推送 {"text":""}
+        let r1 = try await callSync(Data("{\"text\":\"\"}".utf8), contentType: "application/json")
+        #expect(r1.0 == 200)
+        #expect(r1.1 == "pulled")
+        #expect(String(data: r1.2, encoding: .utf8) == "Mac 初始文本 1001")
+
+        // 2b) 手机未变再触发 → noop 哨兵
+        let r2 = try await callSync(Data("{\"text\":\"Mac 初始文本 1001\"}".utf8), contentType: "application/json")
+        #expect(r2.0 == 200)
+        #expect(r2.1 == "noop")
+        #expect(String(data: r2.2, encoding: .utf8) == "__ANSHOT_SYNCED__")
+
+        // 2c) 手机复制 URL 通过 JSON 推送 → 原样保存 URL，不出现 HTML
+        let r3 = try await callSync(Data("{\"text\":\"https://example.com/demo?id=1\"}".utf8), contentType: "application/json")
+        #expect(r3.0 == 200)
+        #expect(r3.1 == "pushed")
+        #expect(String(data: r3.2, encoding: .utf8) == "__ANSHOT_SYNCED__")
+
+        // 2d) Mac 产生新文本 3003，手机仍停留 URL → 自动拉取 3003
+        snapBox.set(LANShortcutClipboardSnapshot(
+            contentType: "text/plain; charset=utf-8",
+            data: Data("Mac 新文本 3003".utf8),
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000) + 2000
+        ))
+        let r4 = try await callSync(Data("{\"text\":\"https://example.com/demo?id=1\"}".utf8), contentType: "application/json")
+        #expect(r4.0 == 200)
+        #expect(r4.1 == "pulled")
+        #expect(String(data: r4.2, encoding: .utf8) == "Mac 新文本 3003")
+
+        // 3) 验证扫码引导页已清理用户不关心的内部术语并采用 shortcuts://import-shortcut 直跳快捷指令导入
+        let (pairHTMLData, _) = try await URLSession.shared.data(from: URL(string: "\(base)/pair")!)
+        let pairHTML = try #require(String(data: pairHTMLData, encoding: .utf8))
+        #expect(!pairHTML.contains("$99"))
+        #expect(!pairHTML.contains("证书"))
+        #expect(!pairHTML.contains("认证"))
+        #expect(pairHTML.contains("自动同步"))
+        #expect(pairHTML.contains("shortcuts://import-shortcut"))
+        #expect(pairHTML.contains("/api/v1/shortcuts/prepare"))
+
+        // 4) 验证 /api/v1/shortcuts/prepare 预热签发短票据 → GET /api/v1/shortcuts/file/<ticket>.shortcut 返回合法 inline 快捷指令
+        var prepReq = URLRequest(url: URL(string: "\(base)/api/v1/shortcuts/prepare")!)
+        prepReq.httpMethod = "POST"
+        prepReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        prepReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "kind": "sync",
+            "url": base,
+            "room": keys.roomID,
+            "token": keys.authToken,
+        ])
+        let (prepData, prepResp) = try await URLSession.shared.data(for: prepReq)
+        #expect((prepResp as? HTTPURLResponse)?.statusCode == 200)
+        let prepObj = try #require(try JSONSerialization.jsonObject(with: prepData) as? [String: Any])
+        let ticketPath = try #require(prepObj["path"] as? String)
+        #expect(ticketPath.hasPrefix("/api/v1/shortcuts/file/"))
+        #expect(ticketPath.hasSuffix(".shortcut"))
+
+        let (fileData, fileResp) = try await URLSession.shared.data(from: URL(string: "\(base)\(ticketPath)")!)
+        let fileHTTP = try #require(fileResp as? HTTPURLResponse)
+        #expect(fileHTTP.statusCode == 200)
+        #expect(fileHTTP.value(forHTTPHeaderField: "Content-Type") == "application/x-apple-shortcut")
+        #expect(fileHTTP.value(forHTTPHeaderField: "Content-Disposition")?.contains("inline") == true)
+        #expect(!fileData.isEmpty)
+    }
+
+    @Test("Tailscale CGNAT 探测、双通道配对协议编码与端点解析")
+    func tailscaleDetectionAndDualChannelPairingEndpoints() throws {
+        // 1) Tailscale 100.64.0.0/10 严格边界校验（绝不误将代理 Fake-IP 198.18.x / 局域网 192.168.x 认作 Tailscale）
+        #expect(ShelfLANNetworkInspector.isTailscaleIPv4("100.64.0.1"))
+        #expect(ShelfLANNetworkInspector.isTailscaleIPv4("100.100.100.100"))
+        #expect(ShelfLANNetworkInspector.isTailscaleIPv4("100.127.255.254"))
+        #expect(!ShelfLANNetworkInspector.isTailscaleIPv4("100.63.255.255"))
+        #expect(!ShelfLANNetworkInspector.isTailscaleIPv4("100.128.0.1"))
+        #expect(!ShelfLANNetworkInspector.isTailscaleIPv4("198.18.0.1"))
+        #expect(!ShelfLANNetworkInspector.isTailscaleIPv4("198.19.0.1"))
+        #expect(!ShelfLANNetworkInspector.isTailscaleIPv4("192.168.1.25"))
+
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = ShelfSyncPreferences(defaults: defaults)
+        prefs.passphrase = "abcd-efgh-2345-6789"
+        prefs.lanPort = 8787
+
+        let mockLAN = [ShelfLANInterface(name: "en0", displayName: "主网络 (en0)", ipAddress: "192.168.31.20", priority: 0)]
+        let mockTS = [ShelfLANInterface(name: "utun5", displayName: "Tailscale (utun5)", ipAddress: "100.88.12.34", priority: 0)]
+
+        // 2) 局域网优先 + 自部署兜底
+        prefs.mode = .lanWithSelfHosted
+        prefs.serverURL = "https://sync.example.com"
+        prefs.serverAccessKey = "secret-key-01"
+        let shEndpoints = try #require(prefs.resolvePairingEndpoints(activeLANPort: 8788, interfaces: mockLAN, tailscaleInterfaces: []))
+        #expect(shEndpoints.primaryURL == "http://192.168.31.20:8788")
+        #expect(shEndpoints.primaryAccessKey == "")
+        #expect(shEndpoints.fallbackURL == "https://sync.example.com")
+        #expect(shEndpoints.fallbackAccessKey == "secret-key-01")
+
+        let appURL = try #require(ShelfSyncCrypto.appPairingURL(
+            serverURL: shEndpoints.primaryURL,
+            passphrase: prefs.passphrase,
+            accessKey: shEndpoints.primaryAccessKey,
+            fallbackServerURL: shEndpoints.fallbackURL,
+            fallbackAccessKey: shEndpoints.fallbackAccessKey
+        ))
+        let comps = try #require(URLComponents(url: appURL, resolvingAgainstBaseURL: false))
+        let rawS = try #require(comps.queryItems?.first(where: { $0.name == "s" })?.value)
+        var b64 = rawS.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64.append("=") }
+        let jsonData = try #require(Data(base64Encoded: b64))
+        let obj = try #require(try JSONSerialization.jsonObject(with: jsonData) as? [String: String])
+        #expect(obj["u"] == "http://192.168.31.20:8788")
+        #expect(obj["f"] == "https://sync.example.com")
+        #expect(obj["fk"] == "secret-key-01")
+        #expect(obj["k"] == nil)
+
+        // 3) 局域网优先 + Tailscale 兜底（自动探测 + 自定义 MagicDNS / HTTPS）
+        prefs.mode = .lanWithTailscale
+        prefs.tailscaleHost = ""
+        let tsAuto = try #require(prefs.resolvePairingEndpoints(activeLANPort: 8789, interfaces: mockLAN, tailscaleInterfaces: mockTS))
+        #expect(tsAuto.primaryURL == "http://192.168.31.20:8789")
+        #expect(tsAuto.fallbackURL == "http://100.88.12.34:8789")
+
+        prefs.tailscaleHost = "macbook.tail1234.ts.net"
+        #expect(prefs.resolveTailscaleServerURL(activeLANPort: 8789, tailscaleInterfaces: []) == "http://macbook.tail1234.ts.net:8789")
+
+        prefs.tailscaleHost = "https://macbook.tail1234.ts.net/"
+        #expect(prefs.resolveTailscaleServerURL(activeLANPort: 8789, tailscaleInterfaces: []) == "https://macbook.tail1234.ts.net")
+    }
+
+    @Test("双活模式端到端联调：Mac 局域网优先+自部署兜底同时与局域网设备和 5G 自部署设备双向互通且零重复")
+    func hybridLanAndSelfHostedDualTransportEndToEnd() async throws {
+        _ = NSApplication.shared
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        // 1) 启动一个独立中继模拟公网自部署兜底服务器
+        let remoteRelay = ShelfLANRelayServer(
+            blobDirectory: workDir.appendingPathComponent("remote-blobs"),
+            bonjourServiceName: nil
+        )
+        let remotePort = try await remoteRelay.start(preferredPort: 0)
+        defer { remoteRelay.stop() }
+        let remoteURL = "http://127.0.0.1:\(remotePort)"
+
+        let (defMac, suiteMac) = try makeDefaults()
+        let (defLanPhone, suiteLanPhone) = try makeDefaults()
+        let (def5GPhone, suite5GPhone) = try makeDefaults()
+        defer {
+            defMac.removePersistentDomain(forName: suiteMac)
+            defLanPhone.removePersistentDomain(forName: suiteLanPhone)
+            def5GPhone.removePersistentDomain(forName: suite5GPhone)
+        }
+
+        let pbMac = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.hybrid.mac.\(UUID().uuidString)"))
+        let pbLan = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.hybrid.lan.\(UUID().uuidString)"))
+        let pb5G = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.hybrid.5g.\(UUID().uuidString)"))
+        let storeMac = ClipboardHistoryStore(directory: workDir.appendingPathComponent("mac"), userDefaults: defMac, pasteboard: pbMac)
+        let storeLanPhone = ClipboardHistoryStore(directory: workDir.appendingPathComponent("lan-phone"), userDefaults: defLanPhone, pasteboard: pbLan)
+        let store5GPhone = ClipboardHistoryStore(directory: workDir.appendingPathComponent("5g-phone"), userDefaults: def5GPhone, pasteboard: pb5G)
+
+        let sharedPass = ShelfSyncCrypto.generateStrongPassphrase()
+
+        // 2) Mac 启动「局域网优先 + 自部署兜底」双活模式
+        let prefsMac = ShelfSyncPreferences(defaults: defMac)
+        prefsMac.isEnabled = true
+        prefsMac.mode = .lanWithSelfHosted
+        prefsMac.serverURL = remoteURL
+        prefsMac.passphrase = sharedPass
+        prefsMac.deviceName = "Mac 双活主机"
+        prefsMac.autoCopyRemoteToPasteboard = false
+
+        let serviceMac = ShelfSyncService(preferences: prefsMac, store: storeMac)
+        serviceMac.bonjourEnabledForLAN = false
+        serviceMac.lanPortOverrideForTesting = 0
+        serviceMac.applyPreferences()
+        defer { serviceMac.stop() }
+
+        for _ in 0..<80 {
+            if serviceMac.state.isConnected && serviceMac.activeLANPort > 0 && serviceMac.fallbackConnected {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(serviceMac.activeLANPort > 0, "双活模式必须启动本机局域网中继")
+        try #require(serviceMac.fallbackConnected, "双活模式必须同时连接自部署兜底服务器")
+
+        // 3) 局域网手机连 Mac 内置局域网端口；5G 手机连自部署兜底服务器
+        let prefsLanPhone = ShelfSyncPreferences(defaults: defLanPhone)
+        prefsLanPhone.isEnabled = true
+        prefsLanPhone.mode = .selfHosted
+        prefsLanPhone.serverURL = "http://127.0.0.1:\(serviceMac.activeLANPort)"
+        prefsLanPhone.passphrase = sharedPass
+        prefsLanPhone.deviceName = "Wi-Fi 手机"
+        prefsLanPhone.autoCopyRemoteToPasteboard = false
+        let serviceLanPhone = ShelfSyncService(preferences: prefsLanPhone, store: storeLanPhone)
+        serviceLanPhone.applyPreferences()
+        defer { serviceLanPhone.stop() }
+
+        let prefs5GPhone = ShelfSyncPreferences(defaults: def5GPhone)
+        prefs5GPhone.isEnabled = true
+        prefs5GPhone.mode = .selfHosted
+        prefs5GPhone.serverURL = remoteURL
+        prefs5GPhone.passphrase = sharedPass
+        prefs5GPhone.deviceName = "5G 手机"
+        prefs5GPhone.autoCopyRemoteToPasteboard = false
+        let service5GPhone = ShelfSyncService(preferences: prefs5GPhone, store: store5GPhone)
+        service5GPhone.applyPreferences()
+        defer { service5GPhone.stop() }
+
+        for _ in 0..<60 {
+            if serviceLanPhone.state.isConnected && service5GPhone.state.isConnected { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(serviceLanPhone.state.isConnected && service5GPhone.state.isConnected)
+
+        // 4) Mac 复制一条文本 -> Wi-Fi 局域网手机与 5G 自部署手机必须同时收到
+        let macText = "双活广播校验-\(UUID().uuidString.prefix(8))"
+        _ = storeMac.addText(macText)
+        for _ in 0..<60 {
+            let lanGot = storeLanPhone.items.contains { $0.textContent == macText }
+            let remoteGot = store5GPhone.items.contains { $0.textContent == macText }
+            if lanGot && remoteGot { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(storeLanPhone.items.contains { $0.textContent == macText }, "同 Wi-Fi 手机必须经局域网通道收到 Mac 文本")
+        #expect(store5GPhone.items.contains { $0.textContent == macText }, "外出 5G 手机必须经自部署兜底通道收到 Mac 文本")
+
+        // 5) 5G 手机经自部署通道推送文本 -> Mac 立即收到并桥接给局域网手机，且任何一端均不重复入库
+        let fiveGText = "5G兜底回传-\(UUID().uuidString.prefix(8))"
+        _ = store5GPhone.addText(fiveGText)
+        for _ in 0..<60 {
+            let macGot = storeMac.items.contains { $0.textContent == fiveGText }
+            let lanGot = storeLanPhone.items.contains { $0.textContent == fiveGText }
+            if macGot && lanGot { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(storeMac.items.filter { $0.textContent == fiveGText }.count == 1, "Mac 必须收到且仅收到 1 条 5G 兜底文本")
+        #expect(storeLanPhone.items.filter { $0.textContent == fiveGText }.count == 1, "局域网手机必须经桥接收到且仅收到 1 条")
+    }
+}

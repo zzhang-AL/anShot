@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">anShot 同步</string>
+    <string name="accessibility_service_label">anShot 剪贴板自动同步</string>
+    <string name="accessibility_service_desc">仅在您点击「复制」按钮时自动同步最新剪贴板内容到您的其他设备（全程端到端加密，绝不读取界面其他隐私内容）。</string>
+    <string name="tile_label">同步剪贴板</string>
+</resources>

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AnShotAutomationVersion</key>
+	<string>1</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>anShot</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>anShot</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_anshot-sync._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>anShot 需要访问摄像头以在演播室录屏中叠加人像画中画气泡</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 anShot</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>anShot 需要访问局域网，以便在无需外部服务器的情况下与同一 Wi-Fi 下的 Android 和 iOS 设备实时加密同步暂存坞</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>anShot 需要访问麦克风以录制旁白</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>anShot 需要屏幕录制权限以截取屏幕、滚动长截图与录制视频</string>
+</dict>
+</plist>

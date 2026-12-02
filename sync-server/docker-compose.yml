@@ -1,0 +1,17 @@
+services:
+  anshot-sync:
+    build: .
+    container_name: anshot-sync-server
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data:/data
+    environment:
+      ANSHOT_SYNC_ADDR: ":8787"
+      ANSHOT_SYNC_DATA: "/data"
+      ANSHOT_SYNC_MAX_ITEMS: "300"
+      ANSHOT_SYNC_MAX_BLOB_MB: "15"
+      ANSHOT_SYNC_MAX_ROOM_MB: "512"
+      # 可选：为公网部署设置额外服务器访问密钥（留空则仅使用房间口令鉴权）
+      ANSHOT_SERVER_ACCESS_KEY: ""

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浅色模式：与 macOS anShot 一脉相承的无眩光中性色阶 + 系统蓝强调色 -->
+    <color name="bg_canvas">#F4F5F8</color>
+    <color name="bg_sheet">#F5F6F9</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="bg_surface_elevated">#FFFFFF</color>
+    <color name="bg_surface_variant">#ECEFF4</color>
+    <color name="bg_composer">#FAFBFC</color>
+    <color name="stroke_subtle">#160F172A</color>
+    <color name="stroke_strong">#240F172A</color>
+
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#5A6577</color>
+    <color name="text_tertiary">#8C96A6</color>
+
+    <color name="brand_accent">#0A7AFF</color>
+    <color name="brand_accent_soft">#140A7AFF</color>
+    <color name="brand_on_accent">#FFFFFF</color>
+
+    <color name="switch_track_off">#D5DCE6</color>
+    <color name="switch_thumb">#FFFFFF</color>
+    <color name="star_active">#F59E0B</color>
+    <color name="star_active_soft">#1CF59E0B</color>
+
+    <color name="status_online">#16A34A</color>
+    <color name="status_online_soft">#1816A34A</color>
+    <color name="status_warn">#D97706</color>
+    <color name="status_warn_soft">#1AD97706</color>
+    <color name="status_offline">#8C96A6</color>
+    <color name="status_offline_soft">#1A8C96A6</color>
+    <color name="status_danger">#DC2626</color>
+    <color name="status_danger_soft">#18DC2626</color>
+
+    <color name="ripple_color">#1A0F172A</color>
+    <color name="drag_handle">#CBD5E1</color>
+</resources>

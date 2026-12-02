@@ -1,0 +1,32 @@
+services:
+  anshot-sync:
+    build: .
+    container_name: anshot-sync-server
+    restart: unless-stopped
+    expose:
+      - "8787"
+    volumes:
+      - ./data:/data
+    environment:
+      ANSHOT_SYNC_ADDR: ":8787"
+      ANSHOT_SYNC_DATA: "/data"
+      ANSHOT_SYNC_MAX_ITEMS: "${ANSHOT_SYNC_MAX_ITEMS:-300}"
+      ANSHOT_SYNC_MAX_BLOB_MB: "${ANSHOT_SYNC_MAX_BLOB_MB:-15}"
+      ANSHOT_SYNC_MAX_ROOM_MB: "${ANSHOT_SYNC_MAX_ROOM_MB:-512}"
+      ANSHOT_SERVER_ACCESS_KEY: "${ANSHOT_SERVER_ACCESS_KEY:-}"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: anshot-sync-caddy
+    restart: unless-stopped
+    depends_on:
+      - anshot-sync
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: "${DOMAIN:?请通过 DOMAIN=sync.example.com 指定域名}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-data:/data
+      - ./caddy-config:/config

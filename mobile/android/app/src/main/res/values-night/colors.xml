@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色模式：OLED 优雅深空黑底板 + 严格「越高越亮」光影层级 + 沉稳科技蓝 -->
+    <color name="bg_canvas">#0B0E14</color>
+    <color name="bg_sheet">#10141C</color>
+    <color name="bg_surface">#1B212C</color>
+    <color name="bg_surface_elevated">#222A38</color>
+    <color name="bg_surface_variant">#262F3D</color>
+    <color name="bg_composer">#141923</color>
+    <color name="stroke_subtle">#14FFFFFF</color>
+    <color name="stroke_strong">#24FFFFFF</color>
+
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#9AA5B6</color>
+    <color name="text_tertiary">#8B949E</color>
+
+    <color name="brand_accent">#2F81F7</color>
+    <color name="brand_accent_soft">#262F81F7</color>
+    <color name="brand_on_accent">#FFFFFF</color>
+
+    <color name="switch_track_off">#2D3748</color>
+    <color name="switch_thumb">#FFFFFF</color>
+    <color name="star_active">#FBBF24</color>
+    <color name="star_active_soft">#26FBBF24</color>
+
+    <color name="status_online">#22C55E</color>
+    <color name="status_online_soft">#2222C55E</color>
+    <color name="status_warn">#F59E0B</color>
+    <color name="status_warn_soft">#22F59E0B</color>
+    <color name="status_offline">#64748B</color>
+    <color name="status_offline_soft">#2464748B</color>
+    <color name="status_danger">#F87171</color>
+    <color name="status_danger_soft">#22F87171</color>
+
+    <color name="ripple_color">#22FFFFFF</color>
+    <color name="drag_handle">#334155</color>
+</resources>

@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application
+        android:name=".AnShotApplication"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AnShotSync"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 原生扫码配对直达协议：系统相机扫 macOS 二维码直接打开本 App，不进网页 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="anshot-sync" android:host="pair" />
+            </intent-filter>
+            <!-- 接收系统「分享」来的文本或图片，一键同步到 Mac 剪贴板 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- 自研全屏沉浸式扫码页：独立 :scanner 进程隔离相机 HAL 与 GPU 显存，扫完即彻底释放归零 -->
+        <activity
+            android:name=".QRScannerActivity"
+            android:exported="false"
+            android:process=":scanner"
+            android:screenOrientation="fullUser"
+            android:theme="@style/Theme.AnShotSync" />
+
+        <!-- Android 10+ 瞬时无感捕获系统剪贴板的透明微窗口，独立 :capture 轻进程零 AppCompat，用完即退出 -->
+        <activity
+            android:name=".ClipboardCaptureActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:process=":capture"
+            android:taskAffinity=""
+            android:theme="@style/Theme.AnShotSync.Transparent" />
+
+        <!-- 单一数据源跨进程桥接器：运行于零界面极轻 :sync 常驻后台进程 -->
+        <provider
+            android:name=".SyncBridgeProvider"
+            android:authorities="${applicationId}.syncbridge"
+            android:exported="false"
+            android:process=":sync" />
+
+        <!-- 极低内存常驻前台同步服务（可选通知栏保活外壳）：运行于 :sync 纯后台进程 -->
+        <service
+            android:name=".SyncForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:process=":sync" />
+
+        <!-- 可选轻量无障碍服务：运行于 :sync 纯后台进程，零 View / 零 GL 常驻 -->
+        <service
+            android:name=".ClipboardAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:process=":sync">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice.AccessibilityService"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- 系统下拉控制中心快捷磁贴：运行于 :sync 后台进程，待机零唤醒 UI 进程 -->
+        <service
+            android:name=".QuickSendTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_sync_tile"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:process=":sync">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".SyncBootReceiver"
+            android:exported="true"
+            android:process=":sync">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true"
+            android:process=":sync">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

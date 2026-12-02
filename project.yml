@@ -1,0 +1,269 @@
+# anShot 工程定义（XcodeGen）
+#
+# 本文件是工程的唯一事实来源。anShot.xcodeproj 是生成产物，不得手改，已在 .gitignore 中忽略。
+# 修改工程结构请改本文件，然后执行：xcodegen generate
+#
+# 相关文档：docs/m1-capture/plan.md（设计）、docs/m1-capture/model.md（契约）
+
+name: anShot
+
+options:
+  bundleIdPrefix: com.anshot
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  generateEmptyDirectories: false
+  defaultConfig: Debug
+
+# ─────────────────────────────────────────────────────────────
+# 本地 SPM 包（模块划分，详见 plan.md §4）
+# ─────────────────────────────────────────────────────────────
+packages:
+  AnShotCore:
+    path: Packages/AnShotCore
+  AnShotCapture:
+    path: Packages/AnShotCapture
+  AnShotUI:
+    path: Packages/AnShotUI
+  # 自动化接口层：MCP stdio 服务端 + 命令行截图。
+  # 依赖 MCP 官方 Swift SDK（0.12.1），由本包自己的 Package.swift 声明。
+  # 它被 App target 引用，因此**与 GUI 共用同一个签名身份与可执行文件**。
+  AnShotAutomation:
+    path: Packages/AnShotAutomation
+
+# ─────────────────────────────────────────────────────────────
+# 全局构建设置
+# ─────────────────────────────────────────────────────────────
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    # 版本号：1.1.0 为正式发布版。
+    # MARKETING_VERSION 进 CFBundleShortVersionString（用户看到的版本），
+    # CURRENT_PROJECT_VERSION 进 CFBundleVersion（构建号，同一版本内递增）。
+    MARKETING_VERSION: "1.1.0"
+    # 构建号：build 1 的成包有「开始录制被面板下缘裁掉」的缺陷（验收时发现），
+    # 故修复后递增为 2——版本号不变，构建号用于区分同一版本的不同构件。
+    # build 3：新增自动化接口（MCP stdio 服务端 + 命令行截图，见 docs/automation/）。
+    # build 6：第二轮评审的缺陷修复与优化（见 docs/refactor/changelog.md 2026-10-14）。
+    # build 7：长截图保留可信基准，阻止断层与无关画面续接（2026-10-26）。
+    # build 8：正文视口识别、纹理签名位移投票与稀疏文字变化检测（2026-10-27）。
+    # build 9：保留整块选区，局部纹理匹配及重叠正文接缝（2026-10-27）。
+    # build 15：多显示器、跨桌面窗口与显式桌面切换截图（2026-10-28）。
+    # build 16：单实例守卫（双进程双 ESC）+ 长截图/导出/历史缩略图内存峰值优化（2026-11-03）。
+    # build 17：录制静音填充按非交错声道平面构造，修复 -12704 写入失败（2026-11-05）。
+    # build 18 (1.1.0)：全仓 54 项深度优化、标注渲染升级与 MCP 2.0 原生工具集（2026-11-18）。
+    # build 19 (1.1.0)：强化马赛克与 3-Pass 高斯模糊打码强度、修复涂抹半径缩放并支持选中态强度切换（2026-11-18）。
+    # build 20 (1.1.0)：长截图窗口重构、四层安全自动化代理、三批全域体验打磨、Schema v3 低冲突核心热键与简体中文收口（2026-11-28）。
+    # build 21 (1.1.0)：全域视觉语言统一为截图工具栏同源「微光泽双态玻璃」，全面消除硬编码黑底浮层与跨窗体风格割裂（2026-11-28）。
+    # build 22 (1.1.0)：全域升级为 01 精修版「原生液态磨砂 + 12pt 连续曲率圆角 + 7pt 同心内控件」，真 NSVisualEffectView 实时背景模糊并收口中性色调与系统蓝主确认语义（2026-11-28）。
+    # build 23 (1.1.0)：选框与覆盖层胶囊全面升级为 Apple G2 连续曲率 Squircle（12pt 基准圆角）、纤细 1.75pt 现代蓝边框、连续曲率角弧及悬浮玻璃感中点/尺寸拖拽胶囊（2026-11-28）。
+    # build 24 (1.1.0)：性能与内存专项优化：移除大选框 CGContext.setShadow 改用零离屏缓冲柔晕描边、工具栏气泡遮罩几何指纹缓存、CALayer shadowPath 硬件阴影与隐藏态毛玻璃自动休眠（2026-11-28）。
+    # build 25 (1.1.0)：修复 layer-backed 毛玻璃前景画布 didSet 吞掉重绘导致工具栏切换选中态与放大镜不刷新的回归，并修复覆盖层父视图覆写工具栏手型光标为十字准星问题（2026-11-28）。
+    # build 26 (1.1.0)：重造有机手绘笔触与 45° 斜线排线填充、升级电影级景深柔焦与椭圆/连续圆角聚光灯、移除自由画笔冗余手绘开关，并全面精修实心高对比编号徽章、光学放大镜、工程 T 形标尺、暗黑模式自适应圆角荧光笔及现代微内凹燕尾箭头（2026-11-29）。
+    # build 27 (1.1.0)：重构单笔变宽压感墨水手绘引擎（消除双线重影，强化压感笔锋、共享角点、舒展手写箭头双翼与自然排线），并升级聚光灯为双遮罩解耦光学渐弱聚焦（零内蚀清晰光界 + 外向平滑余光渐弱）与 Apple Silicon 多核定点直合加速（4K 聚光灯柔焦提速 7.4 倍至 16.8ms）（2026-11-29）。
+    # build 28 (1.1.0)：性能架构跃升与核心能力拓展：Release 符号剥离+全量 LTO（arm64 瘦身至 ~6.6 MB / DMG ~3.3 MB）、空闲期真零窗口与 SwiftUI 翻译桥定时拆解 + malloc 堆页回收、覆盖层底图硬件 CALayer 分层零 CPU 重绘、原位 OCR 划词覆盖与吸色翻译 + 静默自动复制、选区 Apple G2 连续曲率实时圆角导出、工具栏深度自定义引擎、轻量图片工作室（拼图 + 原生 PDF 合并）与全站无眩光中性色阶双列胶囊设置美学收口（2026-11-29）。
+    # build 29 (1.1.0)：录屏增强与全站动效美学精修：纯 Swift 多帧动画 WebP/APNG 导出与隐私安全录屏按键字幕、边录边标注 + 60fps 三层光晕渐隐激光笔 + 反引号鼠标穿透 + 4 背景演示白板、macOS 原生顶边灵动暂存坞（液态玻璃 / 暖意亚麻 / 黑曜石三主题 + 轻剪贴板历史隐私黑名单 + 15s 收起释放缓存）、所见即所得工具栏可视化拖拽定制编辑器，以及全站统一 AnShotMotion 临界阻尼弹簧滑动极性胶囊与薄雾交叉淡化精修（2026-11-29）。
+    # build 30 (1.1.0)：亲自逐像素离屏渲染审计与全站 UI 美学重构：彻底修复选区圆角曲率与真实选框/导出 100% 所见即所得对应（0=真直角、>0=精确 G2 连续曲率同源五路对齐 + 24pt 等高矢量角标 + 透明圆角贴图自动去硬框）；大刀阔斧重构顶边灵动暂存坞（原生清透液态玻璃/北欧奶油亚麻/丝缎黑曜石三主题、自绘无边框玻璃搜索胶囊、原生浮起分段滑块、修复多行文本截断 Bug、重造 6 类黄金比例资产卡片与呼吸感空态）；同步精修图片工作室（修复首帧预览误显空态 Bug、次级/主 CTA 层级分明）、工具栏定制器（悬停淡入删除徽章、动态浅深空态引导、强调蓝主按钮）、原位 OCR 浮窗与边录边标注悬浮岛（消除色点黑方块靶子、统一强调蓝软底与同心色环取色器）（2026-11-29）。
+    # build 31 (1.1.0)：顶边灵动暂存坞深度融合 MacBook 物理刘海：自动探测物理刘海几何并采用外翻凹弧耳翼 + 左右对称刘海眉区布局、全 GPU 120Hz ProMotion 弹簧动画实现从物理刘海丝滑生长与吸回（零 NSWindow.setFrame 抖动，支持中途无缝打断反转），并新增「刘海悬停防误触」开关与配合修饰键（⌥/⌘/⌃/⇧）按需唤醒机制（2026-11-29）。
+    # build 32 (1.1.0)：通过真实 16 帧动画抽帧诊断并彻底重造顶边暂存坞刘海生长/收回动画：摒弃导致左偏与压扁畸变的 CATransform3DScale，改用 120Hz ProMotion CADisplayLink 实时几何形变引擎（双轴错峰阻尼弹簧逐帧重算真轮廓遮罩与内容揭幕），保证每一帧顶缘 0px 贴屏、严格居中于物理刘海、1:1 清晰无畸变且收起完整钻回物理黑刘海（2026-11-29）。
+    # build 33 (1.1.0)：彻底消除顶边灵动暂存坞移入/移出延迟：移除 NSTrackingArea.inVisibleRect 修复阴影留白拖滞、补全 0.2% alpha 触发命中底与顶边 y==maxY 包容判定、新增零轮询事件驱动指针/外部点击追踪（果断移出 >28pt 与外部点击 0ms 瞬收、防误触按键 0ms 瞬发、自动收起中途移回无缝弹回）、压缩普通延时至 60ms/100ms、调校疾速 120Hz 弹簧与内容指纹零重建复用（2026-11-29）。
+    # build 34 (1.1.0)：修复菜单栏下拉位置错位（预构建菜单 + menuNeedsUpdate 指纹防突变 + variableLength）并精简顶层菜单为 9 项极简结构；重构设置窗口黄金比例（860×680、184pt 精炼侧栏、一体化全高无断层顶栏、消除 42pt 三层套娃厚边距并修复短页双列胶囊异常拉高 Bug）；修复标序号撤销/重做/删除/改号后计数器未与画布同步导致跳号的缺陷（2026-11-29）。
+    # build 35 (1.1.0)：重塑状态栏交互为紧贴状态栏物理底沿（5pt）的现代原生液态玻璃双列快捷面板（StatusBarMenuPopoverController）：彻底解决 macOS 26/27 及菜单栏管理工具环境下 NSMenu 偏下离状态栏过远问题；第一屏双列直达全部 6 项核心捕获与 4 项新工作台功能（灵动暂存坞 / 图片工作室 / 演示白板 / 历史记录），关闭即释放严守空闲零窗口（2026-11-29）。
+    # build 36 (1.1.0)：彻底修复状态栏快捷面板磁贴图标底盘因 NSImageView.alignmentRectInsets 被撑成竖椭圆与图标不居中问题：改用严格 28×28pt 数学正圆几何 + 安全内盒等比缩放 + 真实非透明墨水包围盒重心补偿自绘，10 枚图标全部正圆严丝合缝居中（2026-11-29）。
+    # build 37 (1.1.0)：新增独立「暂存坞」设置页（开关/点击直输/保留时长/数量与空间及单图上限/一键整理与 5 分钟撤回/自定义存储迁移与导入导出），升级暂存坞支持点击自动直接粘贴到焦点输入框、全类型最近点击使用置前、卡片悬停一键置顶/收藏与自定义分组筛选；全面优化长截图固定侧栏柔和分隔线/跨帧列静止追踪与首帧侧栏无损还原，彻底消除腰斩重影与右侧叠加滚动条滑块残影（2026-11-30）。
+    # build 38 (1.1.0)：全面打磨暂存坞视觉与交互（一体化柔影磨砂右上角胶囊零黑边、修复多卡同时高亮悬停互斥竞态、新建分组一键直建+内联改名与纯色圆点图标、状态栏面板灵动暂存坞三态显示与右侧下拉菜单直控）；新增自部署多端实时加密同步（纯 Go 零依赖极低内存 sync-server + 内嵌 Android/iOS 扫码即用 E2EE PWA + macOS CryptoKit/WebSocket 低内存同步引擎 + iOS 快捷指令通道与独立「多端同步」设置页）（2026-11-30）。
+    # build 39 (1.1.0)：新增免部署「局域网直连」多端加密同步（Mac 内置原生 Network.framework 轻量 HTTP/WebSocket 中继 + 随包内嵌 Android/iOS E2EE PWA + 网卡 IP 自动探测 + 历史自动预热 + 关闭即零端口零占用），并升级自部署服务端为一行 curl/Docker 傻瓜一键部署（自动识别 Docker/Go、支持域名自动 Caddy HTTPS 证书与 systemd 自启，无需手工上传任何包）（2026-11-30）。
+    # build 40 (1.1.0)：修复「多端同步」设置页点击总开关与模式切换器时因先刷新 UI 导致控件被立刻弹回旧值而无法开启的缺陷，强化局域网中继本机端口独占占用检测（自动避让仅监听 127.0.0.1 的其他进程），并大幅精简重构「多端同步」设置页为极简两步扫码引导 + 可折叠高级设置（2026-11-30）。
+    # build 41 (1.1.0)：将「多端同步」设置页的「局域网直连（两步免部署）」与「自部署服务器（三步线性引导）」引导流与高级选项彻底物理分离，选中任一模式仅呈现专属引导与参数，零交叉干扰（2026-11-30）。
+    # build 42 (1.1.0)：新增原生 Android 客户端（Kotlin + 前台常驻保活 + 无障碍后台自动接管复制粘贴 + 离线扫码，已编译 APK）；macOS 同步启用 0.25s 极速剪贴板轮询（2026-11-30）。
+    # build 43 (1.1.0)：重构多端扫码为智能安装配对引导页 /pair（已装 Android 客户端自动唤起配对，未装引导 GitHub Releases 下载 APK 且绝不内嵌进 Mac 包；iPhone 采用免 $99 证书苹果官方 AEA1 签名原生快捷指令，支持局域网零输入实时签名下载与自部署双向文本/图片热槽同步，并彻底清理失效网页 PWA 与无证 iOS 工程）；根治暂存坞点击卡片自动粘贴误输入到暂存坞搜索框的焦点缺陷；并重构 MCP 工具说明、Agent Skill 与设置页接入引导（2026-11-30）。
+    # build 44 (1.1.0)：根治深色模式下设置页按钮悬停瞬时白闪问题（AnShotMotion.blend 升级为标准预乘 Alpha 色彩插值 + 新增实心 insetHoverBackground 令牌 + 动态色安全解析），并清理用户可见界面中的开发者内部术语（2026-11-30）。
+    # build 45 (1.1.0)：将设置页「查看 MCP 使用说明」与「查看 / 复制 Skill 内容」重构为与设置窗口 100% 同源美学的原生 Sheet 抽屉面板（深浅色自适应、分卡片清单与圆角代码预览、Esc 快捷关闭），并将 Skill 目录选择与路径确认统一切换为窗口内嵌 Sheet（2026-11-30）。
+    # build 46 (1.1.0)：全新设计同源品牌视觉系统（深空午夜蓝光学玻璃 App Icon + 100% 几何对应圆润四角取景框与居中快门星芒菜单栏 Template 图标 + Web/Android 同步焕新）；全面精简重构扫码引导页 /pair（去内部术语、按设备单屏直达），升级 iOS 为单一无菜单智能双向快捷指令（POST /api/v1/shortcuts/sync 含图片感知哈希防回环，支持共享直传与 iOS 自动化免手动同步）（2026-11-30）。
+    # build 47 (1.1.0)：彻底重造 Android 客户端 Material 3 全屏沉浸 UI（完整 Edge-to-Edge 状态栏/挖孔/小白条/软键盘安全区适配、深浅双态设计系统、首次配对仪式页、75%+ 内容舞台整卡轻点即复制 + 异步圆角缩略图 + 全屏大图预览 + 底部设置抽屉）；优化 iOS 快捷指令体验为后台提前预热签名（0ms 秒出）+ shortcuts://import-shortcut 直跳快捷指令 App 导入（告别等待与下载文件框）（2026-11-30）。
+    # build 48 (1.1.0)：根治 iOS 快捷指令同步 URL 时因 File Body 隐式转换把网页 HTML 源码推到 Mac 的缺陷（引入本地 Get Type + 正则分流：图片保持 File 二进制、Safari 网页提取纯 URL、普通 URL/文本/空走 JSON Body），同步修复服务端空 JSON 剪贴板解析与 Android 去除默认状态栏常驻通知（2026-11-30）。
+    # build 49 (1.1.0)：全面升级录屏为「录屏演播室」双模式工作流（60fps + 60Hz 光标/点击/按键遥测、点击聚类自动跟随鼠标缩放与手动定点切换、零相位高斯去抖平滑与死区云台防抖、GPU 同源美化画布 8 套壁纸渐变/5 画幅比例含 9:16 竖屏/G2 连续圆角/柔影、矢量光标与摄像头画中画气泡、多轨缩略图粗剪时间轴、独立双音轨调音混音硬件导出 MP4/GIF，以及快速模式点击波纹与按键字幕接线）（2026-11-30）。
+    # build 50 (1.1.0)：根治 macOS 27 录屏 4 秒触发 MovieHeaderMaker OSStatus -16341 崩溃（MP4 禁用分片规避系统框架缺陷 + 麦克风源头 48kHz 采集与写入前 AVAudioConverter 兜底重采样 + 视频 6000 媒体刻度与单项 retimed 防跨刻度溢出 + 写入失败保底留存）、彻底以非阻塞液态玻璃浮层替代易锁死桌面的 NSAlert.runModal() 录制失败弹窗、新增可拖拽镜像实时悬浮摄像头预览气泡（支持圆形/圆角矩形与三档尺寸切换、共享 AVCaptureSession 零闪断贯穿准备与录制全程，演播室排除防重影/快速模式所见即所得）、并以三段分离式悬浮液态玻璃胶囊美学重构录制准备面板（告别传统复选框，5 宫格图标直控 + 顶部参数气泡 + 录制 GIF / 录制视频 / 演播室模式一键直达）（2026-12-01）。
+    # build 51 (1.1.0)：站在用户视角全面重塑录屏交互与全站一致视觉美学：1) 隐私修复：摄像头每次弹出准备面板默认严格关闭，绝不自动亮绿灯弹自拍；2) 新增统一自绘精工控件库 StudioControls（弹簧滑动胶囊分段器、现代拨动开关、可双击复位细轨滑块、胶囊下拉、色环取色器），彻底消灭准备浮岛与演播室中的突兀系统复选框/NSPopover/NSMenu/NSPopUpButton/NSColorWell；3) 精修录制准备浮岛（0.5pt 细丝、通栏无缝 5 宫格与同源液态玻璃高级参数/范围/说明抽屉）；4) 重造与设置窗/图片工作室 100% 同源的录屏演播室（毛玻璃承托底座 + 透明一体化顶栏 + 17pt 大圆角舞台 + 零原生控件检查器 + 自由拖拽删段边界/双击添缩放/动态拉伸光标/倍速播放的专业时间轴）；5) 升级物理跟镜引擎（光学对数变焦、非对称快启长尾阻尼曲线、点击磁吸对焦、自适应防晕车舒适区与安全视野防甩出兜底）（2026-12-01）。
+    # build 52 (1.1.0)：根治真机验收暴露的 5 项录制与演播室 UI 细节缺陷：1) 修复 StudioSegmentedControl 因 Core Animation 子层 thumbLayer 压盖宿主视图绘制导致所有选中项变成空白白块遮字问题（改用显式前景透明图层 SegmentLabelsOverlayView + zPosition 双保险，新增浅/深色离屏图层合成像素回归测试）；2) 修复选区域进入录制准备后切「全屏 / 窗口 / 应用」时旧截图框与压暗挖空遮罩残留并与全屏录制框双框并存误导用户问题（OverlayView 按 recordSetupScopeKind 精准隐藏旧框/遮罩，取消时毫发无损恢复）；3) 修复准备浮岛底部演播室右侧 `?` 圆点在浅色玻璃下几乎不可见问题（改用高对比手绘 19pt 双态圆底 + 锐利加粗 `?`）；4) 新增非激活浮窗专用同源液态玻璃悬浮 Tooltip（IslandGlassTooltipController），为准备浮岛顶栏参数、全屏快捷键、范围切换、5 宫格图标开关（实时标注已开启/已关闭状态）及 `?` 按钮补齐 0.35s 悬停提示与 0ms 即时收起；5) 统一演播室时间轴 `gobackward.5` / `goforward.5` 按钮实际跳转步长为精确 5 秒并微调拨动开关右侧阴影安全区（2026-12-01）。
+    # build 53 (1.1.0)：深度打磨录制范围选择、快捷键字幕、图标质感与鼠标光学波纹：1) 根治录制选「窗口」时因未关闭最大化窗口抑制导致铺满屏幕的主应用窗口完全点不中的缺陷，并支持覆盖层电影级 34% 聚光暗幕挖空 + 顶部同源液态玻璃引导胶囊 + 目标身份浮标 + Tab 叠窗穿透 + 瞄准期间准备浮岛平滑淡避，同时为「窗口 / 应用」新增带原生彩色 App 图标的双通道快捷列表直选与清晰双行范围说明抽屉；2) 根治准备浮岛「快捷键字幕」图标开启后因 command.square.fill 单色渲染糊成黑块问题，改为清透高对比描边键帽 command.square 与精致强调态 ✓；3) 将快捷键字幕全面升级为 macOS 原生多键帽液态玻璃托盘（SF Pro Rounded 独立微凸键帽、组合主键冰蓝微光、独立圆角连击微徽章、顶部玻璃高光脊线与演播室 0.35s 同键连击合并）；4) 重造快速直录与演播室 100% 同源的电影级五层流体光学点击涟漪（瞬闪微核 + 空心径向雾晕 + Out-Cubic 动态收细主环 + 冰白晶莹折射内丝 + 错峰第二道余韵回响环，左/右/中键优雅分色）（2026-12-01）。
+    # build 54 (1.1.0)：彻底根治演播室导出 6% 双轨永久死锁、全面提速与低占用重构，并升级内置壁纸美学、集中化工程库与误关重开/手动导入二次生成体验：1) 根治 StudioVideoExporter 先写完视频再写音频触发 AVAssetWriter 双轨交错死锁（约 6% 卡死不动），重构为独立队列事件驱动音视频并发双轨泵送（requestMediaDataWhenReady + 毫秒级取消清理）；2) 重构 StudioFrameRenderer 为全 GPU Metal CoreImage 单通道零回读渲染管线（预烘烤背景双柔光、卡片 G2 圆角遮罩与白边、摄像头气泡局部阴影与遮罩 + 矢量光标微纹理缓存 + 50KB 波纹微瓦片 + 字幕窄条带缓存 + IOSurface/MetalCompatibility + NV12 硬件解码直通 VideoToolbox 编码器，4 秒 720p60 双轨全特效导出提速至亚秒级）；3) 演播室 GIF 导出彻底取消临时 MP4 中间编码改为流式直出，并按 trimStart 硬件起始区间跳转解码；4) 全面降低演播室预览 CPU 与内存占用（单槽最新帧合并防堆积、硬件 CALayer 直显告别主线程 60fps 软件阴影重绘、复用长生命周期静止帧解码器、ViewModel 精准缓存失效、录制暂停挂起遥测定时器）；5) 全面美化全部 8 套内置渐变背景为低饱和 Apple/莫兰迪空气柔光壁纸，并将默认背景由高饱和紫粉更换为清雅百搭的「云雾钛银」；6) 落地集中化演播室工程库 StudioProjectLibrary（原始录屏、摄像头轨与工程 JSON 统一收纳至 Application Support/anShot/StudioProjects，零桌面散装中间文件），支持一键导出直达用户保存目录 & 另存为二次手动生成、误关弹窗一键恢复、状态栏「继续上次编辑 / 最近工程 / 导入本地视频」及演播室窗口拖拽导入与旧工程一键清理空间（2026-12-01）。
+    # build 55 (1.1.0)：彻底根治录制准备浮岛及子抽屉/Tooltip 的阴影硬切边框缺陷：1) 为主准备岛每块独立液态玻璃胶囊引入无裁切硬件阴影载体 IslandShadowCapsuleHost（CALayer.shadowPath 替代挂在 masksToBounds=true 视图上的离屏 NSShadow，按浅/深色自适应阴影柔和度），并将外圈阴影衰减安全区由 6pt 扩充至 28pt（同时透明留白区域鼠标完全穿透），让阴影在抵达窗口边界前彻底自然衰减至零；2) 悬浮抽屉 IslandGlassFloatingDrawer 与悬停胶囊 IslandGlassTooltipController 改用 macOS WindowServer 原生窗口阴影（hasShadow = true），彻底消除 4pt/6pt 边距导致的硬切阴影方框；3) 补充准备岛四边外缘零阴影裁切与鼠标穿透像素级回归测试（2026-12-01）。
+    # 之所以必须递增而不是沿用 2：产物文件名只含版本号
+    # （`anShot-1.0.0.dmg`），不含构建号，沿用同一个数字会让新构件与
+    # 它替换掉的那个在元数据上完全一致，事后无从区分。
+    # build 58 (1.1.0)：用户视角全链路深度审校与 8 项高感知质感打磨：1) 桌面壁纸兼容文件夹与 macOS Sonoma/Sequoia 动态航拍壁纸（ScreenCaptureKit 纯净抓桌面层落盘缓存）+ 选中态高亮与导入文件名显示；2) 区域录屏准备态绘制与命中同源的 8 边角极简缩放手柄，直观可拖拽；3) 演播室实时预览通过 MTAudioProcessingTap 支持所听即所得试听人声一键降噪与广播响度均衡，且双轨录屏精准只净化麦克风轨、100% 保护系统音乐/音效不受高通或噪声门损伤；4) 局部高倍速（≥2.5×）预览自动压低音量防尖啸并开启不变调音高算法，时间轴左侧状态徽章实时反馈主讲聚焦与局部快进；5) 强化光标形态探测（新增热区几何小手特征覆盖浏览器与桌面应用自定义小手，并修复静止态形态变更去重延迟）；6) 预览舞台拖拽摄像头气泡新增画布四角半透明磁吸落点靶框与高亮提示；7) 本地大图壁纸引入硬件下采样 GPU 缓存，拖动虚化滑块 60fps 零重解码；8) 升级时间轴圆头冰蓝渐变波形、变速/主讲微握点与底部工具栏防拥挤自适应布局（2026-12-01）。
+    # build 59 (1.1.0)：真机实测深挖与重大修复：1) 彻底根治演播室摄像头在播完停尾/拖至末段或播放中切圆角矩形时消失及 30fps 频闪 Bug（StudioStaticFrameDecoder 预读媒体真实时长钳制尾帧边界并加宽容差兜底、requestStaticFrame 不覆盖有效摄像头缓存、播放期 60fps/30fps 保持 lastLiveCameraPixelBuffer 防闪灭、播放中改样式直绘实时帧不被旧暂停缓存覆写、切换圆形↔圆角矩形同步重建避让引擎）；2) 彻底重造广播级人声处理链解决「忽大忽小的杂声」痛点：以 Apple Accelerate vDSP 512 点 Sin 窗 STFT 维纳频谱降噪（Decision-Directed 96% 平滑 + 3-tap 频域平滑）取代易抽吸的单带时域噪声门，广播响度均衡升级为全片预扫 StudioVoiceProfile 恒定零抽吸增益（带底噪天花板保护锁，纯环境底噪/鼠标点击零抬升，真实语音平稳抬升至 -14 LUFS 听感 + 2.5:1 柔和压峰 + -1 dBFS 软限幅），实时预览与离线导出 100% 同源；3) 修复 CoreImage Premultiplied Alpha 淡化发白问题与检查器提示文案单行撑宽缺陷（2026-12-01）。
+    # build 60 (1.1.0)：性能、内存/磁盘占用与包体积全链路专项瘦身：1) 修复 Release 构建本地与第三方 SPM 包未继承 -Osize 的缺陷（make-release.sh 全量透传 SWIFT_OPTIMIZATION_LEVEL=-Osize / GCC_OPTIMIZATION_LEVEL=s / DEAD_CODE_STRIPPING=YES / ASSETCATALOG_COMPILER_OPTIMIZATION=space），并对 AppIcon 去除 CoreGraphics 渐变随机抖动微噪将 Assets.car 瘦身 ~60%；2) 根治冷启动 122 MB 内存峰值与 64 MB 冗余大图解码（ShelfSyncService 改用 ImageIO 零像素元数据读取宽高、消除单图双重解码、局域网快照按需读盘零常驻图片 Data、串行预热并回收堆页、取消冷启动无条件拉起 /usr/bin/shortcuts 子进程）；3) 演播室 60fps 播放主线程 CPU 提速百倍（时间轴拆分为离屏底轨快照 + 硬件 CALayer 播放头、消除播放期每秒 60 次主线程 fileExists 磁盘 stat、时间码文字差值守卫、静态解码器分辨率精准控内存、导出复用已预扫声学画像零重复解码）；4) 音频 DSP 波形统计与维纳降噪/Int16 转换全量升级 Accelerate vDSP 向量化与缓冲复用；5) 演播室源素材改用硬件 HEVC + 清晰度自适应码率与 2s 关键帧间隔，摄像头采集切原生硬件 NV12 + HEVC，源片体积砍半且时间轴 seek 提速（2026-12-01）。
+    # build 61 (1.1.0)：用户视角演播室编辑页深度体验精修：1) 消除顶栏与右侧导出坞双主导出按钮视觉打架，全屏收敛为唯一主导出按钮（右侧底部导出坞），顶栏回归克制「工程摘要 + 撤销/重做 + 工程管理」；2) 检查器拆分为语义零歧义四页（画布 / 运镜 / 镜头 / 声音），并全面落地条件折叠（未录摄像头/声音或关开关时自动收折无效子控件，无背景时同步禁用无效悬浮柔影滑块）；3) 消除时间轴与检查器重复按钮，确保 980pt 最小窗宽下时间轴顶栏永不拥挤重叠；4) 升级底部唯一导出坞：清晰语义格式（H.264 兼容 / HEVC 省空间 / GIF 动图）、选 GIF 自动隐藏 60fps 下拉、新增实时规格与保存目录摘要、导出后展示不挤压主按钮的「✓ 已导出 · 复制 / 访达」快捷栏，并清除全页开发者内部术语（2026-12-01）。
+    # build 62 (1.1.0)：统一「通知」设置管理页与设置窗液态玻璃悬浮反馈气泡重构：1) 新增独立「通知」设置页，集中收口原分散在通用与截图页的全局气泡轻提示总开关、屏幕内覆盖层快捷提示与录屏边界提示框，并补齐 4 方位展示位置（底中/顶中/右上/右下）、3 档停留时长（简短/标准/较长）、鼠标悬停暂停开关、按 4 大业务场景细分开关、错误/警告与带按钮例外放行、以及一键预览气泡效果与恢复默认；2) 新增与 ToastPresenter 同源的设置窗底部悬浮真毛玻璃气泡 SettingsFeedbackBubbleView，彻底移除翻译/文字识别/多端同步测试连接等按钮旁易撑爆窗口的内联状态文本，将全设置页测试、整理、复制、检查更新与拒贴反馈统一升级为精简气泡并做全页低抗压缩防撑宽加固（2026-12-01）。
+    # build 63 (1.1.0)：完成全应用 16 个核心界面系统化 UI/UX 结构精修与 2x Retina 像素闭环验收：1) 菜单栏快捷面板与传统下拉菜单：修复固定截图横幅图钉错位并右显配额、分体磁贴加细竖丝线、底栏电源键前加防误触分隔线、演播室统一收归「录制屏幕」子菜单、灵动暂存坞升级子菜单、引导与项目主页提离三级诊断菜单；2) 设置窗口 11 分页与侧边栏：侧栏 4 组微线分组并修复多端同步糊图标、通用页合并折叠 AI/MCP 指南从 1318pt 压至 633pt 一屏零滚动、通知页静默例外归位并压至 608pt 一屏零滚动、快捷键页收全第 8 项固定截图热键并按状态禁用压暗无效 ⊗/↺ 且速查拆行避腰斩、导出页 PNG 无损标「无损不适用」、暂存坞 5 卡精简为 4 卡总开关独占顶行且按钮右对齐、多端同步关闭态遮罩二维码并压至 675pt 一屏、文字识别与翻译拆卡去黑话并升级柔和盾牌隐私横幅、关于页换同源光学蓝品牌图标并 0 崩溃中性禁用；3) 历史面板/顶边暂存坞/首次欢迎页：历史面板非选中行隐次级钮且 4 行时间戳精确对齐配暖金星标、暂存坞 3 主题图标收敛为单中文菜单且清空加确认去链接卡尖角、欢迎页 500pt 收紧至 424pt 消空洞并换光学蓝品牌图标（2026-12-01）。
+    # build 64 (1.1.0)：全仓大幅削减冗余全局气泡提示（移除 23 处屏幕已有即时视觉反馈的打扰性 Toast，含暂存坞「已输入到当前位置 / 新建删除分组 / 清空 / 添加便签」、固定截图浮窗出现提示、演播室已就绪与可见态导出双重提示、图片工作室重复复制提示、菜单开关确认及撤销拼接/取消穿透等），仅保留错误警告、无界面变化的后台保存/复制完成及防迷路安全提醒（2026-12-01）。
+    # build 65 (1.1.0)：全设置窗口大幅精简冗余问号帮助图标（由 54 处锐减至 6 处真正涉及底层机制或隐私权衡的选项，通知页 12 处问号全部清零），彻底消除满屏问号视觉噪音并根治双列胶囊标题被挤断成省略号的问题（2026-12-01）。
+    CURRENT_PROJECT_VERSION: "65"
+
+    # 签名：本地自签名证书（详见 plan.md §3.5）
+    # 不使用 Apple ID；证书位于 login 钥匙串，名为 "anShot Dev"。
+    # 关键：Designated Requirement = bundleID + 证书根哈希，重编译不失效，故 TCC 授权稳定。
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "anShot Dev"
+    DEVELOPMENT_TEAM: ""
+    PROVISIONING_PROFILE_SPECIFIER: ""
+
+    # Hardened Runtime 例外项（麦克风）。
+    # 启用 Hardened Runtime 后，访问麦克风必须声明该 entitlement，否则 TCC 直接拒绝
+    # 且**不显示授权弹窗**，系统设置里也不会出现本应用条目。详见 App/anShot.entitlements。
+    CODE_SIGN_ENTITLEMENTS: App/anShot.entitlements
+
+    # 构建行为
+    ALWAYS_SEARCH_USER_PATHS: NO
+    ENABLE_HARDENED_RUNTIME: YES
+    DEAD_CODE_STRIPPING: YES
+    CLANG_ENABLE_MODULES: YES
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: NO
+
+    # ⚠️ 必须关闭：Xcode 16+ 的 Debug Dylib 特性会把主二进制拆为
+    # 「薄壳 + anShot.debug.dylib」，而 dyld 的库验证要求两者 Team ID 一致。
+    # 自签名证书没有 Team ID（TeamIdentifier=not set），导致启动即崩溃：
+    #   dyld: Library not loaded: @rpath/anShot.debug.dylib
+    #   Reason: mapping process and mapped file (non-platform) have different Team IDs
+    # SwiftUI Preview 注入的 __preview.dylib 同理。详见 plan.md §3.5。
+    ENABLE_DEBUG_DYLIB: NO
+    ENABLE_PREVIEWS: NO
+
+  configs:
+    # `#if DEBUG` 依赖此条件编译符号。XcodeGen 不会像 Xcode 新建工程那样自动添加，
+    # 必须显式声明，否则 Debug 专属代码（如诊断入口）永远不会被编译进去。
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+      GCC_PREPROCESSOR_DEFINITIONS: $(inherited) DEBUG=1
+    Release:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: ""
+
+      # ── 产物瘦身：符号剥离（仅 Release；Debug 的调试符号与 #if DEBUG 完全不受影响）──
+      #
+      # 为什么必须显式开启：`STRIP_INSTALLED_PRODUCT` 虽默认为 YES，但剥离阶段由
+      # `DEPLOYMENT_POSTPROCESSING` 统一门控，后者默认 NO——两者缺一，链接产物里的
+      # `LC_SYMTAB` / `LC_DYSYMTAB` 会原样保留。本工程此前即因此让 arm64 的
+      # `__LINKEDIT` 高达 7.4 MB（单二进制 13.7 MB），远超 `__TEXT` 的 5.9 MB。
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      # all：连全局符号一并剥离。本工程没有「导出符号供外部 dlsym」的需求；
+      # 对系统私有框架的 dlopen/dlsym 只解析外部符号，不受自身剥离影响。
+      STRIP_STYLE: all
+      # 独立剥离步骤（而非链接期顺带完成），确保在签名之前稳定执行。
+      SEPARATE_STRIP: YES
+      # STRIP_STYLE=all 时此项不参与命令行（Xcode 仅在非 all 时追加 strip -T），
+      # 但仍显式声明，避免日后把 STRIP_STYLE 降级为 non-global 时丢失 Swift 符号裁剪。
+      STRIP_SWIFT_SYMBOLS: YES
+      COPY_PHASE_STRIP: YES
+      # 调试信息只进 .dSYM，不留在可执行文件内：既避免 __LINKEDIT 膨胀，
+      # 又保证崩溃符号化能力不丢失（dSYM 随构建产物保留）。
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+
+      # ── 体积优化与链接时优化（仅 Release）──
+      SWIFT_COMPILATION_MODE: wholemodule
+      # -Osize 优先压缩代码体积；本项目为交互工具，不以数值计算吞吐为瓶颈。
+      SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+      # 仅作用于 C/ObjC 源码（本工程主体为 Swift，此项为 MCP SDK 等 C 代码兜底）。
+      GCC_OPTIMIZATION_LEVEL: "s"
+      # 链接时优化（LTO）需要两项分别声明：Xcode 的构建设置规范中
+      # `LLVM_LTO` 只驱动 Clang 的 `-flto`，Swift 源码则读取独立的 `SWIFT_LTO`
+      #（对应 `-lto=llvm-full`）。只写前者时 Swift 目标不会参与 LTO。
+      # **实测**：全量 LTO 与本工程本地 SPM 包（含 MCP SDK）链接无冲突，
+      # universal 构建耗时约 3 分钟；若将来出现冲突或耗时不可接受，
+      # 可把两项一并降级为 YES_THIN（增量式 ThinLTO），代价是体积收益略小。
+      #
+      # ⚠️ 工程级设置不会传递给本地 SPM 包目标（实测包仍产出原生 .o，
+      # 无 .bc，且会默认回退到 -O 而非 -Osize）。发布脚本 tools/make-release.sh
+      # 会以命令行同等覆盖 SWIFT_LTO/LLVM_LTO/SWIFT_OPTIMIZATION_LEVEL/GCC_OPTIMIZATION_LEVEL/
+      # DEAD_CODE_STRIPPING/ASSETCATALOG_COMPILER_OPTIMIZATION，确保整个依赖图同步瘦身。
+      LLVM_LTO: YES
+      SWIFT_LTO: YES
+      ASSETCATALOG_COMPILER_OPTIMIZATION: space
+
+# ─────────────────────────────────────────────────────────────
+# 目标
+# ─────────────────────────────────────────────────────────────
+targets:
+  anShot:
+    type: application
+    platform: macOS
+
+    sources:
+      - path: App/Sources
+      # 图标资源。XcodeGen 识别 .xcassets 为 asset catalog，
+      # 编译进 Assets.car 后由系统按尺寸取用。
+      #
+      # 注意这**只影响 App 图标**（Dock / Finder / ⌘Tab）；
+      # 状态栏菜单图标是代码绘制的单色符号，与本目录无关。
+      - path: App/Assets.xcassets
+      # 局域网免部署直连同步内嵌的智能配对引导页与官方预签名 iOS 快捷指令模板（~95 KB，不含 Android APK）
+      - path: sync-server/web
+        type: folder
+        buildPhase: resources
+      # 给 AI Agent 用的精简版 Skill（~2.4 KB，仅在用户于设置页查看或明确确认后才导出/安装，绝不静默写入）
+      - path: skills
+        type: folder
+        buildPhase: resources
+
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleName: anShot
+        CFBundleDisplayName: anShot
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundlePackageType: APPL
+        LSMinimumSystemVersion: "13.0"
+        # ⚠️ 缺失此项会让进程在首次访问麦克风时**直接崩溃**（而不是被拒绝）。
+        # 与屏幕录制权限不同：后者缺失只会导致 preflight 返回 false。
+        NSMicrophoneUsageDescription: "anShot 需要访问麦克风以录制旁白"
+        NSCameraUsageDescription: "anShot 需要访问摄像头以在演播室录屏中叠加人像画中画气泡"
+        NSScreenCaptureUsageDescription: "anShot 需要屏幕录制权限以截取屏幕、滚动长截图与录制视频"
+        NSLocalNetworkUsageDescription: "anShot 需要访问局域网，以便在无需外部服务器的情况下与同一 Wi-Fi 下的 Android 和 iOS 设备实时加密同步暂存坞"
+        NSBonjourServices:
+          - "_anshot-sync._tcp"
+        # 菜单栏 agent：无 Dock 图标、无主菜单
+        LSUIElement: true
+        NSPrincipalClass: NSApplication
+
+        # 自动化能力标记。外部包装脚本（tools/anshot）借此判断某个 app
+        # 是否支持 --capture / --list-displays / --mcp。
+        #
+        # 为何需要它：不支持这些参数的旧版本会把它们当成未知参数、
+        # 以 GUI 模式启动并常驻，调用方只能看到「命令挂住」——
+        # 既看不出原因，也无法用退出码发现。（本项目已实际踩到：
+        # 包装脚本曾选中 build 2 的旧安装包，命令直接挂死。）
+        #
+        # 为何不用「跑一次 --help 探活」：那会把旧版 GUI 真的拉起来，
+        # 而 GUI 启动会抢占全局热键（本项目已记录该进程级独占问题）。
+        # 读 Info.plist 不产生任何副作用。
+        #
+        # 递增语义：接口发生**不兼容**变更时递增。
+        AnShotAutomationVersion: "1"
+
+        # Finder 的「显示简介」与「关于」里可见。占位为项目名——
+        # 若要发布给他人，请改成真实的著作权人（与 LICENSE 里的保持一致）。
+        NSHumanReadableCopyright: "© 2026 anShot"
+
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anshot.app
+        PRODUCT_NAME: anShot
+        COMBINE_HIDPI_IMAGES: YES
+        # App 图标名。不声明这一项，asset catalog 里的 AppIcon 不会被采用，
+        # 构建出的 app 仍旧是系统默认图标。
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+    dependencies:
+      - package: AnShotCore
+      - package: AnShotCapture
+      - package: AnShotUI
+      - package: AnShotAutomation
+
+    scheme:
+      testTargets: []
+      gatherCoverageData: false
