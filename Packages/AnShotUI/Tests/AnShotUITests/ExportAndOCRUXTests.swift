@@ -143,10 +143,14 @@ struct ExportAndOCRUXTests {
         }
         panel.onTargetLanguageChanged = { _, _ in }
 
+        panel.selectTargetLanguage(identifier: "zh-Hans", notify: false)
         panel.selectTargetLanguage(identifier: "ja", notify: true)
         panel.applyTranslationAvailability(.available)
 
-        try await Task.sleep(for: .milliseconds(600))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while translations.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         #expect(translations.count == 1, "可用性确认后应恰好自动重译一次")
         #expect(translations.first?.target == "ja")
     }

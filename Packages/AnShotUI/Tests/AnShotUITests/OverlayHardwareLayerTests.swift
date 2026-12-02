@@ -201,9 +201,12 @@ struct OverlayHardwareLayerTests {
         _ = NSApplication.shared
         let fixture = Fixture()
         let view = fixture.view
+        let expectedScale: CGFloat = view.window?.backingScaleFactor ?? view.scaleFactor
+        let pixelWidth = max(1, Int((view.bounds.width * expectedScale).rounded()))
+        let pixelHeight = max(1, Int((view.bounds.height * expectedScale).rounded()))
         let first = makeSolidImage(
-            width: 800,
-            height: 600,
+            width: pixelWidth,
+            height: pixelHeight,
             color: CGColor(red: 1, green: 0, blue: 0, alpha: 1)
         )
         view.backdrop = first
@@ -221,19 +224,18 @@ struct OverlayHardwareLayerTests {
         let keptIdentity: Bool = contentsObject === first
         #expect(keptIdentity, "底图必须原样交给 layer.contents，而不是拷贝或重绘")
         #expect(layer.contentsGravity == .resize)
-        // 1:1 像素映射时关闭插值，避免 Retina 下发虚。
+        // 1:1 像素映射时关闭插值，避免 Retina 与非 Retina 下发虚。
         let magnify: CALayerContentsFilter = layer.magnificationFilter
         let minify: CALayerContentsFilter = layer.minificationFilter
         #expect(magnify == .nearest)
         #expect(minify == .nearest)
-        let expectedScale: CGFloat = view.window?.backingScaleFactor ?? view.scaleFactor
         let scaleMatches: Bool = abs(layer.contentsScale - expectedScale) < 0.001
         #expect(scaleMatches)
 
         // 换图：层内容同步替换。
         let second = makeSolidImage(
-            width: 800,
-            height: 600,
+            width: pixelWidth,
+            height: pixelHeight,
             color: CGColor(red: 0, green: 1, blue: 0, alpha: 1)
         )
         view.backdrop = second
@@ -351,7 +353,10 @@ struct OverlayHardwareLayerTests {
             view.bitmapImageRepForCachingDisplay(in: view.bounds)
         )
         view.cacheDisplay(in: view.bounds, to: cacheRep)
-        let cached = try #require(cacheRep.colorAt(x: 400, y: 300)?.usingColorSpace(.deviceRGB))
+        let cached = try #require(
+            cacheRep.colorAt(x: cacheRep.pixelsWide / 2, y: cacheRep.pixelsHigh / 2)?
+                .usingColorSpace(.deviceRGB)
+        )
         // 缓存截图会经窗口色彩配置（P3）转换，分量绝对值会有偏移；
         // 这里验证「不透明且蓝>绿>红」的底色存在，就足以证明底图没有被漏画。
         let cachedLooksLikeBackdrop = cached.alphaComponent > 0.9

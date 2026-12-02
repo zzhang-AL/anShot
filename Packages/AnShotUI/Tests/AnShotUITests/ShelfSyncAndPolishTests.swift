@@ -305,10 +305,40 @@ struct ShelfSyncAndPolishTests {
         let binaryURL = workDir.appendingPathComponent("anshot-sync-server")
         let dataDir = workDir.appendingPathComponent("server-data")
 
-        // 1) 编译 Go 同步服务端单二进制
+        // 1) 探测 Go 工具链（CI 会通过 setup-go 预装；本地纯无 Go 环境安全跳过）
+        let goExecutable: URL? = {
+            let candidates = [
+                ProcessInfo.processInfo.environment["GO_BIN"],
+                "/opt/homebrew/bin/go",
+                "/usr/local/go/bin/go",
+                "/usr/local/bin/go",
+            ].compactMap { $0 }
+            for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+                return URL(fileURLWithPath: path)
+            }
+            let whichProc = Process()
+            whichProc.executableURL = URL(fileURLWithPath: "/usr/bin/which")
+            whichProc.arguments = ["go"]
+            let outPipe = Pipe()
+            whichProc.standardOutput = outPipe
+            whichProc.standardError = FileHandle.nullDevice
+            try? whichProc.run()
+            whichProc.waitUntilExit()
+            guard whichProc.terminationStatus == 0 else { return nil }
+            let resolved = String(
+                data: outPipe.fileHandleForReading.readDataToEndOfFile(),
+                encoding: .utf8
+            )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return resolved.isEmpty ? nil : URL(fileURLWithPath: resolved)
+        }()
+        guard let goExecutable else {
+            return
+        }
+
+        // 编译 Go 同步服务端单二进制
         let buildProc = Process()
-        buildProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        buildProc.arguments = ["go", "build", "-o", binaryURL.path, "."]
+        buildProc.executableURL = goExecutable
+        buildProc.arguments = ["build", "-o", binaryURL.path, "."]
         buildProc.currentDirectoryURL = syncServerDir
         try buildProc.run()
         buildProc.waitUntilExit()

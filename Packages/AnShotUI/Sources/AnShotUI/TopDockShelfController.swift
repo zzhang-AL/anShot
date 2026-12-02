@@ -4067,6 +4067,8 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     private var morphTarget: CGFloat = 1
     private var morphNotchSize = CGSize(width: 196, height: 34)
     private var isMorphAnimating = false
+    private var isFadeCollapsing = false
+    private var fadeCollapseGeneration: Int = 0
     private var morphLastTimestamp: CFTimeInterval = 0
     private var morphCompletion: (@MainActor () -> Void)?
     private var morphDisplayLinkObj: AnyObject?
@@ -4225,6 +4227,8 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         morphFallbackTimer?.invalidate()
         morphFallbackTimer = nil
         isMorphAnimating = false
+        isFadeCollapsing = false
+        fadeCollapseGeneration &+= 1
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -4301,9 +4305,16 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
                 completion()
                 return
             }
+            fadeCollapseGeneration &+= 1
+            let expectedFadeGen = fadeCollapseGeneration
+            isFadeCollapsing = true
             CATransaction.begin()
-            CATransaction.setCompletionBlock {
-                Task { @MainActor in completion() }
+            CATransaction.setCompletionBlock { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.fadeCollapseGeneration == expectedFadeGen else { return }
+                    self.isFadeCollapsing = false
+                    completion()
+                }
             }
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = stageLayer.presentation()?.opacity ?? 1
@@ -4361,8 +4372,8 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         stepMorphFrame(timestamp: link.timestamp)
     }
 
-    /// 测试观测：当前 120Hz 实时几何形变驱动器是否活跃。
-    var isMorphAnimatingForTesting: Bool { isMorphAnimating }
+    /// 测试观测：当前 120Hz 实时几何形变驱动器或减弱动态效果淡出收起动画是否活跃。
+    var isMorphAnimatingForTesting: Bool { isMorphAnimating || isFadeCollapsing }
 
     /// 供动画单测与抽帧探针直接推进物理步长（与真实 120Hz DisplayLink 100% 同一条执行路径）。
     func stepMorphForTesting(dt: CGFloat) {
