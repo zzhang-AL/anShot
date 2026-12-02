@@ -93,6 +93,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var onboardingScroll: ScrollView
     private lateinit var workspaceContainer: LinearLayout
     private lateinit var topBar: LinearLayout
+    private var updateBadgeDot: View? = null
+    private var pendingInstallApk: File? = null
+    private var didPromptUpdateThisSession: Boolean = false
+    private val updateBadgeListener: (AppUpdateManager.UpdateState) -> Unit = { state ->
+        refreshUpdateBadge(state)
+    }
     private lateinit var statusPill: LinearLayout
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
@@ -167,6 +173,14 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
+    private val installPermLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val pending = pendingInstallApk
+        if (pending != null && pending.isFile && AppUpdateManager.canInstallPackages(this)) {
+            pendingInstallApk = null
+            launchApkInstaller(pending)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeActivityCount.incrementAndGet()
@@ -189,6 +203,16 @@ class MainActivity : AppCompatActivity() {
             SyncBridgeClient.startIfNeeded(this)
         }
         renderState()
+
+        AppUpdateManager.pruneStaleApkCache(this)
+        toastHandler.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                AppUpdateManager.checkForUpdateIfDue(this) { release ->
+                    refreshUpdateBadge(AppUpdateManager.currentState)
+                    maybePromptAvailableUpdate(release)
+                }
+            }
+        }, 1500L)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -217,6 +241,8 @@ class MainActivity : AppCompatActivity() {
                 contentResolver.registerContentObserver(SyncBridgeClient.STATE_URI, false, stateObserver)
             }
         }
+        AppUpdateManager.addListener(updateBadgeListener)
+        refreshUpdateBadge(AppUpdateManager.currentState)
         renderState()
     }
 
@@ -234,6 +260,7 @@ class MainActivity : AppCompatActivity() {
             stateObserverRegistered = false
             runCatching { contentResolver.unregisterContentObserver(stateObserver) }
         }
+        AppUpdateManager.removeListener(updateBadgeListener)
         pendingExternalResumeSync = !suppressNextResumeClipboardSync
 
         // 退到后台立刻释放缩略图缓存、RecyclerView 离屏缓存池并通知 :sync 清理闲置连接
@@ -273,6 +300,7 @@ class MainActivity : AppCompatActivity() {
             stateObserverRegistered = false
             runCatching { contentResolver.unregisterContentObserver(stateObserver) }
         }
+        AppUpdateManager.removeListener(updateBadgeListener)
         bridgeIo.shutdownNow()
         val remaining = activeActivityCount.decrementAndGet()
         val shouldKillUiProcess = killUiProcessAfterDestroy && !isChangingConfigurations && remaining <= 0
@@ -448,7 +476,7 @@ class MainActivity : AppCompatActivity() {
         scanLauncher.launch(Intent(this, QRScannerActivity::class.java))
     }
 
-    private fun openSettingsSheet() {
+    private fun openSettingsSheet(autoStartDownload: AppUpdateManager.ReleaseInfo? = null) {
         latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
         SyncSheets.showSettingsSheet(
             activity = this,
@@ -462,11 +490,76 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onBeforeOpenSystemSettings = { suppressNextResumeClipboardSync = true },
+            onInstallApk = { apkFile -> requestInstallApk(apkFile) },
             onRescanQR = { startQRScanner() },
             onOpenManualConfig = { openManualConfigSheet() },
             onStateChanged = { renderState() },
-            onFeedback = { showFeedback(it) }
+            onFeedback = { showFeedback(it) },
+            autoStartDownload = autoStartDownload
         )
+    }
+
+    private fun refreshUpdateBadge(state: AppUpdateManager.UpdateState) {
+        val hasBadge = state is AppUpdateManager.UpdateState.Available ||
+            state is AppUpdateManager.UpdateState.ReadyToInstall
+        updateBadgeDot?.visibility = if (hasBadge) View.VISIBLE else View.GONE
+    }
+
+    private fun maybePromptAvailableUpdate(release: AppUpdateManager.ReleaseInfo) {
+        if (didPromptUpdateThisSession || isFinishing || isDestroyed) return
+        if (AppUpdateManager.isReleaseSkipped(this, release)) return
+        didPromptUpdateThisSession = true
+        val sizePart = AppUpdateManager.formatFileSize(release.apkSizeBytes).let {
+            if (it.isNotEmpty()) "（约 $it）" else ""
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("发现新版本 ${release.displayTitle}")
+            .setMessage("当前版本 ${AppUpdateManager.currentVersionLabel}，可直接在应用内下载校验并覆盖升级$sizePart。")
+            .setPositiveButton("立即更新") { _, _ ->
+                openSettingsSheet(autoStartDownload = release)
+            }
+            .setNegativeButton("稍后再说", null)
+            .setNeutralButton("忽略此版本") { _, _ ->
+                AppUpdateManager.skipRelease(this, release)
+                refreshUpdateBadge(AppUpdateManager.UpdateState.Idle)
+            }
+            .show()
+    }
+
+    private fun requestInstallApk(apkFile: File) {
+        if (!apkFile.isFile) {
+            showFeedback("安装包不存在，请重新下载")
+            return
+        }
+        if (!AppUpdateManager.canInstallPackages(this)) {
+            pendingInstallApk = apkFile
+            MaterialAlertDialogBuilder(this)
+                .setTitle("允许安装更新")
+                .setMessage("请在系统设置中允许「anShot 同步」安装未知应用，开启后将自动继续覆盖安装。")
+                .setPositiveButton("前往开启") { _, _ ->
+                    suppressNextResumeClipboardSync = true
+                    runCatching {
+                        installPermLauncher.launch(AppUpdateManager.buildInstallPermissionSettingsIntent(this))
+                    }.onFailure {
+                        showFeedback("无法打开安装授权页面")
+                    }
+                }
+                .setNegativeButton("取消") { _, _ ->
+                    pendingInstallApk = null
+                }
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        suppressNextResumeClipboardSync = true
+        runCatching {
+            startActivity(AppUpdateManager.buildInstallApkIntent(this, apkFile))
+        }.onFailure {
+            showFeedback("无法调起系统安装器：${it.localizedMessage ?: "请前往发布页手动安装"}")
+        }
     }
 
     private fun openManualConfigSheet() {
@@ -975,12 +1068,29 @@ class MainActivity : AppCompatActivity() {
             clearComposerFocus(hideKeyboard = true)
             openSettingsSheet()
         }
+        val settingsWrap = FrameLayout(this).apply {
+            val s = UiKit.dp(this@MainActivity, 38)
+            layoutParams = LinearLayout.LayoutParams(s, s)
+            clipChildren = false
+            addView(settingsBtn, FrameLayout.LayoutParams(s, s))
+            val dotSize = UiKit.dp(this@MainActivity, 8)
+            val dot = View(this@MainActivity).apply {
+                layoutParams = FrameLayout.LayoutParams(dotSize, dotSize, Gravity.TOP or Gravity.END).apply {
+                    topMargin = UiKit.dp(this@MainActivity, 2)
+                    marginEnd = UiKit.dp(this@MainActivity, 2)
+                }
+                background = UiKit.roundedBg(this@MainActivity, UiKit.color(this@MainActivity, R.color.brand_accent), 4f)
+                visibility = View.GONE
+            }
+            updateBadgeDot = dot
+            addView(dot)
+        }
 
         topBarInner.addView(brandIcon)
         topBarInner.addView(titleCol)
         topBarInner.addView(qrBtn)
         topBarInner.addView(UiKit.spaceX(this, 8))
-        topBarInner.addView(settingsBtn)
+        topBarInner.addView(settingsWrap)
         topBar.addView(topBarInner)
         col.addView(topBar)
 

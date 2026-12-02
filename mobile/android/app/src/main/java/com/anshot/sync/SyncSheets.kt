@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -54,10 +55,12 @@ internal object SyncSheets {
         isAccessibilityEnabled: () -> Boolean,
         onRequestNotificationPermission: () -> Unit,
         onBeforeOpenSystemSettings: () -> Unit,
+        onInstallApk: (File) -> Unit,
         onRescanQR: () -> Unit,
         onOpenManualConfig: () -> Unit,
         onStateChanged: () -> Unit,
-        onFeedback: (String) -> Unit
+        onFeedback: (String) -> Unit,
+        autoStartDownload: AppUpdateManager.ReleaseInfo? = null
     ) {
         val dialog = BottomSheetDialog(activity)
         val root = LinearLayout(activity).apply {
@@ -313,7 +316,243 @@ internal object SyncSheets {
         prefCard.addView(axRow)
         root.addView(prefCard)
 
-        // ── 分组 3：手动配置与解除配对 ──
+        // ── 分组 3：应用更新与版本（对接 GitHub Releases + SHA-256 校验 + 固定签名覆盖安装） ──
+        val updateCard = UiKit.makeCard(activity, cornerDp = 18f, fillRes = R.color.bg_surface).apply {
+            setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 14), UiKit.dp(activity, 16), UiKit.dp(activity, 15))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 12)
+            }
+        }
+        val updateHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateHeader.addView(TextView(activity).apply {
+            text = "软件更新"
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(UiKit.color(activity, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val updateBadge = TextView(activity).apply {
+            textSize = 11.5f
+            fontFeatureSettings = "tnum"
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(UiKit.dp(activity, 9), UiKit.dp(activity, 3), UiKit.dp(activity, 9), UiKit.dp(activity, 3))
+        }
+        updateHeader.addView(updateBadge)
+        updateCard.addView(updateHeader)
+
+        val updateSubtitle = TextView(activity).apply {
+            textSize = 12.5f
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            setPadding(0, UiKit.dp(activity, 4), 0, UiKit.dp(activity, 10))
+        }
+        updateCard.addView(updateSubtitle)
+
+        val progressTrack = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(activity, 5)).apply {
+                bottomMargin = UiKit.dp(activity, 12)
+            }
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface_variant), 3f)
+            visibility = View.GONE
+        }
+        val progressFill = View(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.brand_accent), 3f)
+        }
+        progressTrack.addView(progressFill)
+        updateCard.addView(progressTrack)
+
+        val updateActionRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        updateCard.addView(updateActionRow)
+        root.addView(updateCard)
+
+        fun openReleaseInBrowser(url: String) {
+            onBeforeOpenSystemSettings()
+            runCatching {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            }.onFailure {
+                onFeedback("无法打开浏览器")
+            }
+        }
+
+        fun renderUpdateCard(state: AppUpdateManager.UpdateState) {
+            updateActionRow.removeAllViews()
+            when (state) {
+                is AppUpdateManager.UpdateState.Idle -> {
+                    updateBadge.text = AppUpdateManager.currentVersionLabel
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.text_secondary))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface_variant), 99f)
+                    updateSubtitle.text = "点击检查 GitHub 最新版本并应用内更新"
+                    progressTrack.visibility = View.GONE
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "检查更新", primary = false, iconRes = R.drawable.ic_refresh, heightDp = 40, cornerDp = 12f) {
+                            AppUpdateManager.checkForUpdate(activity, manual = true)
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                    )
+                }
+                is AppUpdateManager.UpdateState.Checking -> {
+                    updateBadge.text = AppUpdateManager.currentVersionLabel
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.brand_accent))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.brand_accent_soft), 99f)
+                    updateSubtitle.text = "正在连接 GitHub 检查最新版本…"
+                    progressTrack.visibility = View.GONE
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "检查中…", primary = false, heightDp = 40, cornerDp = 12f) { }.apply {
+                            isEnabled = false
+                            alpha = 0.65f
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                    )
+                }
+                is AppUpdateManager.UpdateState.UpToDate -> {
+                    updateBadge.text = AppUpdateManager.currentVersionLabel
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.status_online))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.status_online_soft), 99f)
+                    updateSubtitle.text = "当前已是最新版本"
+                    progressTrack.visibility = View.GONE
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "重新检查", primary = false, iconRes = R.drawable.ic_refresh, heightDp = 40, cornerDp = 12f) {
+                            AppUpdateManager.checkForUpdate(activity, manual = true)
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                    )
+                }
+                is AppUpdateManager.UpdateState.Available -> {
+                    val rel = state.release
+                    updateBadge.text = "新版本 ${rel.displayTitle}"
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.brand_accent))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.brand_accent_soft), 99f)
+                    val sizePart = AppUpdateManager.formatFileSize(rel.apkSizeBytes).let { if (it.isNotEmpty()) "（约 $it）" else "" }
+                    updateSubtitle.text = "当前 ${AppUpdateManager.currentVersionLabel} · 可直接覆盖升级$sizePart"
+                    progressTrack.visibility = View.GONE
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "下载并安装", primary = true, heightDp = 40, cornerDp = 12f) {
+                            AppUpdateManager.downloadRelease(activity, rel) { apkFile ->
+                                if (!activity.isFinishing && !activity.isDestroyed) {
+                                    onInstallApk(apkFile)
+                                }
+                            }
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f) }
+                    )
+                    updateActionRow.addView(UiKit.spaceX(activity, 8))
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "发布页", primary = false, iconRes = R.drawable.ic_open_link, heightDp = 40, cornerDp = 12f) {
+                            openReleaseInBrowser(rel.htmlUrl)
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                    )
+                }
+                is AppUpdateManager.UpdateState.Downloading -> {
+                    val rel = state.release
+                    val pct = state.progressPercent
+                    updateBadge.text = if (pct >= 0) "$pct%" else "下载中"
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.brand_accent))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.brand_accent_soft), 99f)
+                    val doneText = AppUpdateManager.formatFileSize(state.downloadedBytes).ifEmpty { "0 KB" }
+                    val totalText = AppUpdateManager.formatFileSize(state.totalBytes)
+                    updateSubtitle.text = if (totalText.isNotEmpty()) {
+                        "正在下载 ${rel.displayTitle} · $doneText / $totalText"
+                    } else {
+                        "正在下载 ${rel.displayTitle} · $doneText"
+                    }
+                    progressTrack.visibility = View.VISIBLE
+                    progressTrack.post {
+                        val trackW = progressTrack.width
+                        if (trackW > 0) {
+                            val ratio = if (pct >= 0) pct / 100f else 0.25f
+                            progressFill.layoutParams = FrameLayout.LayoutParams(
+                                (trackW * ratio).toInt().coerceAtLeast(UiKit.dp(activity, 8)),
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        }
+                    }
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "取消下载", primary = false, heightDp = 40, cornerDp = 12f) {
+                            AppUpdateManager.cancelDownload()
+                            onFeedback("已取消更新下载")
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                    )
+                }
+                is AppUpdateManager.UpdateState.Verifying -> {
+                    updateBadge.text = "校验中"
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.brand_accent))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.brand_accent_soft), 99f)
+                    updateSubtitle.text = "正在核验 ${state.release.displayTitle} 的 SHA-256 完整性…"
+                    progressTrack.visibility = View.VISIBLE
+                    progressTrack.post {
+                        if (progressTrack.width > 0) {
+                            progressFill.layoutParams = FrameLayout.LayoutParams(progressTrack.width, ViewGroup.LayoutParams.MATCH_PARENT)
+                        }
+                    }
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "校验中…", primary = false, heightDp = 40, cornerDp = 12f) { }.apply {
+                            isEnabled = false
+                            alpha = 0.65f
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                    )
+                }
+                is AppUpdateManager.UpdateState.ReadyToInstall -> {
+                    val rel = state.release
+                    updateBadge.text = "已就绪"
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.status_online))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.status_online_soft), 99f)
+                    updateSubtitle.text = "${rel.displayTitle} 已校验完成，点击立即覆盖安装"
+                    progressTrack.visibility = View.GONE
+                    updateActionRow.addView(
+                        UiKit.makeActionButton(activity, label = "立即安装", primary = true, heightDp = 40, cornerDp = 12f) {
+                            onInstallApk(state.apkFile)
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                    )
+                }
+                is AppUpdateManager.UpdateState.Failed -> {
+                    updateBadge.text = AppUpdateManager.currentVersionLabel
+                    updateBadge.setTextColor(UiKit.color(activity, R.color.status_danger))
+                    updateBadge.background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.status_danger_soft), 99f)
+                    updateSubtitle.text = state.message
+                    progressTrack.visibility = View.GONE
+                    val rel = state.release
+                    if (rel != null) {
+                        updateActionRow.addView(
+                            UiKit.makeActionButton(activity, label = "重试下载", primary = true, heightDp = 40, cornerDp = 12f) {
+                                AppUpdateManager.downloadRelease(activity, rel) { apkFile ->
+                                    if (!activity.isFinishing && !activity.isDestroyed) {
+                                        onInstallApk(apkFile)
+                                    }
+                                }
+                            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f) }
+                        )
+                        updateActionRow.addView(UiKit.spaceX(activity, 8))
+                        updateActionRow.addView(
+                            UiKit.makeActionButton(activity, label = "浏览器下载", primary = false, iconRes = R.drawable.ic_open_link, heightDp = 40, cornerDp = 12f) {
+                                openReleaseInBrowser(rel.htmlUrl)
+                            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                        )
+                    } else {
+                        updateActionRow.addView(
+                            UiKit.makeActionButton(activity, label = "重新检查", primary = false, iconRes = R.drawable.ic_refresh, heightDp = 40, cornerDp = 12f) {
+                                AppUpdateManager.checkForUpdate(activity, manual = true)
+                            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                        )
+                    }
+                }
+            }
+        }
+
+        val updateListener: (AppUpdateManager.UpdateState) -> Unit = { stUpdate ->
+            if (dialog.isShowing && !activity.isFinishing && !activity.isDestroyed) {
+                renderUpdateCard(stUpdate)
+            }
+        }
+        AppUpdateManager.addListener(updateListener)
+        dialog.setOnDismissListener {
+            AppUpdateManager.removeListener(updateListener)
+        }
+        renderUpdateCard(AppUpdateManager.currentState)
+
+        // ── 分组 4：手动配置与解除配对 ──
         val advCard = UiKit.makeCard(activity, cornerDp = 18f, fillRes = R.color.bg_surface)
         advCard.addView(
             makeSimpleLinkRow(activity, "手动修改连接信息", danger = false) {
@@ -349,6 +588,13 @@ internal object SyncSheets {
         dialog.setContentView(scroll)
         UiKit.styleBottomSheetWindow(dialog, activity)
         dialog.show()
+        if (autoStartDownload != null) {
+            AppUpdateManager.downloadRelease(activity, autoStartDownload) { apkFile ->
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    onInstallApk(apkFile)
+                }
+            }
+        }
     }
 
     fun showManualConfigSheet(
