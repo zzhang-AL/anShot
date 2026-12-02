@@ -71,13 +71,13 @@ public final class OCRService: Sendable {
             )
         case .openAICompatible:
             let cloudResult = try await OpenAICompatibleOCRProvider(config: config).recognize(in: image)
-            return Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
+            return await Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
         case .claude:
             let cloudResult = try await ClaudeOCRProvider(config: config).recognize(in: image)
-            return Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
+            return await Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
         case .baiduPPOCR:
             let cloudResult = try await BaiduPPOCRProvider(config: config, settings: settings).recognize(in: image)
-            return Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
+            return await Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
         }
     }
 
@@ -85,9 +85,9 @@ public final class OCRService: Sendable {
         to result: OCRResult,
         image: CGImage,
         detectBarcodes: Bool
-    ) -> OCRResult {
+    ) async -> OCRResult {
         guard detectBarcodes, result.barcodes.isEmpty else { return result }
-        let barcodes = TextRecognizer.detectBarcodesSync(in: image)
+        let barcodes = await TextRecognizer.detectBarcodes(in: image)
         guard !barcodes.isEmpty else { return result }
         return OCRResult(
             lines: result.lines,

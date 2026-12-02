@@ -11,6 +11,15 @@ import AnShotCapture
 import AnShotUI
 import Darwin
 
+// ── 内部 OCR 独立工作子进程分流（必须在所有模式与 NSApplication 之前）────
+//
+// 本地 Apple Vision OCR 会把 ~40 MB Espresso / CoreML 模型永久锁进当前进程。
+// 主 GUI 进程按需拉起 `--ocr-worker` 无界面短命子进程执行识别，空闲 45 秒自动退出，
+// 由操作系统 100% 回收模型内存，确保主进程常驻足迹保持精简。
+if OCRWorkerMain.isWorkerLaunch(arguments: CommandLine.arguments) {
+    exit(OCRWorkerMain.runBlocking(arguments: CommandLine.arguments))
+}
+
 // ── 自动化模式分流（必须在创建 NSApplication 之前）────────────────
 //
 // `--mcp`（MCP stdio 服务端）与 `--capture`/`--list-displays`（命令行截图）
@@ -52,6 +61,21 @@ let app = NSApplication.shared
 
 // .accessory：菜单栏 agent，无 Dock 图标、无主菜单（与 Info.plist 的 LSUIElement 一致）
 app.setActivationPolicy(.accessory)
+
+// 正式 GUI 进程启用本地 Vision OCR 独立工作子进程隔离，防止 ~40 MB Espresso 模型永久锁死主进程。
+if let executableURL = Bundle.main.executableURL {
+    TextRecognizer.configureIsolatedWorker(executableURL: executableURL)
+}
+NotificationCenter.default.addObserver(
+    forName: NSApplication.willTerminateNotification,
+    object: app,
+    queue: nil
+) { _ in
+    TextRecognizer.shutdownIsolatedWorker()
+}
+atexit {
+    TextRecognizer.shutdownIsolatedWorker()
+}
 
 // 正式 GUI 单实例挂载常驻私有 Unix Domain Socket 自动化代理：
 // 遵循设置页「允许 MCP 与自动化后台服务」总开关实时启停，并强制执行内核级同签名校验与令牌鉴权。

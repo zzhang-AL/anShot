@@ -174,7 +174,36 @@ public enum TextRecognizer {
         return context.makeImage()
     }
 
+    /// 启用独立按需短命 OCR 工作子进程隔离模式。
+    ///
+    /// 主 GUI 进程启用后，所有本地 Vision OCR 与二维码识别都将通过子进程执行，
+    /// 空闲满 `idleTimeout` 秒自动退出，由操作系统 100% 回收 Espresso / CoreML 模型内存。
+    public static func configureIsolatedWorker(
+        executableURL: URL,
+        idleTimeout: TimeInterval = OCRWorkerProtocol.defaultIdleTimeout
+    ) {
+        IsolatedOCRWorkerClient.shared.configure(executableURL: executableURL, idleTimeout: idleTimeout)
+    }
+
+    /// 禁用独立工作子进程隔离，恢复为当前进程内直接执行 Vision（供子进程自身与单元测试使用）。
+    public static func disableIsolatedWorker() {
+        IsolatedOCRWorkerClient.shared.disable()
+    }
+
+    /// 立即同步关闭当前存活的 OCR 工作子进程（供主进程退出回调调用，零孤儿残留）。
+    public static func shutdownIsolatedWorker() {
+        IsolatedOCRWorkerClient.shared.shutdown()
+    }
+
+    /// 当前是否已开启独立工作子进程隔离模式。
+    public static var isIsolatedWorkerEnabled: Bool {
+        IsolatedOCRWorkerClient.shared.isEnabled
+    }
+
     /// 识别图中的文字（并在开启时同步识别二维码/条码；超长图自动走 2048×2048 分块识别）。
+    ///
+    /// 当已配置独立工作子进程时，优先在子进程内完成 Vision 识别（避免主进程永久驻留 ~40 MB
+    /// Espresso 权重）；若子进程因环境异常不可用，自动安全降级至进程内执行确保功能不中断。
     ///
     /// - Parameters:
     ///   - image: 待识别的图像（像素尺寸即结果包围盒的参照系）。
@@ -192,6 +221,46 @@ public enum TextRecognizer {
         guard pixelSize.width > 0, pixelSize.height > 0 else {
             throw Failure.invalidImage
         }
+
+        if IsolatedOCRWorkerClient.shared.isEnabled {
+            do {
+                return try await IsolatedOCRWorkerClient.shared.recognize(
+                    in: image,
+                    languages: languages,
+                    languagePreference: languagePreference,
+                    detectBarcodes: detectBarcodes
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch IsolatedOCRWorkerClient.TransportFailure.remoteFailure(let reason) {
+                throw Failure.requestFailed(reason)
+            } catch {
+                // 工作子进程拉起或管道异常时安全降级为进程内执行，绝不阻断用户识别文字。
+            }
+        }
+
+        // Vision 的请求执行是同步阻塞的，放到后台执行，避免卡住主线程。
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.recognizeInProcessSync(
+                in: image,
+                languages: languages,
+                languagePreference: languagePreference,
+                detectBarcodes: detectBarcodes
+            )
+        }.value
+    }
+
+    /// 在当前进程内同步执行完整 Vision 文字与条码识别（供 `--ocr-worker` 子进程与降级/单测路径共用）。
+    static func recognizeInProcessSync(
+        in image: CGImage,
+        languages: [String]? = nil,
+        languagePreference: OCRLanguagePreference = .auto,
+        detectBarcodes: Bool = true
+    ) throws -> OCRResult {
+        let pixelSize = PixelSize(width: Double(image.width), height: Double(image.height))
+        guard pixelSize.width > 0, pixelSize.height > 0 else {
+            throw Failure.invalidImage
+        }
         let chosen: [String]
         if let languages {
             chosen = languages
@@ -201,22 +270,32 @@ public enum TextRecognizer {
             chosen = preferred.isEmpty ? availability().preferredLanguages : preferred
         }
 
-        // Vision 的请求执行是同步阻塞的，放到后台执行，避免卡住主线程。
-        return try await Task.detached(priority: .userInitiated) {
-            let rawLines: [OCRTextLine]
-            if OCRTilePlanner.shouldTile(width: image.width, height: image.height) {
-                rawLines = try Self.recognizeTiled(on: image, languages: chosen)
-            } else {
-                let observations = try Self.performWithComputeFallback(on: image, languages: chosen)
-                rawLines = Self.convertObservations(observations, imagePixelSize: pixelSize, offsetX: 0, offsetY: 0)
-            }
+        let rawLines: [OCRTextLine]
+        if OCRTilePlanner.shouldTile(width: image.width, height: image.height) {
+            rawLines = try Self.recognizeTiled(on: image, languages: chosen)
+        } else {
+            let observations = try Self.performWithComputeFallback(on: image, languages: chosen)
+            rawLines = Self.convertObservations(observations, imagePixelSize: pixelSize, offsetX: 0, offsetY: 0)
+        }
 
-            let barcodes = detectBarcodes ? Self.detectBarcodesSync(in: image) : []
-            return OCRResult(
-                lines: layoutLines(rawLines, imagePixelSize: pixelSize),
-                imagePixelSize: pixelSize,
-                barcodes: barcodes
-            )
+        let barcodes = detectBarcodes ? Self.detectBarcodesSync(in: image) : []
+        return OCRResult(
+            lines: layoutLines(rawLines, imagePixelSize: pixelSize),
+            imagePixelSize: pixelSize,
+            barcodes: barcodes
+        )
+    }
+
+    /// 异步识别图像中的二维码/条形码：启用工作子进程隔离时在子进程内执行，避免主进程加载 Vision。
+    public static func detectBarcodes(in image: CGImage) async -> [BarcodeItem] {
+        guard image.width > 0, image.height > 0 else { return [] }
+        if IsolatedOCRWorkerClient.shared.isEnabled {
+            if let items = try? await IsolatedOCRWorkerClient.shared.detectBarcodes(in: image) {
+                return items
+            }
+        }
+        return await Task.detached(priority: .userInitiated) {
+            Self.detectBarcodesSync(in: image)
         }.value
     }
 
