@@ -190,8 +190,7 @@ struct Phase4ScrollshotUXTests {
         controller.onFinish = { outcome = $0 }
 
         controller.start()
-        try await waitUntil { capturer.captureCount >= 1 }
-        try await Task.sleep(for: .milliseconds(80))
+        try await waitUntil { capturer.captureCount >= 1 && controller.currentOutputPixelSize.height >= 140 }
 
         await controller.finish(mode: .copy)
 
@@ -228,8 +227,7 @@ struct Phase4ScrollshotUXTests {
         )
 
         controller.start()
-        try await waitUntil { capturer.captureCount >= 1 }
-        try await Task.sleep(for: .milliseconds(80))
+        try await waitUntil { capturer.captureCount >= 1 && controller.currentOutputPixelSize.height >= viewportHeight }
         #expect(!controller.canUndoSegment)
         let initialHeight = controller.currentOutputPixelSize.height
 

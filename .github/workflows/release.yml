@@ -151,6 +151,14 @@ jobs:
           fi
           ./tools/make-release.sh "${ARGS[@]}"
 
+      - name: 失败时上传完整打包日志（便于排查）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-failure-log
+          path: dist/logs/build-release.log
+          if-no-files-found: ignore
+
       - name: 上传 macOS 构建产物
         uses: actions/upload-artifact@v4
         with:

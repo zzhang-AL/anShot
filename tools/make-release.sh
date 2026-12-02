@@ -224,6 +224,8 @@ if [[ ${RUN_TESTS} -eq 1 ]]; then
     done
     if [[ ${TEST_FAILED} -ne 0 ]]; then
         echo "测试门禁未通过，中止打包（未产出任何产物）；完整输出见 ${LOG}" >&2
+        echo "── 失败摘要 ──" >&2
+        grep -E '✘|Expectation failed|Issue recorded|error:' "${LOG}" | tail -n 80 >&2 || true
         exit 1
     fi
     echo "   ✅ 四个包的单元测试全部通过"

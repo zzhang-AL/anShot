@@ -172,6 +172,17 @@ struct TopDockShelfAndClipboardTests {
         }
     }
 
+    /// 抗 CI 调度抖动条件等待：满足即返回，避免硬编码 100ms sleep 在虚拟化环境下偶发误判。
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        condition: @MainActor () -> Bool
+    ) async {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+    }
+
     // MARK: - 色值解析
 
     @Test("色值解析：#RGB / #RRGGBB / #RRGGBBAA / rgb() / rgba() 全部精准")
@@ -673,14 +684,14 @@ struct TopDockShelfAndClipboardTests {
 
         // 停留够久：展开。
         controller.simulateTriggerHoverForTesting(true)
-        try await Task.sleep(for: .milliseconds(120))
+        await waitUntil { controller.isShelfVisible }
         #expect(controller.isShelfVisible)
         #expect(controller.panelWindowForTesting?.isVisible == true)
         #expect(controller.windowCountForTesting == 2)
 
         // 移出面板：350ms（注入 60ms）后自动收起。
         controller.simulatePanelHoverForTesting(false)
-        try await Task.sleep(for: .milliseconds(160))
+        await waitUntil { !controller.isShelfVisible }
         #expect(!controller.isShelfVisible)
         #expect(controller.panelWindowForTesting?.isVisible == false)
     }
@@ -714,7 +725,7 @@ struct TopDockShelfAndClipboardTests {
         controller.primeThumbnailCacheForTesting(count: 4)
         #expect(controller.thumbnailCacheCountForTesting == 4)
 
-        try await Task.sleep(for: .milliseconds(300))
+        await waitUntil { controller.thumbnailCacheCountForTesting == 0 && controller.purgeCountForTesting >= 1 }
         #expect(controller.thumbnailCacheCountForTesting == 0, "收起 15s 后缩略图缓存必须清空")
         #expect(controller.thumbnailCacheForTesting.countLimit == 48)
         #expect(controller.purgeCountForTesting == 1)
@@ -957,7 +968,7 @@ struct TopDockShelfAndClipboardTests {
         controller.simulateTriggerHoverForTesting(false)
         flagBox.flags = [.option]
         controller.simulateTriggerHoverForTesting(true)
-        try await Task.sleep(for: .milliseconds(100))
+        await waitUntil { controller.isShelfVisible }
         #expect(controller.isShelfVisible, "按住指定配合键移入刘海应迅速展开")
     }
 
