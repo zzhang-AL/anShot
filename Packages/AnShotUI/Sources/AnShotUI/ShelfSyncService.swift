@@ -865,20 +865,38 @@ public final class ShelfSyncService {
         case fallback
     }
 
+    /// 有界 HTTP 短请求专用会话（健康检查、Blob 上传下载、HTTP 兜底推送）。
+    /// 严禁承载 WebSocket 长连接，避免短请求的 `timeoutIntervalForResource` 定时掐断长连接。
     private var urlSession: URLSession?
+
+    /// 主通道 WebSocket 专属长连接会话。
+    ///
+    /// 每次断线/重连必须彻底 `invalidateAndCancel()` 旧会话并新建，杜绝 macOS CFNetwork
+    /// 在复用同一 `URLSession` 时无限堆积已结束的 `__NSURLSessionWebSocketTask`、TLS 证书链、
+    /// `NWConcrete_nw_endpoint_flow` 与串行队列。
+    private var primaryWebSocketSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
 
-    // 双活兜底通道（仅在 `lanWithSelfHosted` 模式下启用，复用同一无缓存 `urlSession`）
+    // 双活兜底通道（仅在 `lanWithSelfHosted` 模式下启用，使用独立长连接会话防任务堆积）
     private var fallbackServerURL: URL?
+    private var fallbackWebSocketSession: URLSession?
     private var fallbackWebSocketTask: URLSessionWebSocketTask?
     private var fallbackReceiveTask: Task<Void, Never>?
     private var fallbackHeartbeatTask: Task<Void, Never>?
     private var fallbackReconnectTask: Task<Void, Never>?
     private var fallbackReconnectAttempt = 0
+
+    // 仅供单元测试观测 WebSocket 专属会话的创建与回收计数，确保每次重连 100% 释放旧会话。
+    internal private(set) var primaryWebSocketSessionCreateCountForTesting = 0
+    internal private(set) var primaryWebSocketSessionInvalidateCountForTesting = 0
+    internal private(set) var fallbackWebSocketSessionCreateCountForTesting = 0
+    internal private(set) var fallbackWebSocketSessionInvalidateCountForTesting = 0
+    internal var hasActivePrimaryWebSocketSessionForTesting: Bool { primaryWebSocketSession != nil }
+    internal var hasActiveFallbackWebSocketSessionForTesting: Bool { fallbackWebSocketSession != nil }
 
     private var isRunning = false
     private var activeMode: ShelfSyncMode?
@@ -976,7 +994,7 @@ public final class ShelfSyncService {
     }
 
     isolated deinit {
-        stopInternal(resetState: false)
+        stopInternal(resetState: false, reclaimMemory: false)
     }
 
     // MARK: 生命周期
@@ -1558,7 +1576,10 @@ public final class ShelfSyncService {
         openWebSocketIfRunning()
     }
 
-    private func stopInternal(resetState: Bool) {
+    private func stopInternal(resetState: Bool, reclaimMemory: Bool = true) {
+        let hadActiveResources = primaryWebSocketSession != nil
+            || fallbackWebSocketSession != nil
+            || urlSession != nil
         isRunning = false
         activeMode = nil
         didSeedLANHistory = false
@@ -1572,19 +1593,11 @@ public final class ShelfSyncService {
 
         reconnectTask?.cancel()
         reconnectTask = nil
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
+        teardownPrimaryWebSocket(closeCode: .goingAway, reclaimMemory: false)
 
         fallbackReconnectTask?.cancel()
         fallbackReconnectTask = nil
-        fallbackHeartbeatTask?.cancel()
-        fallbackHeartbeatTask = nil
-        fallbackReceiveTask?.cancel()
-        fallbackReceiveTask = nil
-        fallbackWebSocketTask?.cancel(with: .goingAway, reason: nil)
-        fallbackWebSocketTask = nil
+        teardownFallbackWebSocket(closeCode: .goingAway, reclaimMemory: false)
         fallbackServerURL = nil
         fallbackReconnectAttempt = 0
         primaryConnected = false
@@ -1593,8 +1606,6 @@ public final class ShelfSyncService {
         fallbackRTTMs = nil
         fallbackStatusMessage = nil
 
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        webSocketTask = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
 
@@ -1618,6 +1629,65 @@ public final class ShelfSyncService {
 
         if resetState {
             state = .disabled
+        }
+        if reclaimMemory && hadActiveResources {
+            IdleMemoryReclaimer.shared.schedule()
+        }
+    }
+
+    /// 彻底拆除主通道 WebSocket 任务及其专属 `URLSession`，释放底层网络流与 TLS 证书对象。
+    private func teardownPrimaryWebSocket(
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        reclaimMemory: Bool = false
+    ) {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+
+        if let oldTask = webSocketTask {
+            webSocketTask = nil
+            if oldTask.state == .running {
+                oldTask.cancel(with: closeCode, reason: nil)
+            }
+            oldTask.cancel()
+        }
+
+        if let oldSession = primaryWebSocketSession {
+            primaryWebSocketSession = nil
+            oldSession.invalidateAndCancel()
+            primaryWebSocketSessionInvalidateCountForTesting += 1
+            if reclaimMemory {
+                IdleMemoryReclaimer.shared.schedule()
+            }
+        }
+    }
+
+    /// 彻底拆除双活兜底通道 WebSocket 任务及其专属 `URLSession`。
+    private func teardownFallbackWebSocket(
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        reclaimMemory: Bool = false
+    ) {
+        fallbackHeartbeatTask?.cancel()
+        fallbackHeartbeatTask = nil
+        fallbackReceiveTask?.cancel()
+        fallbackReceiveTask = nil
+
+        if let oldTask = fallbackWebSocketTask {
+            fallbackWebSocketTask = nil
+            if oldTask.state == .running {
+                oldTask.cancel(with: closeCode, reason: nil)
+            }
+            oldTask.cancel()
+        }
+
+        if let oldSession = fallbackWebSocketSession {
+            fallbackWebSocketSession = nil
+            oldSession.invalidateAndCancel()
+            fallbackWebSocketSessionInvalidateCountForTesting += 1
+            if reclaimMemory {
+                IdleMemoryReclaimer.shared.schedule()
+            }
         }
     }
 
@@ -1655,18 +1725,12 @@ public final class ShelfSyncService {
     private func openWebSocketIfRunning() {
         guard isRunning,
               let serverURL = activeServerURL,
-              let keys = activeKeys,
-              let session = urlSession
+              let keys = activeKeys
         else { return }
 
         reconnectTask?.cancel()
         reconnectTask = nil
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        webSocketTask = nil
+        teardownPrimaryWebSocket(closeCode: .goingAway, reclaimMemory: false)
 
         let useAccessKey = (activeMode == .selfHosted)
         guard let wsURL = buildWebSocketURL(
@@ -1692,7 +1756,10 @@ public final class ShelfSyncService {
             request.setValue(preferences.serverAccessKey, forHTTPHeaderField: "X-Access-Key")
         }
 
-        let wsTask = session.webSocketTask(with: request)
+        let wsSession = Self.makeWebSocketSession()
+        self.primaryWebSocketSession = wsSession
+        self.primaryWebSocketSessionCreateCountForTesting += 1
+        let wsTask = wsSession.webSocketTask(with: request)
         wsTask.maximumMessageSize = 2 * 1024 * 1024
         self.webSocketTask = wsTask
         wsTask.resume()
@@ -1706,18 +1773,12 @@ public final class ShelfSyncService {
         guard isRunning,
               activeMode == .lanWithSelfHosted,
               let serverURL = fallbackServerURL,
-              let keys = activeKeys,
-              let session = urlSession
+              let keys = activeKeys
         else { return }
 
         fallbackReconnectTask?.cancel()
         fallbackReconnectTask = nil
-        fallbackHeartbeatTask?.cancel()
-        fallbackHeartbeatTask = nil
-        fallbackReceiveTask?.cancel()
-        fallbackReceiveTask = nil
-        fallbackWebSocketTask?.cancel(with: .goingAway, reason: nil)
-        fallbackWebSocketTask = nil
+        teardownFallbackWebSocket(closeCode: .goingAway, reclaimMemory: false)
 
         guard let wsURL = buildWebSocketURL(
             baseURL: serverURL,
@@ -1739,7 +1800,10 @@ public final class ShelfSyncService {
             request.setValue(preferences.serverAccessKey, forHTTPHeaderField: "X-Access-Key")
         }
 
-        let wsTask = session.webSocketTask(with: request)
+        let wsSession = Self.makeWebSocketSession()
+        self.fallbackWebSocketSession = wsSession
+        self.fallbackWebSocketSessionCreateCountForTesting += 1
+        let wsTask = wsSession.webSocketTask(with: request)
         wsTask.maximumMessageSize = 2 * 1024 * 1024
         self.fallbackWebSocketTask = wsTask
         wsTask.resume()
@@ -1784,10 +1848,7 @@ public final class ShelfSyncService {
     }
 
     private func scheduleFallbackReconnect(reason: String) {
-        fallbackHeartbeatTask?.cancel()
-        fallbackHeartbeatTask = nil
-        fallbackWebSocketTask?.cancel(with: .abnormalClosure, reason: nil)
-        fallbackWebSocketTask = nil
+        teardownFallbackWebSocket(closeCode: .abnormalClosure, reclaimMemory: true)
         fallbackConnected = false
 
         fallbackReconnectAttempt += 1
@@ -1881,10 +1942,7 @@ public final class ShelfSyncService {
     }
 
     private func scheduleReconnect(reason: String) {
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
-        webSocketTask?.cancel(with: .abnormalClosure, reason: nil)
-        webSocketTask = nil
+        teardownPrimaryWebSocket(closeCode: .abnormalClosure, reclaimMemory: true)
         primaryConnected = false
 
         reconnectAttempt += 1
@@ -2609,14 +2667,39 @@ public final class ShelfSyncService {
 
     // MARK: 后台低内存图片压缩、加密上传与流式下载解密
 
-    private nonisolated static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
+    /// WebSocket 长连接资源存活上限（7 天，与 `URLSessionConfiguration.ephemeral` 默认值一致），
+    /// 避免被短请求的 60 秒 `timeoutIntervalForResource` 定时强制掐断。
+    internal nonisolated static let webSocketResourceTimeout: TimeInterval = 7 * 24 * 60 * 60
+
+    internal nonisolated static func makeShortRequestSessionConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = max(timeout, 60)
-        return URLSession(configuration: cfg)
+        return cfg
+    }
+
+    internal nonisolated static func makeWebSocketSessionConfiguration() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = webSocketResourceTimeout
+        cfg.waitsForConnectivity = false
+        return cfg
+    }
+
+    private nonisolated static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
+        URLSession(configuration: makeShortRequestSessionConfiguration(timeout: timeout))
+    }
+
+    private nonisolated static func makeWebSocketSession() -> URLSession {
+        URLSession(configuration: makeWebSocketSessionConfiguration())
     }
 
     private nonisolated static func epochMsNow() -> Int64 {

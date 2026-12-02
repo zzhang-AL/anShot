@@ -1073,4 +1073,72 @@ struct ShelfSyncAndPolishTests {
         #expect(storeMac.items.filter { $0.textContent == fiveGText }.count == 1, "Mac 必须收到且仅收到 1 条 5G 兜底文本")
         #expect(storeLanPhone.items.filter { $0.textContent == fiveGText }.count == 1, "局域网手机必须经桥接收到且仅收到 1 条")
     }
+
+    // MARK: 7. WebSocket 长连接防 60 秒强断与重连会话零泄漏回归测试
+
+    @Test("WebSocket 专属配置与短请求配置彻底隔离，且重连与停止时旧 URLSession 100% 销毁")
+    func webSocketSessionAvoids60sTimeoutAndReclaimsOldSessions() async throws {
+        let wsConfig = ShelfSyncService.makeWebSocketSessionConfiguration()
+        #expect(wsConfig.timeoutIntervalForResource >= 7 * 24 * 60 * 60, "WebSocket 长连接不得受 60 秒资源超时强断")
+        #expect(wsConfig.timeoutIntervalForRequest == 30)
+        #expect(wsConfig.urlCache == nil)
+        #expect(wsConfig.httpCookieStorage == nil)
+        #expect(wsConfig.urlCredentialStorage == nil)
+
+        let shortConfig = ShelfSyncService.makeShortRequestSessionConfiguration(timeout: 30)
+        #expect(shortConfig.timeoutIntervalForResource == 60, "有界短请求仍需保留 60 秒资源超时兜底")
+        #expect(shortConfig.urlCache == nil)
+
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let relay = ShelfLANRelayServer(bonjourServiceName: nil)
+        let port = try await relay.start(preferredPort: 0)
+        defer { relay.stop() }
+
+        let pb = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.wsreclaim.\(UUID().uuidString)"))
+        let store = ClipboardHistoryStore(directory: workDir, userDefaults: defaults, pasteboard: pb)
+        let prefs = ShelfSyncPreferences(defaults: defaults)
+        prefs.isEnabled = true
+        prefs.mode = .selfHosted
+        prefs.serverURL = "http://127.0.0.1:\(port)"
+        prefs.passphrase = ShelfSyncCrypto.generateStrongPassphrase()
+        prefs.autoCopyRemoteToPasteboard = false
+
+        let service = ShelfSyncService(preferences: prefs, store: store)
+        service.applyPreferences()
+        defer { service.stop() }
+
+        for _ in 0..<60 {
+            if service.state.isConnected { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(service.state.isConnected, "初始自部署 WebSocket 应当连接成功")
+        #expect(service.primaryWebSocketSessionCreateCountForTesting == 1)
+        #expect(service.primaryWebSocketSessionInvalidateCountForTesting == 0)
+        #expect(service.hasActivePrimaryWebSocketSessionForTesting)
+
+        // 连续触发 3 次重启，验证每次旧 WebSocket URLSession 均被立即 invalidateAndCancel，绝不堆积
+        for round in 1...3 {
+            service.restart()
+            for _ in 0..<60 {
+                if service.state.isConnected { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try #require(service.state.isConnected, "第 \(round) 次重启后应当恢复连接")
+            let created = service.primaryWebSocketSessionCreateCountForTesting
+            let invalidated = service.primaryWebSocketSessionInvalidateCountForTesting
+            #expect(created == round + 1)
+            #expect(invalidated == created - 1, "每次重建必须同步销毁前一个 WebSocket URLSession，活跃数恒为 1")
+        }
+
+        service.stop()
+        #expect(!service.hasActivePrimaryWebSocketSessionForTesting)
+        #expect(
+            service.primaryWebSocketSessionInvalidateCountForTesting == service.primaryWebSocketSessionCreateCountForTesting,
+            "停止服务后全部 WebSocket URLSession 必须 100% 回收"
+        )
+    }
 }
