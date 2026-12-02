@@ -9,6 +9,7 @@ import AnShotCore
 import CoreGraphics
 import Darwin
 import Foundation
+import os
 import Testing
 
 @testable import AnShotCapture
@@ -89,10 +90,10 @@ struct OCRWorkerTests {
         let toWorker = Pipe()
         let fromWorker = Pipe()
         let workerExit = DispatchSemaphore(value: 0)
-        var exitCode: Int32 = -1
+        let exitCodeBox = OSAllocatedUnfairLock<Int32>(initialState: -1)
 
         let workerThread = Thread {
-            exitCode = OCRWorkerMain.runLoop(
+            let code = OCRWorkerMain.runLoop(
                 inputFD: toWorker.fileHandleForReading.fileDescriptor,
                 outputFD: fromWorker.fileHandleForWriting.fileDescriptor,
                 idleTimeout: 0.35
@@ -134,6 +135,7 @@ struct OCRWorkerTests {
                     return OCRWorkerProtocol.Response(ok: true, errorMessage: nil, result: nil, barcodes: [])
                 }
             }
+            exitCodeBox.withLock { $0 = code }
             workerExit.signal()
         }
         workerThread.start()
@@ -187,7 +189,7 @@ struct OCRWorkerTests {
         // 3) 不关闭管道，静默等待超过 0.35s 空闲阈值，确认 worker 自动退出归还内存
         let waited = workerExit.wait(timeout: .now() + 2.5)
         #expect(waited == .success, "空闲超时后 OCRWorkerMain 必须自行退出")
-        #expect(exitCode == 0)
+        #expect(exitCodeBox.withLock { $0 } == 0)
     }
 
     @Test("父进程关闭 stdin 管道时 OCRWorkerMain 立即退出（杜绝孤儿进程）")
@@ -195,16 +197,17 @@ struct OCRWorkerTests {
         let toWorker = Pipe()
         let fromWorker = Pipe()
         let workerExit = DispatchSemaphore(value: 0)
-        var exitCode: Int32 = -1
+        let exitCodeBox = OSAllocatedUnfairLock<Int32>(initialState: -1)
 
         let thread = Thread {
-            exitCode = OCRWorkerMain.runLoop(
+            let code = OCRWorkerMain.runLoop(
                 inputFD: toWorker.fileHandleForReading.fileDescriptor,
                 outputFD: fromWorker.fileHandleForWriting.fileDescriptor,
                 idleTimeout: 60
             ) { _, _ in
                 OCRWorkerProtocol.Response(ok: true, errorMessage: nil, result: nil, barcodes: nil)
             }
+            exitCodeBox.withLock { $0 = code }
             workerExit.signal()
         }
         thread.start()
@@ -217,7 +220,7 @@ struct OCRWorkerTests {
         try? fromWorker.fileHandleForReading.close()
 
         #expect(waited == .success, "父进程关闭管道后 worker 必须立即退出而非等满 60 秒")
-        #expect(exitCode == 0)
+        #expect(exitCodeBox.withLock { $0 } == 0)
     }
 
     @Test("隔离工作子进程不可用时 TextRecognizer 自动安全降级至进程内执行")
