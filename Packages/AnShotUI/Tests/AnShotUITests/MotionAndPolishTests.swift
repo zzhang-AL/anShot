@@ -11,6 +11,7 @@
 //
 
 import AppKit
+import AnShotCapture
 import QuartzCore
 import Testing
 
@@ -467,5 +468,174 @@ struct MotionAndPolishTests {
         // 文字层存在的前提下，滑块仍能正确滑行到第 3 段。
         capsule.selectSegmentForTesting(3)
         #expect(framesMatch(capsule.pillFrameForTesting, capsule.pillTargetFrameForTesting(at: 3)))
+    }
+
+    @Test("纯 GPU 浮层锚点进出场：支持保留窗口自定义透明度与减弱动态瞬时降级")
+    func gpuSurfacePresentAndDismissRespectReduceMotionAndAlpha() {
+        _ = NSApplication.shared
+
+        let window = NSPanel(
+            contentRect: CGRect(x: 220, y: 260, width: 240, height: 140),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSView(frame: CGRect(x: 0, y: 0, width: 240, height: 140))
+        host.wantsLayer = true
+        window.contentView = host
+        window.alphaValue = 0.65
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        withReduceMotion(false) {
+            AnShotMotion.animateSurfacePresent(
+                window,
+                fromScale: 0.94,
+                offsetY: 4,
+                anchorRatioX: 0.5,
+                anchorRatioY: 0.0,
+                duration: 0.14,
+                resetWindowAlpha: false
+            )
+            #expect(abs(window.alphaValue - 0.65) < 0.001, "resetWindowAlpha=false 时不得冲掉贴图自定义透明度")
+            #expect(host.layer?.animation(forKey: AnShotMotion.AnimationKey.surfaceTransform) != nil)
+        }
+
+        withReduceMotion(true) {
+            AnShotMotion.animateSurfacePresent(window, fromScale: 0.94, offsetY: 4, duration: 0.14)
+            #expect(window.alphaValue == 1)
+            #expect(host.layer?.animation(forKey: AnShotMotion.AnimationKey.surfaceTransform) == nil)
+
+            var dismissed = false
+            AnShotMotion.animateSurfaceDismiss(window, duration: 0.10) {
+                dismissed = true
+            }
+            #expect(dismissed, "减弱动态下退场必须 0ms 同步回调完成")
+        }
+    }
+
+    @Test("浮层常规退场：100% 触发一次关闭回调且隐藏后复原状态、绝不闪回僵尸窗")
+    func gpuSurfaceDismissCompletesOnceAndNeverResurrectsWindow() async {
+        _ = NSApplication.shared
+
+        let window = NSPanel(
+            contentRect: CGRect(x: 240, y: 260, width: 240, height: 140),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSView(frame: CGRect(x: 0, y: 0, width: 240, height: 140))
+        host.wantsLayer = true
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        AnShotMotion.reduceMotionOverride = false
+        defer { AnShotMotion.reduceMotionOverride = nil }
+
+        var callbackCount = 0
+        AnShotMotion.animateSurfaceDismiss(window, duration: 0.06) {
+            callbackCount += 1
+            window.orderOut(nil)
+        }
+
+        let deadline = Date(timeIntervalSinceNow: 0.8)
+        while callbackCount == 0, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        // 超过动画时长 + 超时兜底窗口再观测，确保严格仅触发一次回调。
+        try? await Task.sleep(for: .milliseconds(240))
+
+        #expect(callbackCount == 1, "退场回调必须严格执行一次，实际 \(callbackCount) 次")
+        #expect(!window.isVisible, "退场完成后窗口必须真正隐藏")
+        #expect(abs(window.alphaValue - 1) < 0.001, "隐藏后应复原 alphaValue 供复用型浮窗下次展示")
+    }
+
+    @Test("状态栏弹层防僵尸窗：退场中强关或控制器提前释放时必须立即彻底关闭窗口")
+    func statusBarPopoverNeverLeaksZombieWindowOnDismissOrDeinit() {
+        _ = NSApplication.shared
+
+        let snapshot = StatusBarMenuSnapshot(
+            permission: .granted,
+            isRecording: false,
+            isRecordingPaused: false,
+            recordingElapsedText: "00:00",
+            exportProgressPercent: nil,
+            clickThroughPinCount: 0,
+            pinCount: 0,
+            pinLimit: 12,
+            historyCount: 3,
+            isTopDockShelfEnabled: true,
+            isTopDockShelfVisible: false,
+            shelfItemCount: 5,
+            isSelectionTranslateFloatingEnabled: false,
+            captureShortcut: nil,
+            windowCaptureShortcut: nil,
+            longScreenshotShortcut: nil,
+            ocrShortcut: nil,
+            ocrTranslateShortcut: nil,
+            selectionTranslateShortcut: nil,
+            recordingShortcut: nil
+        )
+        let actions = StatusBarMenuActions(
+            onRequestPermission: {},
+            onOpenScreenRecordingSettings: {},
+            onDisableClickThrough: {},
+            onStopRecording: {},
+            onToggleRecordingPause: {},
+            onCancelRecording: {},
+            onCapture: {},
+            onWindowCapture: {},
+            onLongScreenshot: {},
+            onRecording: {},
+            onFullScreenRecording: {},
+            onOCR: {},
+            onOCRTranslate: {},
+            onSelectionTranslate: {},
+            onToggleSelectionTranslateFloating: {},
+            onToggleTopDockShelf: {},
+            onOpenImageStudio: {},
+            onStartDemoWhiteboard: {},
+            onOpenHistory: {},
+            makePinSubmenu: { NSMenu() },
+            makeMoreMenu: { NSMenu() },
+            onOpenSettings: {},
+            onQuit: {}
+        )
+
+        withReduceMotion(false) {
+            // 1. 动画退场中途收到强制同步关闭（如再次点击状态栏图标），立即拆窗且回调不重复。
+            let controller = StatusBarMenuPopoverController()
+            var dismissCount = 0
+            controller.onDismiss = { dismissCount += 1 }
+            controller.present(relativeTo: nil, snapshot: snapshot, actions: actions)
+            #expect(controller.isShown)
+            #expect(controller.hasPanel)
+
+            controller.dismiss(animated: true)
+            #expect(!controller.isShown)
+            #expect(controller.hasPanel)
+
+            controller.dismiss(animated: false)
+            #expect(!controller.hasPanel, "非动画强制关闭必须立即打断退场并销毁面板")
+            #expect(!controller.hasActiveMonitorsForTesting)
+            #expect(dismissCount == 1)
+
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+            #expect(dismissCount == 1, "已同步拆窗后，旧动画超时不得重复回调 onDismiss")
+
+            // 2. 退场动画途中控制器被外部直接覆盖释放，deinit 必须立刻关闭并清理窗口与监听。
+            var transient: StatusBarMenuPopoverController? = StatusBarMenuPopoverController()
+            transient?.present(relativeTo: nil, snapshot: snapshot, actions: actions)
+            #expect(transient?.isShown == true)
+            transient?.dismiss(animated: true)
+            transient = nil
+
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+            let leakedPanels = NSApp.windows.filter {
+                $0.isVisible && String(describing: type(of: $0)).contains("StatusBarPopoverPanel")
+            }
+            #expect(leakedPanels.isEmpty, "控制器释放后绝不得残留可见的 StatusBarPopoverPanel 僵尸窗口")
+        }
     }
 }

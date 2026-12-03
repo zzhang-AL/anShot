@@ -1069,12 +1069,20 @@ private final class SettingsViewController: NSViewController {
         // 切页时立即收起上一页的瞬态悬浮反馈气泡。
         feedbackBubble.dismissImmediately()
 
+        let isPageSwitch = currentPage != page && contentScrollView?.window?.isVisible == true
         currentPage = page
         for item in sidebarItems {
             item.isCurrent = (item.page == page)
         }
         guard let pageView = pageViews[page] else { return }
 
+        if isPageSwitch {
+            contentScrollView?.wantsLayer = true
+            AnShotMotion.animateLayerCrossDissolve(
+                contentScrollView?.layer,
+                duration: AnShotMotion.Duration.micro
+            )
+        }
         contentContainer.subviews.forEach { $0.removeFromSuperview() }
         pageView.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(pageView)

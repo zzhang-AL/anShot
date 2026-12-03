@@ -408,11 +408,24 @@ public final class ToastPresenter {
         panel.orderFrontRegardless()
         buttonPanel?.orderFrontRegardless()
 
-        // 柔和淡入（0.15s）
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.15
-            panel.animator().alphaValue = 1
-            buttonPanel?.animator().alphaValue = 1
+        // 155ms 纯 GPU 轻盈托起浮现（自动适配减弱动态效果）。
+        AnShotMotion.animateSurfacePresent(
+            panel,
+            fromScale: 0.96,
+            offsetY: 6,
+            anchorRatioX: 0.5,
+            anchorRatioY: 0.0,
+            duration: 0.155
+        )
+        if let buttonPanel {
+            AnShotMotion.animateSurfacePresent(
+                buttonPanel,
+                fromScale: 0.96,
+                offsetY: 6,
+                anchorRatioX: 0.5,
+                anchorRatioY: 0.0,
+                duration: 0.155
+            )
         }
 
         scheduleAutoDismiss(after: effectiveDuration, generation: currentGen)
@@ -425,7 +438,7 @@ public final class ToastPresenter {
         }
     }
 
-    /// 淡出并关闭当前提示。
+    /// 淡出并关闭当前提示（退场 110ms 比入场更干脆，尊重减弱动态效果）。
     public static func dismiss() {
         dismissTimer?.invalidate()
         dismissTimer = nil
@@ -435,16 +448,30 @@ public final class ToastPresenter {
         let currentButton = buttonPanel
         let expectedGen = toastGeneration
 
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.18
-            currentPanel.animator().alphaValue = 0
-            currentButton?.animator().alphaValue = 0
-        }, completionHandler: {
-            Task { @MainActor in
+        if let currentButton {
+            AnShotMotion.animateSurfaceDismiss(
+                currentButton,
+                toScale: 0.965,
+                offsetY: 4,
+                anchorRatioX: 0.5,
+                anchorRatioY: 0.0,
+                duration: 0.11
+            ) {
                 guard ToastPresenter.toastGeneration == expectedGen else { return }
-                ToastPresenter.dismissImmediately()
+                currentButton.orderOut(nil)
             }
-        })
+        }
+        AnShotMotion.animateSurfaceDismiss(
+            currentPanel,
+            toScale: 0.965,
+            offsetY: 4,
+            anchorRatioX: 0.5,
+            anchorRatioY: 0.0,
+            duration: 0.11
+        ) {
+            guard ToastPresenter.toastGeneration == expectedGen else { return }
+            ToastPresenter.dismissImmediately()
+        }
     }
 
     /// 立即同步关闭（供切换新消息、点击动作或测试清理使用）。

@@ -2182,8 +2182,15 @@ private final class IslandGlassFloatingDrawer: NSObject {
     private var localMonitor: Any?
     private var globalMonitor: Any?
     private var onDismiss: (() -> Void)?
+    private var isDismissing = false
 
-    var isVisible: Bool { drawerPanel.isVisible }
+    var isVisible: Bool { drawerPanel.isVisible && !isDismissing }
+
+    isolated deinit {
+        removeDismissMonitors()
+        drawerPanel.orderOut(nil)
+        drawerPanel.close()
+    }
 
     init(contentView: NSView, width: CGFloat, onDismiss: (() -> Void)?) {
         self.onDismiss = onDismiss
@@ -2256,17 +2263,51 @@ private final class IslandGlassFloatingDrawer: NSObject {
         origin.y = min(max(visible.minY + 8, origin.y), visible.maxY - size.height - 8)
         drawerPanel.setFrameOrigin(origin)
         drawerPanel.orderFrontRegardless()
-        AnShotMotion.animatePanelPresent(drawerPanel, offsetY: 5)
+        AnShotMotion.animateSurfacePresent(
+            drawerPanel,
+            fromScale: 0.96,
+            offsetY: -5,
+            anchorRatioX: 0.5,
+            anchorRatioY: 1.0,
+            duration: 0.15
+        )
         installDismissMonitors()
     }
 
-    func dismiss() {
+    func dismiss(animated: Bool = false) {
         removeDismissMonitors()
-        drawerPanel.orderOut(nil)
-        drawerPanel.close()
+        if !animated {
+            isDismissing = true
+            let cb = onDismiss
+            onDismiss = nil
+            drawerPanel.orderOut(nil)
+            drawerPanel.close()
+            cb?()
+            return
+        }
+        guard !isDismissing else { return }
+        isDismissing = true
         let cb = onDismiss
         onDismiss = nil
-        cb?()
+        if !AnShotMotion.prefersReducedMotion && drawerPanel.isVisible {
+            let panelRef = drawerPanel
+            AnShotMotion.animateSurfaceDismiss(
+                panelRef,
+                toScale: 0.965,
+                offsetY: -4,
+                anchorRatioX: 0.5,
+                anchorRatioY: 1.0,
+                duration: 0.105
+            ) {
+                panelRef.orderOut(nil)
+                panelRef.close()
+                cb?()
+            }
+        } else {
+            drawerPanel.orderOut(nil)
+            drawerPanel.close()
+            cb?()
+        }
     }
 
     private func installDismissMonitors() {
@@ -2275,19 +2316,19 @@ private final class IslandGlassFloatingDrawer: NSObject {
             guard let self else { return event }
             if event.type == .keyDown {
                 if event.keyCode == 53 {
-                    self.dismiss()
+                    self.dismiss(animated: true)
                     return nil
                 }
                 return event
             }
             if event.window !== self.drawerPanel {
-                self.dismiss()
+                self.dismiss(animated: true)
             }
             return event
         }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.dismiss()
+                self?.dismiss(animated: true)
             }
         }
     }

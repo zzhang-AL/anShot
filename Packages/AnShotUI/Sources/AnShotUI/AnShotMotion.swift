@@ -100,7 +100,14 @@ enum AnShotMotion {
         static let pillBounds = "anshot.motion.pill.bounds"
         /// 微按压缩放。
         static let microPress = "anshot.motion.microPress"
+        /// 浮层纯 GPU 进出场变换。
+        static let surfaceTransform = "anshot.motion.surface.transform"
+        /// 浮层纯 GPU 进出场透明度。
+        static let surfaceOpacity = "anshot.motion.surface.opacity"
     }
+
+    /// 快速收束缓入（用于退场动效：干脆加速离场、绝不拖泥带水）。
+    static let crispEaseIn = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
 
     // MARK: - 面板入场
 
@@ -173,6 +180,30 @@ enum AnShotMotion {
 
         panel.alphaValue = 0
         panel.setFrame(plan.startFrame, display: false)
+        if panel.styleMask.contains(.borderless), let contentView = panel.contentView {
+            contentView.wantsLayer = true
+            if let layer = contentView.layer {
+                let startTransform = anchoredTransform(
+                    scale: 0.975,
+                    translateY: 0,
+                    anchorRatioX: 0.5,
+                    anchorRatioY: 0.5,
+                    in: layer
+                )
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.transform = CATransform3DIdentity
+                CATransaction.commit()
+
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = startTransform
+                anim.toValue = CATransform3DIdentity
+                anim.duration = plan.duration
+                anim.timingFunction = snappyEaseOut
+                anim.isRemovedOnCompletion = true
+                layer.add(anim, forKey: AnimationKey.surfaceTransform)
+            }
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = plan.duration
             context.timingFunction = snappyEaseOut
@@ -182,6 +213,305 @@ enum AnShotMotion {
             panel.animator().alphaValue = 1
             panel.animator().setFrame(plan.endFrame, display: true)
         }
+    }
+
+    /// 面板对称退场：比入场更干脆（默认 0.14s），先交由调用方隐藏窗口再复原透明度与图层变换。
+    static func animatePanelDismiss(
+        _ panel: NSWindow,
+        offsetY: CGFloat = 5,
+        duration: TimeInterval = 0.14,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        guard !prefersReducedMotion, panel.isVisible else {
+            panel.contentView?.layer?.removeAnimation(forKey: AnimationKey.surfaceTransform)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.contentView?.layer?.transform = CATransform3DIdentity
+            CATransaction.commit()
+            completion()
+            if !panel.isVisible {
+                panel.alphaValue = 1
+            }
+            return
+        }
+
+        let originFrame = panel.frame
+        var endFrame = originFrame
+        endFrame.origin.y -= offsetY
+
+        if panel.styleMask.contains(.borderless), let contentView = panel.contentView {
+            contentView.wantsLayer = true
+            if let layer = contentView.layer {
+                let endTransform = anchoredTransform(
+                    scale: 0.975,
+                    translateY: 0,
+                    anchorRatioX: 0.5,
+                    anchorRatioY: 0.5,
+                    in: layer
+                )
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = (layer.presentation() ?? layer).transform
+                anim.toValue = endTransform
+                anim.duration = duration
+                anim.timingFunction = crispEaseIn
+                anim.fillMode = .forwards
+                anim.isRemovedOnCompletion = false
+                layer.add(anim, forKey: AnimationKey.surfaceTransform)
+            }
+        }
+
+        let gate = OneShotMainActorGate()
+        var fallbackTimer: Timer?
+        let finish: @MainActor @Sendable () -> Void = {
+            gate.runOnce {
+                fallbackTimer?.invalidate()
+                fallbackTimer = nil
+                // 务必先执行调用方的隐藏/销毁回调，绝不在窗口仍可见时复原 alpha 造成回闪。
+                completion()
+                panel.contentView?.layer?.removeAnimation(forKey: AnimationKey.surfaceTransform)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                panel.contentView?.layer?.transform = CATransform3DIdentity
+                CATransaction.commit()
+                if !panel.isVisible {
+                    panel.setFrame(originFrame, display: false)
+                    panel.alphaValue = 1
+                }
+            }
+        }
+
+        // 防御性超时兜底挂在 RunLoop.common：即使处在菜单/拖拽追踪循环或极端切屏吞掉回调，也保证必完成且完成后立即释放 Timer。
+        let timer = Timer(timeInterval: duration + 0.12, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                finish()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackTimer = timer
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = crispEaseIn
+            context.allowsImplicitAnimation = true
+            panel.animator().alphaValue = 0
+            panel.animator().setFrame(endFrame, display: true)
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                finish()
+            }
+        })
+    }
+
+    /// 无边框浮层的纯 GPU 120Hz 锚点弹出（不触碰 `NSWindow.setFrame`，零 WindowServer 布局抖动）。
+    ///
+    /// - Parameters:
+    ///   - panel: 已完成定位并 `orderFront` 的无边框窗口。
+    ///   - fromScale: 起始缩放比例（例如 `0.95` 表示轻盈放大，`1.03` 表示贴图轻落定格）。
+    ///   - offsetY: 起始 Y 偏移（屏幕视觉坐标系：正值表示起点偏下向上托起，负值表示起点偏上向下垂落）。
+    ///   - anchorRatioX: 缩放锚点 X 比例（`0...1`，默认 `0.5` 居中）。
+    ///   - anchorRatioY: 缩放锚点视觉 Y 比例（`0` = 底部，`1` = 顶部，自动适配视图翻转坐标系）。
+    ///   - duration: 入场时长，默认 `0.17s`。
+    static func animateSurfacePresent(
+        _ panel: NSWindow,
+        fromScale: CGFloat = 0.96,
+        offsetY: CGFloat = 6,
+        anchorRatioX: CGFloat = 0.5,
+        anchorRatioY: CGFloat = 0.5,
+        duration: TimeInterval = 0.17,
+        resetWindowAlpha: Bool = true
+    ) {
+        guard let contentView = panel.contentView else {
+            if resetWindowAlpha { panel.alphaValue = 1 }
+            return
+        }
+        contentView.wantsLayer = true
+        guard !prefersReducedMotion, let layer = contentView.layer else {
+            contentView.layer?.removeAnimation(forKey: AnimationKey.surfaceTransform)
+            contentView.layer?.removeAnimation(forKey: AnimationKey.surfaceOpacity)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contentView.layer?.transform = CATransform3DIdentity
+            contentView.layer?.opacity = 1
+            CATransaction.commit()
+            if resetWindowAlpha { panel.alphaValue = 1 }
+            return
+        }
+
+        // 将「视觉上 Y 向上为正」的约定换算成图层本地坐标系（兼容 flipped / non-flipped 视图）。
+        let isFlipped = contentView.isFlipped
+        let localAnchorY = isFlipped ? (1 - anchorRatioY) : anchorRatioY
+        let localTranslateY = isFlipped ? offsetY : -offsetY
+        let startTransform = anchoredTransform(
+            scale: fromScale,
+            translateY: localTranslateY,
+            anchorRatioX: anchorRatioX,
+            anchorRatioY: localAnchorY,
+            in: layer
+        )
+
+        layer.removeAnimation(forKey: AnimationKey.surfaceTransform)
+        layer.removeAnimation(forKey: AnimationKey.surfaceOpacity)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        layer.opacity = 1
+        CATransaction.commit()
+
+        let transformAnim = CABasicAnimation(keyPath: "transform")
+        transformAnim.fromValue = startTransform
+        transformAnim.toValue = CATransform3DIdentity
+        transformAnim.duration = duration
+        transformAnim.timingFunction = snappyEaseOut
+        transformAnim.isRemovedOnCompletion = true
+        layer.add(transformAnim, forKey: AnimationKey.surfaceTransform)
+
+        if resetWindowAlpha {
+            // 驱动窗口级 alphaValue，让 NSVisualEffectView 毛玻璃与原生阴影同步丝滑淡入。
+            panel.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = duration * 0.85
+                context.timingFunction = snappyEaseOut
+                panel.animator().alphaValue = 1
+            }
+        } else {
+            let opacityAnim = CABasicAnimation(keyPath: "opacity")
+            opacityAnim.fromValue = Float(0)
+            opacityAnim.toValue = Float(1)
+            opacityAnim.duration = duration * 0.78
+            opacityAnim.timingFunction = snappyEaseOut
+            opacityAnim.isRemovedOnCompletion = true
+            layer.add(opacityAnim, forKey: AnimationKey.surfaceOpacity)
+        }
+    }
+
+    /// 无边框浮层的锚点退场：窗口级淡出同步消除毛玻璃与投影 + GPU 锚点微缩，先回调关闭再安全复位。
+    static func animateSurfaceDismiss(
+        _ panel: NSWindow,
+        toScale: CGFloat = 0.96,
+        offsetY: CGFloat = 4,
+        anchorRatioX: CGFloat = 0.5,
+        anchorRatioY: CGFloat = 0.5,
+        duration: TimeInterval = 0.11,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        guard !prefersReducedMotion,
+              panel.isVisible,
+              let contentView = panel.contentView
+        else {
+            panel.contentView?.layer?.removeAnimation(forKey: AnimationKey.surfaceTransform)
+            panel.contentView?.layer?.removeAnimation(forKey: AnimationKey.surfaceOpacity)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.contentView?.layer?.transform = CATransform3DIdentity
+            panel.contentView?.layer?.opacity = 1
+            CATransaction.commit()
+            completion()
+            if !panel.isVisible {
+                panel.alphaValue = 1
+            }
+            return
+        }
+
+        contentView.wantsLayer = true
+        guard let layer = contentView.layer else {
+            completion()
+            return
+        }
+
+        let isFlipped = contentView.isFlipped
+        let localAnchorY = isFlipped ? (1 - anchorRatioY) : anchorRatioY
+        let localTranslateY = isFlipped ? offsetY : -offsetY
+        let endTransform = anchoredTransform(
+            scale: toScale,
+            translateY: localTranslateY,
+            anchorRatioX: anchorRatioX,
+            anchorRatioY: localAnchorY,
+            in: layer
+        )
+
+        let currentTransform = (layer.presentation() ?? layer).transform
+        layer.removeAnimation(forKey: AnimationKey.surfaceOpacity)
+        let transformAnim = CABasicAnimation(keyPath: "transform")
+        transformAnim.fromValue = currentTransform
+        transformAnim.toValue = endTransform
+        transformAnim.duration = duration
+        transformAnim.timingFunction = crispEaseIn
+        transformAnim.fillMode = .forwards
+        transformAnim.isRemovedOnCompletion = false
+        layer.add(transformAnim, forKey: AnimationKey.surfaceTransform)
+
+        let gate = OneShotMainActorGate()
+        var fallbackTimer: Timer?
+        let finish: @MainActor @Sendable () -> Void = {
+            gate.runOnce {
+                fallbackTimer?.invalidate()
+                fallbackTimer = nil
+                // 先回调让调用方立刻 orderOut/close，绝不在窗口仍可见时复原 alpha 造成闪烁或僵尸回显。
+                completion()
+                layer.removeAnimation(forKey: AnimationKey.surfaceTransform)
+                layer.removeAnimation(forKey: AnimationKey.surfaceOpacity)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.transform = CATransform3DIdentity
+                layer.opacity = 1
+                CATransaction.commit()
+                if !panel.isVisible {
+                    panel.alphaValue = 1
+                }
+            }
+        }
+
+        // 防御性超时兜底挂在 RunLoop.common：即使 AppKit 吞掉回调也 100% 且仅执行一次，完成后立刻销毁 Timer。
+        let timer = Timer(timeInterval: duration + 0.12, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                finish()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackTimer = timer
+
+        // 以 AppKit 确定可靠的窗口动画驱动整窗淡出（同步消隐毛玻璃与原生窗口阴影）。
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = crispEaseIn
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                finish()
+            }
+        })
+    }
+
+    /// 一次性主线程执行闸门：保证退场动画正常回调与超时兜底严格互斥，绝不重复触发。
+    private final class OneShotMainActorGate: @unchecked Sendable {
+        private var didRun = false
+
+        @MainActor
+        func runOnce(_ block: () -> Void) {
+            guard !didRun else { return }
+            didRun = true
+            block()
+        }
+    }
+
+    /// 围绕任意相对锚点缩放并叠加 Y 轴平移的 3D 变换（兼容 macOS 默认 `anchorPoint == (0, 0)`）。
+    private static func anchoredTransform(
+        scale: CGFloat,
+        translateY: CGFloat,
+        anchorRatioX: CGFloat,
+        anchorRatioY: CGFloat,
+        in layer: CALayer
+    ) -> CATransform3D {
+        let clampedX = min(max(anchorRatioX, 0), 1)
+        let clampedY = min(max(anchorRatioY, 0), 1)
+        let dx = layer.bounds.width * (clampedX - layer.anchorPoint.x) * (1 - scale)
+        let dy = layer.bounds.height * (clampedY - layer.anchorPoint.y) * (1 - scale) + translateY
+        var transform = CATransform3DIdentity
+        transform.m11 = scale
+        transform.m22 = scale
+        transform.m41 = dx
+        transform.m42 = dy
+        return transform
     }
 
     // MARK: - 图层交叉淡化

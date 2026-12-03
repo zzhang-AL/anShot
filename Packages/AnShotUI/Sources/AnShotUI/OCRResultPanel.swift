@@ -2027,7 +2027,8 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     private func present(near selectionScreenRect: CGRect) {
-        if !panel.isVisible {
+        let wasVisible = panel.isVisible
+        if !wasVisible {
             let screen = NSScreen.screens.first { $0.frame.intersects(selectionScreenRect) } ?? NSScreen.main
             let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
             let targetHeight: CGFloat = isTranslationSectionExpanded ? 430 : 350
@@ -2043,6 +2044,9 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             panel.setFrame(frame, display: true)
         }
         panel.orderFrontRegardless()
+        if !wasVisible {
+            AnShotMotion.animatePanelPresent(panel, offsetY: 6)
+        }
         panel.makeKey()
     }
 
@@ -2056,6 +2060,10 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     private func setTranslationText(_ text: String, color: NSColor = .labelColor) {
+        if panel.isVisible {
+            translationScrollView.wantsLayer = true
+            AnShotMotion.animateLayerCrossDissolve(translationScrollView.layer, duration: 0.14)
+        }
         applyStyledText(text, to: translationTextView, fontSize: 15, lineHeightMultiple: 1.48, color: color)
         translationTextView.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }

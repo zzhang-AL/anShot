@@ -1114,6 +1114,15 @@ final class PinWindow: NSWindow {
         // `orderFrontRegardless`：本应用是 `.accessory`，窗口可能不是 key，
         // 用 `makeKeyAndOrderFront` 会抢焦点（用户只是在看，不想切应用）。
         orderFrontRegardless()
+        AnShotMotion.animateSurfacePresent(
+            self,
+            fromScale: 0.97,
+            offsetY: 0,
+            anchorRatioX: 0.5,
+            anchorRatioY: 0.5,
+            duration: 0.145,
+            resetWindowAlpha: false
+        )
     }
 
     /// 切换显示/隐藏。
@@ -1843,6 +1852,16 @@ final class PinManager {
             self?.closeAll()
         }
         window.orderFrontRegardless()
+        // 钉屏落位仪式感：从 1.03 微缩轻贴至桌面（仅动 GPU 图层，不改用户透明度、不阻碍拖拽缩放）。
+        AnShotMotion.animateSurfacePresent(
+            window,
+            fromScale: 1.03,
+            offsetY: -4,
+            anchorRatioX: 0.5,
+            anchorRatioY: 0.5,
+            duration: 0.17,
+            resetWindowAlpha: false
+        )
         pins.append(window)
         return .created(window)
     }

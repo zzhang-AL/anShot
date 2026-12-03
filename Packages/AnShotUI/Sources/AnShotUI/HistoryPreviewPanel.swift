@@ -319,6 +319,9 @@ final class HistoryPreviewPanel: NSObject, NSWindowDelegate {
         } else {
             window.orderFront(nil)
         }
+        if !wasOpen {
+            AnShotMotion.animatePanelPresent(window, offsetY: 6)
+        }
     }
 
     private func presentLongScrollableImage(_ image: NSImage, pixelWidth: Int, pixelHeight: Int) {

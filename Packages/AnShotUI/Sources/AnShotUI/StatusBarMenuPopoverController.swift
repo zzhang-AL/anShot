@@ -99,9 +99,20 @@ final class StatusBarMenuPopoverController {
     private var appResignObserver: NSObjectProtocol?
     private weak var highlightedButton: NSStatusBarButton?
     private var isDismissing = false
+    private var didNotifyDismiss = false
+    private var lastAnchorRatioX: CGFloat = 0.5
 
     var isShown: Bool {
         panel?.isVisible == true && !isDismissing
+    }
+
+    /// 面板当前是否处于展开或退场动画中的任意活跃阶段（防止外部覆写控制器泄露僵尸窗口）。
+    var hasPanel: Bool {
+        panel != nil
+    }
+
+    isolated deinit {
+        tearDownImmediately()
     }
 
     /// 计算紧贴状态栏物理底沿的精确面板 frame（供产品路径与单元测试共用）。
@@ -168,6 +179,7 @@ final class StatusBarMenuPopoverController {
     ) {
         tearDownImmediately()
         isDismissing = false
+        didNotifyDismiss = false
 
         let contentView = StatusBarPopoverRootView(
             snapshot: snapshot,
@@ -235,24 +247,21 @@ final class StatusBarMenuPopoverController {
 
         installDismissMonitors()
 
-        // 优雅紧贴下滑淡入：起点仅上移 4pt（绝不越过状态栏），160ms Apple snappy 落位。
-        if AnShotMotion.prefersReducedMotion {
-            window.alphaValue = 1
-            window.setFrame(finalFrame, display: true)
-            window.orderFrontRegardless()
-        } else {
-            var startFrame = finalFrame
-            startFrame.origin.y += 4
-            window.setFrame(startFrame, display: false)
-            window.alphaValue = 0
-            window.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
-                context.timingFunction = AnShotMotion.snappyEaseOut
-                window.animator().setFrame(finalFrame, display: true)
-                window.animator().alphaValue = 1
-            }
-        }
+        let anchorCenterX = anchorRect?.midX ?? NSEvent.mouseLocation.x
+        let anchorRatioX = min(max((anchorCenterX - finalFrame.minX) / max(1, finalFrame.width), 0.12), 0.88)
+        lastAnchorRatioX = anchorRatioX
+
+        // 纯 GPU 120Hz 锚点弹出：从菜单栏图标正下方轻盈微缩展开（零 setFrame 抖动，完整尊重减弱动态）。
+        window.setFrame(finalFrame, display: true)
+        window.orderFrontRegardless()
+        AnShotMotion.animateSurfacePresent(
+            window,
+            fromScale: 0.96,
+            offsetY: -6,
+            anchorRatioX: anchorRatioX,
+            anchorRatioY: 1.0,
+            duration: 0.165
+        )
     }
 
     /// 关闭并释放面板（关闭后严格 0 窗口、0 监听）。
@@ -261,31 +270,56 @@ final class StatusBarMenuPopoverController {
             tearDownImmediately()
             return
         }
+        // 非动画强制关闭必须随时放行（即使正处于 105ms 退场动画中），立即同步拆净窗口。
+        if !animated {
+            tearDownImmediately()
+            notifyDismissIfNeeded()
+            return
+        }
         guard !isDismissing else { return }
         isDismissing = true
         removeDismissMonitors()
         highlightedButton?.highlight(false)
         highlightedButton = nil
 
-        guard animated, !AnShotMotion.prefersReducedMotion else {
+        guard !AnShotMotion.prefersReducedMotion else {
             tearDownImmediately()
-            onDismiss?()
+            notifyDismissIfNeeded()
             return
         }
 
-        var endFrame = window.frame
-        endFrame.origin.y += 4
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.11
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            window.animator().setFrame(endFrame, display: true)
-            window.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                self?.tearDownImmediately()
-                self?.onDismiss?()
+        // 退场比入场更快（105ms），以同一图标锚点干脆向上微缩收束；显式捕获窗口防止控制器提前释放残留僵尸窗。
+        let targetWindow = window
+        AnShotMotion.animateSurfaceDismiss(
+            targetWindow,
+            toScale: 0.965,
+            offsetY: -5,
+            anchorRatioX: lastAnchorRatioX,
+            anchorRatioY: 1.0,
+            duration: 0.105
+        ) { [weak self] in
+            if let self {
+                // 若期间已通过 present/dismiss(animated: false) 换新，避免误关新窗口。
+                if self.panel === targetWindow {
+                    self.tearDownImmediately()
+                } else {
+                    targetWindow.orderOut(nil)
+                    targetWindow.contentView = nil
+                    targetWindow.close()
+                }
+                self.notifyDismissIfNeeded()
+            } else {
+                targetWindow.orderOut(nil)
+                targetWindow.contentView = nil
+                targetWindow.close()
             }
-        })
+        }
+    }
+
+    private func notifyDismissIfNeeded() {
+        guard !didNotifyDismiss else { return }
+        didNotifyDismiss = true
+        onDismiss?()
     }
 
     /// 供离线渲染审计与单元测试直接构建面板视图。
@@ -315,14 +349,19 @@ final class StatusBarMenuPopoverController {
         removeDismissMonitors()
         highlightedButton?.highlight(false)
         highlightedButton = nil
+        var didDestroyWindow = false
         if let window = panel {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
+            didDestroyWindow = true
         }
         panel = nil
         rootView = nil
         isDismissing = false
+        if didDestroyWindow {
+            IdleMemoryReclaimer.shared.schedule()
+        }
     }
 
     private func installDismissMonitors() {
@@ -387,6 +426,13 @@ final class StatusBarMenuPopoverController {
     private func handleOutsideMouseDown(at screenPoint: NSPoint) {
         guard let window = panel, !isDismissing else { return }
         if window.frame.contains(screenPoint) { return }
+        // 点击落在状态栏按钮本体时交给按钮 action 统一处理 toggle，避免与 statusItemButtonClicked 双重触发撞车。
+        if let button = highlightedButton, let btnWindow = button.window {
+            let buttonRect = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            if buttonRect.insetBy(dx: -4, dy: -4).contains(screenPoint) {
+                return
+            }
+        }
         // 若正在展示子弹出菜单（如「更多」或「录制模式」），放行直到子菜单结束。
         if rootView?.isPresentingSubmenu == true { return }
         dismiss(animated: true)
