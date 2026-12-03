@@ -1107,6 +1107,18 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             client.sendHTTP(status: 400, reason: "Bad Request", contentType: "text/plain", body: Data("empty text".utf8))
             return
         }
+        // 短时重复推送去重：30 秒内连点快捷指令或重试推送相同内容时直接返回上次信封，避免两端出现重复条目。
+        let nowMs = Self.epochMsNow()
+        if let lastPush = rooms[roomID]?.lastShortcutPush,
+           (nowMs - lastPush.updatedAtMs) <= 30_000,
+           parsed.fingerprint.matches(lastPush.fingerprint)
+        {
+            updateLastSyncedFingerprint(roomID: roomID, fingerprint: parsed.fingerprint)
+            if let body = try? JSONEncoder().encode(lastPush.envelope) {
+                client.sendHTTP(status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: body)
+            }
+            return
+        }
         guard let saved = persistShortcutInboundItem(parsed, roomID: roomID, deviceName: deviceName, platform: platform) else {
             client.sendHTTP(status: 500, reason: "Internal Server Error", contentType: "text/plain", body: Data())
             return
@@ -1188,6 +1200,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                     createdAt: nowMs
                 )
             )
+            recordLastShortcutPush(roomID: roomID, fingerprint: item.fingerprint, envelope: saved)
             broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
             return saved
         }
@@ -1219,8 +1232,19 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 createdAt: nowMs
             )
         )
+        recordLastShortcutPush(roomID: roomID, fingerprint: item.fingerprint, envelope: saved)
         broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
         return saved
+    }
+
+    private func recordLastShortcutPush(roomID: String, fingerprint: LANShortcutFingerprint, envelope: SyncEnvelopeDTO) {
+        guard var room = rooms[roomID] else { return }
+        room.lastShortcutPush = LANShortcutLastPush(
+            fingerprint: fingerprint,
+            envelope: envelope,
+            updatedAtMs: Self.epochMsNow()
+        )
+        rooms[roomID] = room
     }
 
     private func updateLastSyncedFingerprint(roomID: String, fingerprint: LANShortcutFingerprint) {
@@ -1568,12 +1592,19 @@ private struct LANPreparedShortcutTicket {
     let expiresAt: Date
 }
 
+private struct LANShortcutLastPush {
+    let fingerprint: LANShortcutFingerprint
+    let envelope: SyncEnvelopeDTO
+    let updatedAtMs: Int64
+}
+
 private struct LANRoomState {
     let roomID: String
     let authToken: String
     var nextSeq: Int64 = 0
     var envelopes: [SyncEnvelopeDTO] = []
     var lastSyncedFingerprint: LANShortcutFingerprint?
+    var lastShortcutPush: LANShortcutLastPush?
 }
 
 private struct LANHTTPRequest {

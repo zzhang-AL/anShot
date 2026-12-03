@@ -5410,11 +5410,15 @@ public final class TopDockShelfController {
 
     /// 截图产物回调：按偏好自动挂进暂存坞。
     ///
-    /// 只引用文件路径，不读图、不复制文件。
-    public func pushScreenshot(fileURL: URL, title: String?) {
+    /// 只引用文件路径并透传可读标题与来源应用名，通过内容哈希与剪贴板轮询无缝去重合并。
+    public func pushScreenshot(
+        fileURL: URL,
+        title: String?,
+        sourceAppName: String? = nil
+    ) {
         guard preferences.autoAddScreenshots else { return }
         // addImage 内部会触发 onChange；可见面板由 handleStoreChange 统一刷新。
-        store.addImage(filePath: fileURL.path, title: title)
+        store.addImage(filePath: fileURL.path, title: title, sourceAppName: sourceAppName)
     }
 
     /// 停用 / 退出：立即销毁全部窗口与定时器，清空缓存并触发堆回收。

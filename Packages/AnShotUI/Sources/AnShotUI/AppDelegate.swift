@@ -298,6 +298,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             blacklistKeywords: topDockShelfPreferences.blacklistKeywords,
             automaticallyStartsMonitoring: false
         )
+        // 启动时静默清理历史上因旧版本双写/同步回环残留的重复卡片与孤儿图片。
+        _ = store.deduplicateExistingItems()
         let controller = TopDockShelfController(
             store: store,
             preferences: topDockShelfPreferences
@@ -760,7 +762,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             self.refreshHistoryPanel()
             if self.topDockShelfPreferences.isEnabled, self.topDockShelfPreferences.autoAddScreenshots {
-                self.ensureTopDockShelfController().pushScreenshot(fileURL: url, title: source?.appName)
+                let sourceApp = Self.resolveScreenshotSourceAppName(from: source)
+                let readableTitle = "图片 \(image.width)×\(image.height)"
+                self.ensureTopDockShelfController().pushScreenshot(
+                    fileURL: url,
+                    title: readableTitle,
+                    sourceAppName: sourceApp
+                )
             }
         }
     }
@@ -813,9 +821,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             logger.notice("artifact cached; id=\(entry.id.uuidString, privacy: .public) kind=\(kind.rawValue, privacy: .public)")
             self.refreshHistoryPanel()
             if self.topDockShelfPreferences.isEnabled, self.topDockShelfPreferences.autoAddScreenshots {
-                self.ensureTopDockShelfController().pushScreenshot(fileURL: entry.fileURL, title: source?.appName)
+                let sourceApp = Self.resolveScreenshotSourceAppName(from: source)
+                let readableTitle = "图片 \(image.width)×\(image.height)"
+                self.ensureTopDockShelfController().pushScreenshot(
+                    fileURL: entry.fileURL,
+                    title: readableTitle,
+                    sourceAppName: sourceApp
+                )
             }
         }
+    }
+
+    /// 优先使用截图识别到的目标窗口应用名，缺失时回退到当前外部前台应用名（排除 anShot 自身）。
+    private static func resolveScreenshotSourceAppName(from source: HistorySource?) -> String? {
+        if let appName = source?.appName?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty {
+            return appName
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+           let localized = front.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !localized.isEmpty
+        {
+            return localized
+        }
+        return nil
     }
 
     private func refreshHistoryPanel() {

@@ -1141,4 +1141,136 @@ struct ShelfSyncAndPolishTests {
             "停止服务后全部 WebSocket URLSession 必须 100% 回收"
         )
     }
+
+    // MARK: 8. 跨端稳定 UUID 映射、PNG↔JPEG 重编码防重与快捷指令去重回归测试
+
+    @Test("确定性 UUID 映射与跨端图片重编码/文本分类归一防重复，且远端改置顶不覆盖剪贴板")
+    func stableUUIDAndCrossEncodingImageAndTextDedup() async throws {
+        // 1) 确定性 UUID 映射：32 位 hex 与非 UUID 字符串每次映射一致
+        let hexID = "0123456789abcdef0123456789abcdef"
+        let mapped1 = ShelfSyncService.stableUUID(for: hexID)
+        let mapped2 = ShelfSyncService.stableUUID(for: hexID)
+        #expect(mapped1 == mapped2)
+        #expect(mapped1.uuidString.lowercased() == "01234567-89ab-cdef-0123-456789abcdef")
+
+        let custom1 = ShelfSyncService.stableUUID(for: "shortcut-custom-item-99")
+        let custom2 = ShelfSyncService.stableUUID(for: "shortcut-custom-item-99")
+        #expect(custom1 == custom2)
+
+        // 2) 搭建局域网中继 + Mac 同步端，验证跨端文本归一、PNG↔JPEG 重编码回环去重与快捷指令连点去重
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pb = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.syncdedup.\(UUID().uuidString)"))
+        let store = ClipboardHistoryStore(directory: workDir, userDefaults: defaults, pasteboard: pb)
+        let prefs = ShelfSyncPreferences(defaults: defaults)
+        prefs.isEnabled = true
+        prefs.mode = .lan
+        prefs.passphrase = ShelfSyncCrypto.generateStrongPassphrase()
+        prefs.autoCopyRemoteToPasteboard = true
+        prefs.allowPlaintextShortcuts = true
+
+        let service = ShelfSyncService(preferences: prefs, store: store)
+        service.bonjourEnabledForLAN = false
+        service.lanPortOverrideForTesting = 0
+        service.applyPreferences()
+        defer { service.stop() }
+
+        for _ in 0..<80 {
+            if service.state.isConnected, service.activeLANPort > 0 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(service.state.isConnected && service.activeLANPort > 0)
+
+        let keys = try #require(prefs.derivedKeys)
+        let baseURL = URL(string: "http://127.0.0.1:\(service.activeLANPort)")!
+
+        // 2A) Mac 已有链接，iOS 快捷指令以纯文本推同一链接（并连续连点两次）→ 合并为同一条链接，绝不出两条
+        let localLink = try #require(store.addText("https://example.com/sync-dedup", sourceAppName: "Safari"))
+        #expect(localLink.kind == .link)
+
+        func postShortcut(body: Data, contentType: String) async throws -> (Int, Data) {
+            var req = URLRequest(url: baseURL.appendingPathComponent("api/v1/shortcuts/push"))
+            req.httpMethod = "POST"
+            req.httpBody = body
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
+            req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("iPhone", forHTTPHeaderField: "X-Device-Name")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return ((resp as? HTTPURLResponse)?.statusCode ?? -1, data)
+        }
+
+        let (st1, _) = try await postShortcut(
+            body: Data("https://example.com/sync-dedup\r\n".utf8),
+            contentType: "text/plain; charset=utf-8"
+        )
+        let (st2, _) = try await postShortcut(
+            body: Data("https://example.com/sync-dedup".utf8),
+            contentType: "text/plain; charset=utf-8"
+        )
+        #expect(st1 == 200 && st2 == 200)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(store.items.filter { $0.textContent == "https://example.com/sync-dedup" }.count == 1)
+
+        // 2B) Mac 有一张 PNG 截图，远端快捷指令推回同一画面的 JPEG 重编码版 → 感知去重合并，不出第二张图也不多落盘
+        let width = 96
+        let height = 64
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let off = (y * width + x) * 4
+                if x < 48 && y < 32 {
+                    rgba[off] = 30; rgba[off + 1] = 56; rgba[off + 2] = 115; rgba[off + 3] = 255
+                } else if x >= 48 && y < 32 {
+                    rgba[off] = 216; rgba[off + 1] = 76; rgba[off + 2] = 64; rgba[off + 3] = 255
+                } else {
+                    rgba[off] = 235; rgba[off + 1] = 240; rgba[off + 2] = 245; rgba[off + 3] = 255
+                }
+            }
+        }
+        let cgImage: CGImage = try rgba.withUnsafeMutableBytes { buf in
+            let ctx = try #require(CGContext(
+                data: buf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            return try #require(ctx.makeImage())
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        let pngData = try #require(rep.representation(using: .png, properties: [:]))
+        let jpgData = try #require(rep.representation(using: .jpeg, properties: [.compressionFactor: 0.84]))
+
+        let localImgURL = workDir.appendingPathComponent("mac-shot.png")
+        try pngData.write(to: localImgURL)
+        _ = store.addImage(filePath: localImgURL.path, title: "图片 96×64", sourceAppName: "Linger")
+        let imageCountBefore = store.items.filter { $0.kind == .image }.count
+        #expect(imageCountBefore == 1)
+
+        let (imgSt, _) = try await postShortcut(body: jpgData, contentType: "image/jpeg")
+        #expect(imgSt == 200)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(store.items.filter { $0.kind == .image }.count == 1, "跨端 JPEG 重编码回传同图必须合并，不得出现双份图片")
+        #expect(store.items.first(where: { $0.kind == .image })?.title == "图片 96×64")
+
+        // 2C) 远端仅修改历史条目的置顶/收藏状态，不得覆写 Mac 当前剪贴板内容
+        pb.clearContents()
+        #expect(pb.setString("用户当前剪贴板正文", forType: .string))
+        let existingText = try #require(store.addText("待置顶的历史文本", sourceAppName: "Notes"))
+        pb.clearContents()
+        #expect(pb.setString("用户当前剪贴板正文", forType: .string))
+        store.acknowledgeExternalPasteboardWrite()
+
+        var toggled = existingText
+        toggled.isPinned = true
+        toggled.isFavorite = true
+        _ = store.applyRemoteSyncedItem(toggled, copyToPasteboard: true)
+        #expect(pb.string(forType: .string) == "用户当前剪贴板正文", "远端仅变更置顶/收藏不得覆盖本机系统剪贴板")
+    }
 }

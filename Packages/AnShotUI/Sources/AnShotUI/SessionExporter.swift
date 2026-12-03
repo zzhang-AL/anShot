@@ -164,6 +164,11 @@ enum SessionExporter {
                         pb.clearContents()
                         if pb.writeObjects([replacement]) {
                             LazyTIFFProvider.current = replacementProvider
+                            // 通知暂存坞对齐剪贴板计数，避免后台无损精压替换触发二次采集制造重复图片卡片。
+                            NotificationCenter.default.post(
+                                name: ClipboardHistoryStore.didSilentlyReplacePasteboardNotification,
+                                object: nil
+                            )
                         }
                     }
                 }

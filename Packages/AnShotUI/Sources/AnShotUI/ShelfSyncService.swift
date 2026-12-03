@@ -757,6 +757,7 @@ public struct SyncedItemPayload: Codable, Sendable, Equatable {
     public var pixelWidth: Int?
     public var pixelHeight: Int?
     public var blobId: String?
+    public var contentHash: String?
     public var isPinned: Bool?
     public var isFavorite: Bool?
     public var createdAtMs: Int64?
@@ -774,6 +775,7 @@ public struct SyncedItemPayload: Codable, Sendable, Equatable {
         pixelWidth: Int? = nil,
         pixelHeight: Int? = nil,
         blobId: String? = nil,
+        contentHash: String? = nil,
         isPinned: Bool? = nil,
         isFavorite: Bool? = nil,
         createdAtMs: Int64? = nil,
@@ -790,6 +792,7 @@ public struct SyncedItemPayload: Codable, Sendable, Equatable {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.blobId = blobId
+        self.contentHash = contentHash
         self.isPinned = isPinned
         self.isFavorite = isFavorite
         self.createdAtMs = createdAtMs
@@ -1203,6 +1206,10 @@ public final class ShelfSyncService {
 
     /// 将本地新增/更新的暂存坞条目加密并实时推送至服务端。
     public func pushLocalItem(_ item: ShelfClipboardItem) {
+        pushLocalItemInternal(item, mirrorToFallback: true)
+    }
+
+    private func pushLocalItemInternal(_ item: ShelfClipboardItem, mirrorToFallback: Bool) {
         guard isRunning,
               preferences.isEnabled,
               let keys = activeKeys,
@@ -1234,13 +1241,18 @@ public final class ShelfSyncService {
                     serverURL: primaryURL,
                     keys: keys,
                     accessKey: accessKey,
-                    syncPinFav: syncPinFav
+                    syncPinFav: syncPinFav,
+                    mirrorToFallback: mirrorToFallback
                 )
             }
             return
         }
 
-        let textValue = item.textContent ?? item.title
+        let textValue = ShelfClipboardItem.normalizedText(item.textContent ?? item.title)
+        guard !textValue.isEmpty else { return }
+        let textHash = SHA256.hash(data: Data(("text:" + textValue).utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
         let payload = SyncedItemPayload(
             v: 1,
             id: item.id.uuidString,
@@ -1253,6 +1265,7 @@ public final class ShelfSyncService {
             pixelWidth: nil,
             pixelHeight: nil,
             blobId: nil,
+            contentHash: textHash,
             isPinned: syncPinFav ? item.isPinned : false,
             isFavorite: syncPinFav ? item.isFavorite : false,
             createdAtMs: Int64(item.createdAt.timeIntervalSince1970 * 1000),
@@ -1268,9 +1281,10 @@ public final class ShelfSyncService {
             deviceID: deviceID,
             deviceName: deviceName,
             serverURL: primaryURL,
-            accessKey: accessKey
+            accessKey: accessKey,
+            mirrorToFallback: mirrorToFallback
         )
-        if preferences.allowPlaintextShortcuts, !textValue.isEmpty {
+        if preferences.allowPlaintextShortcuts, mirrorToFallback {
             recordAndPublishShortcutSnapshot(
                 contentType: "text/plain; charset=utf-8",
                 data: Data(textValue.utf8),
@@ -1321,11 +1335,12 @@ public final class ShelfSyncService {
         serverURL: URL,
         keys: ShelfSyncCrypto.DerivedKeys,
         accessKey: String,
-        syncPinFav: Bool
+        syncPinFav: Bool,
+        mirrorToFallback: Bool = true
     ) async {
         guard isRunning else { return }
-        let isHybrid = (activeMode == .lanWithSelfHosted && fallbackServerURL != nil)
-        let needsRemoteShortcutBytes = preferences.allowPlaintextShortcuts && (activeMode == .selfHosted || isHybrid)
+        let isHybrid = mirrorToFallback && (activeMode == .lanWithSelfHosted && fallbackServerURL != nil)
+        let needsRemoteShortcutBytes = mirrorToFallback && preferences.allowPlaintextShortcuts && (activeMode == .selfHosted || isHybrid)
         let primaryAccessKey = activeMode == .selfHosted ? accessKey : ""
         let uploaded: (blobId: String, size: Int64, mime: String, width: Int, height: Int, shortcutData: Data?, encryptedData: Data?)?
         if let cachedBlob {
@@ -1357,9 +1372,10 @@ public final class ShelfSyncService {
             sourceAppName: item.sourceAppName ?? deviceName,
             colorHex: nil,
             imageMime: uploaded.mime,
-            pixelWidth: uploaded.width > 0 ? uploaded.width : nil,
-            pixelHeight: uploaded.height > 0 ? uploaded.height : nil,
+            pixelWidth: uploaded.width > 0 ? uploaded.width : item.imagePixelWidth,
+            pixelHeight: uploaded.height > 0 ? uploaded.height : item.imagePixelHeight,
             blobId: uploaded.blobId,
+            contentHash: item.imageContentHash,
             isPinned: syncPinFav ? item.isPinned : false,
             isFavorite: syncPinFav ? item.isFavorite : false,
             createdAtMs: Int64(item.createdAt.timeIntervalSince1970 * 1000),
@@ -1377,7 +1393,7 @@ public final class ShelfSyncService {
             deviceName: deviceName,
             serverURL: serverURL,
             accessKey: primaryAccessKey,
-            mirrorToFallback: !isHybrid
+            mirrorToFallback: mirrorToFallback && !isHybrid
         )
 
         if isHybrid, let fbURL = fallbackServerURL {
@@ -1434,7 +1450,7 @@ public final class ShelfSyncService {
             }
         }
 
-        if preferences.allowPlaintextShortcuts {
+        if preferences.allowPlaintextShortcuts, mirrorToFallback {
             let ts = Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
             // 局域网仅登记轻量文件引用（零常驻图片 Data），真正被手机拉取时才按需读取
             latestShortcutSnapshotBox.setImageFile(url: imageURL, maxBytes: maxImageBytes, createdAtMs: ts)
@@ -2093,9 +2109,7 @@ public final class ShelfSyncService {
         if env.op == "delete" {
             let deleteKey = "\(env.id)#delete"
             guard insertSeenKey(deleteKey) else { return }
-            if let uuid = UUID(uuidString: env.id) {
-                store?.applyRemoteDeletedItem(id: uuid)
-            }
+            store?.applyRemoteDeletedItem(id: Self.stableUUID(for: env.id))
             bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
             return
         }
@@ -2131,7 +2145,7 @@ public final class ShelfSyncService {
             return
         }
 
-        let itemUUID = UUID(uuidString: env.id) ?? UUID()
+        let itemUUID = Self.stableUUID(for: env.id)
         let createdAt = Date(timeIntervalSince1970: Double(payload.createdAtMs ?? env.createdAt ?? Self.epochMsNow()) / 1000.0)
         let lastUsedAt = payload.lastUsedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
         let sourceName = payload.sourceAppName ?? env.originDeviceName ?? "远端设备"
@@ -2144,6 +2158,49 @@ public final class ShelfSyncService {
                   !blobID.isEmpty,
                   let serverURL = sourceServerURL
             else { return }
+
+            // 先检查本地是否已有同 ID 或同精确内容哈希的完好图片（如远端仅修改置顶/收藏或历史重放），
+            // 命中时直接合并元数据，避免重复下载 Blob 与重复落盘产生孤儿文件。
+            if let existing = store?.findMatchingRemoteImageItem(
+                id: itemUUID,
+                contentHash: payload.contentHash,
+                allowPerceptualMatch: false
+            ) {
+                let resolvedTitle = Self.resolvedRemoteImageTitle(
+                    payloadTitle: payload.title,
+                    pixelWidth: payload.pixelWidth ?? existing.imagePixelWidth,
+                    pixelHeight: payload.pixelHeight ?? existing.imagePixelHeight
+                )
+                let mergedItem = ShelfClipboardItem(
+                    id: existing.id,
+                    kind: .image,
+                    createdAt: createdAt,
+                    lastUsedAt: lastUsedAt,
+                    title: resolvedTitle,
+                    imagePath: existing.imagePath,
+                    imageContentHash: existing.imageContentHash ?? payload.contentHash,
+                    imagePerceptualHash: existing.imagePerceptualHash,
+                    imagePixelWidth: existing.imagePixelWidth ?? payload.pixelWidth,
+                    imagePixelHeight: existing.imagePixelHeight ?? payload.pixelHeight,
+                    sourceAppName: sourceName,
+                    isPinned: isPinned,
+                    isFavorite: isFavorite
+                )
+                store?.applyRemoteSyncedItem(mergedItem, copyToPasteboard: allowAutoCopy)
+                if let existingPath = existing.imagePath,
+                   let plainData = try? Data(contentsOf: URL(fileURLWithPath: existingPath))
+                {
+                    bridgeImageEnvelopeToOtherChannelIfHybrid(
+                        env,
+                        plainImageData: plainData,
+                        blobID: blobID,
+                        from: channel,
+                        keys: keys
+                    )
+                }
+                return
+            }
+
             guard !downloadingBlobIDs.contains(blobID) else { return }
             downloadingBlobIDs.insert(blobID)
             let encrypted = env.encrypted
@@ -2166,16 +2223,69 @@ public final class ShelfSyncService {
                     session: sharedSession
                 )
                 guard let self, let imageData = downloaded, let store = self.store else { return }
-                guard let localURL = store.storeRemoteImageData(imageData, fileExtension: ext) else { return }
-                let title = (payload.title?.isEmpty == false) ? payload.title! : "同步图片"
-                let item = ShelfClipboardItem(
+                let fp = ClipboardHistoryStore.computeImageFingerprint(data: imageData)
+                let pixelW = (payload.pixelWidth ?? 0) > 0 ? payload.pixelWidth! : fp.pixelWidth
+                let pixelH = (payload.pixelHeight ?? 0) > 0 ? payload.pixelHeight! : fp.pixelHeight
+                let resolvedTitle = Self.resolvedRemoteImageTitle(
+                    payloadTitle: payload.title,
+                    pixelWidth: pixelW,
+                    pixelHeight: pixelH
+                )
+
+                // 落盘前先基于下载字节的 SHA-256 与严格感知哈希查重（拦截 PNG↔JPEG 跨端重编码回环）。
+                let existingMatch = store.findMatchingRemoteImageItem(
                     id: itemUUID,
+                    contentHash: payload.contentHash,
+                    perceptualHash: nil,
+                    allowPerceptualMatch: false
+                ) ?? store.findMatchingRemoteImageItem(
+                    id: itemUUID,
+                    contentHash: fp.sha256,
+                    perceptualHash: fp.perceptualHash,
+                    pixelWidth: pixelW > 0 ? pixelW : nil,
+                    pixelHeight: pixelH > 0 ? pixelH : nil,
+                    allowPerceptualMatch: true
+                )
+
+                let localURL: URL
+                let targetItemID: UUID
+                let targetHash: String?
+                let targetPerceptualHash: UInt64?
+                let finalTitle: String
+                let finalSourceName: String
+                if let existingMatch, let existingPath = existingMatch.imagePath {
+                    localURL = URL(fileURLWithPath: existingPath)
+                    targetItemID = existingMatch.id
+                    targetHash = existingMatch.imageContentHash ?? fp.sha256
+                    targetPerceptualHash = existingMatch.imagePerceptualHash ?? fp.perceptualHash
+                    finalTitle = ShelfClipboardItem.isGeneratedUUIDImageTitle(existingMatch.title)
+                        ? resolvedTitle
+                        : existingMatch.title
+                    finalSourceName = (existingMatch.sourceAppName?.isEmpty == false)
+                        ? existingMatch.sourceAppName!
+                        : sourceName
+                } else {
+                    guard let savedURL = store.storeRemoteImageData(imageData, fileExtension: ext) else { return }
+                    localURL = savedURL
+                    targetItemID = itemUUID
+                    targetHash = fp.sha256
+                    targetPerceptualHash = fp.perceptualHash
+                    finalTitle = resolvedTitle
+                    finalSourceName = sourceName
+                }
+
+                let item = ShelfClipboardItem(
+                    id: targetItemID,
                     kind: .image,
                     createdAt: createdAt,
                     lastUsedAt: lastUsedAt,
-                    title: title,
+                    title: finalTitle,
                     imagePath: localURL.path,
-                    sourceAppName: sourceName,
+                    imageContentHash: targetHash,
+                    imagePerceptualHash: targetPerceptualHash,
+                    imagePixelWidth: pixelW > 0 ? pixelW : nil,
+                    imagePixelHeight: pixelH > 0 ? pixelH : nil,
+                    sourceAppName: finalSourceName,
                     isPinned: isPinned,
                     isFavorite: isFavorite
                 )
@@ -2201,22 +2311,50 @@ public final class ShelfSyncService {
             return
         }
 
-        let resolvedKind = ClipboardItemKind(rawValue: payload.kind) ?? .text
-        let text = payload.textContent ?? payload.title ?? ""
-        guard !text.isEmpty else { return }
-        let title = (payload.title?.isEmpty == false)
-            ? payload.title!
-            : ShelfClipboardItem.previewTitle(for: text, maxLength: ClipboardHistoryStore.maximumPreviewLength)
-        let colorHex = payload.colorHex ?? (resolvedKind == .color ? ClipboardColorParser.parse(text)?.hex : nil)
+        let rawText = payload.textContent ?? payload.title ?? ""
+        let normalizedText = ShelfClipboardItem.normalizedText(rawText)
+        guard !normalizedText.isEmpty else { return }
+
+        // 与本地 addText 保持完全一致的分类口径，避免 iOS 快捷指令或 Android 推来的链接/色值被记成普通 text 造成双份重复。
+        let requestedKind = ClipboardItemKind(rawValue: payload.kind) ?? .text
+        let resolvedKind: ClipboardItemKind
+        let resolvedText: String
+        let resolvedTitle: String
+        let resolvedColorHex: String?
+        if requestedKind == .note {
+            resolvedKind = .note
+            resolvedText = normalizedText
+            resolvedTitle = (payload.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? payload.title!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : ShelfClipboardItem.previewTitle(for: normalizedText, maxLength: 60)
+            resolvedColorHex = nil
+        } else if let color = ClipboardColorParser.parse(normalizedText) {
+            resolvedKind = .color
+            resolvedText = normalizedText
+            resolvedTitle = color.hex
+            resolvedColorHex = color.hex
+        } else if let link = ClipboardTextClassifier.linkMatch(in: normalizedText) {
+            resolvedKind = .link
+            resolvedText = link.absoluteString
+            resolvedTitle = link.domain
+            resolvedColorHex = nil
+        } else {
+            resolvedKind = .text
+            resolvedText = normalizedText
+            resolvedTitle = (payload.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? ShelfClipboardItem.previewTitle(for: payload.title!, maxLength: ClipboardHistoryStore.maximumPreviewLength)
+                : ShelfClipboardItem.previewTitle(for: normalizedText, maxLength: ClipboardHistoryStore.maximumPreviewLength)
+            resolvedColorHex = nil
+        }
 
         let item = ShelfClipboardItem(
             id: itemUUID,
             kind: resolvedKind,
             createdAt: createdAt,
             lastUsedAt: lastUsedAt,
-            title: title,
-            textContent: text,
-            colorHex: colorHex,
+            title: resolvedTitle,
+            textContent: resolvedText,
+            colorHex: resolvedColorHex,
             sourceAppName: sourceName,
             isPinned: isPinned,
             isFavorite: isFavorite
@@ -2227,7 +2365,7 @@ public final class ShelfSyncService {
         let isFromShortcut = (env.originDeviceId ?? "").hasPrefix("shortcut-")
         if preferences.allowPlaintextShortcuts, let srvURL = selfHostedShortcutTargetURL() ?? activeServerURL {
             let ts = Int64(createdAt.timeIntervalSince1970 * 1000)
-            let data = Data(text.utf8)
+            let data = Data(resolvedText.utf8)
             if isFromShortcut {
                 latestShortcutSnapshotBox.set(
                     LANShortcutClipboardSnapshot(contentType: "text/plain; charset=utf-8", data: data, createdAtMs: ts)
@@ -2616,9 +2754,9 @@ public final class ShelfSyncService {
             }
         }
 
-        // 文本轻量条目即时同步
+        // 文本轻量条目即时同步（仅预热本机新启动的局域网房间，避免双活模式下每次重启向公网自部署重复刷屏）
         for item in textItems {
-            pushLocalItem(item)
+            pushLocalItemInternal(item, mirrorToFallback: false)
         }
 
         // 图片条目改为严格串行逐张推送（彻底消除冷启动 3 张大图并发解码叠加内存尖峰），
@@ -2646,7 +2784,8 @@ public final class ShelfSyncService {
                     serverURL: serverURL,
                     keys: keys,
                     accessKey: accessKey,
-                    syncPinFav: syncPinFav
+                    syncPinFav: syncPinFav,
+                    mirrorToFallback: false
                 )
             }
             guard !Task.isCancelled else { return }
@@ -2700,6 +2839,57 @@ public final class ShelfSyncService {
 
     private nonisolated static func makeWebSocketSession() -> URLSession {
         URLSession(configuration: makeWebSocketSessionConfiguration())
+    }
+
+    /// 将服务端任意信封 ID（标准 UUID、32 位无连字符 hex 或自定义字符串）稳定映射为确定性 UUID，
+    /// 彻底杜绝旧版 `UUID(uuidString:) ?? UUID()` 在重连/重放/双活桥接时每次随机造出重复条目。
+    public nonisolated static func stableUUID(for rawID: String) -> UUID {
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let direct = UUID(uuidString: trimmed) {
+            return direct
+        }
+        if trimmed.count == 32,
+           trimmed.unicodeScalars.allSatisfy({
+               ($0.value >= 48 && $0.value <= 57)
+                   || ($0.value >= 65 && $0.value <= 70)
+                   || ($0.value >= 97 && $0.value <= 102)
+           })
+        {
+            let chars = Array(trimmed)
+            let formatted = "\(String(chars[0..<8]))-\(String(chars[8..<12]))-\(String(chars[12..<16]))-\(String(chars[16..<20]))-\(String(chars[20..<32]))"
+            if let parsed = UUID(uuidString: formatted) {
+                return parsed
+            }
+        }
+        let digest = Array(SHA256.hash(data: Data(("anshot-sync-id:" + trimmed).utf8)))
+        var bytes = Array(digest.prefix(16))
+        // 按 RFC 4122 标记为确定性版本 5 / 变体 1
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        let uuidTuple: uuid_t = (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        )
+        return UUID(uuid: uuidTuple)
+    }
+
+    private nonisolated static func resolvedRemoteImageTitle(
+        payloadTitle: String?,
+        pixelWidth: Int?,
+        pixelHeight: Int?
+    ) -> String {
+        if let raw = payloadTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           !ShelfClipboardItem.isGeneratedUUIDImageTitle(raw)
+        {
+            return raw
+        }
+        if let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 {
+            return "图片 \(w)×\(h)"
+        }
+        return "同步图片"
     }
 
     private nonisolated static func epochMsNow() -> Int64 {

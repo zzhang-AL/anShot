@@ -806,8 +806,9 @@ struct TopDockShelfAndClipboardTests {
         #expect(pinnedURL?.path == shotURL.path)
 
         preferences.autoAddScreenshots = false
+        let secondPNG = try makeNoisePNG(width: 96, height: 64)
         let secondURL = root.appendingPathComponent("shot-2.png")
-        try png.write(to: secondURL)
+        try secondPNG.write(to: secondURL)
         controller.pushScreenshot(fileURL: secondURL, title: nil)
         #expect(store.items.count == 1, "关闭自动收截图后 pushScreenshot 不得入坞")
 
@@ -1418,5 +1419,158 @@ struct TopDockShelfAndClipboardTests {
         #expect(reloaded.protectPinnedAndFavorites == false)
         #expect(reloaded.usesCustomStorageDirectory == true)
         #expect(reloaded.resolvedStorageDirectory.path == "/tmp/anshot-custom-shelf")
+    }
+
+    @Test("截图复制双入口（剪贴板轮询 + pushScreenshot）与重复图片复制严格按内容哈希去重")
+    func screenshotCopyAndPasteboardPollDeduplicateWithoutUUIDTitleOrExtraFiles() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_750_000_000))
+        let contextBox = ContextBox(ClipboardForegroundContext(appName: "Linger", bundleIdentifier: "com.test.linger"))
+        let (store, board) = makeStore(
+            root: root,
+            defaults: defaults,
+            clock: clock,
+            context: contextBox
+        )
+
+        var syncPushCount = 0
+        store.onLocalItemUpserted = { _ in
+            syncPushCount += 1
+        }
+
+        // 1) 模拟截图复制：PNG 写入系统剪贴板后被轮询捕获
+        let png = try makeNoisePNG(width: 120, height: 80)
+        board.clearContents()
+        #expect(board.setData(png, forType: .png))
+        let polled = try #require(store.pollNow())
+        #expect(polled.title == "图片 120×80")
+        #expect(polled.sourceAppName == "Linger")
+        #expect(polled.imageContentHash != nil)
+        #expect(syncPushCount == 1)
+
+        // 2) 紧接着（0.2 秒后）AppDelegate.cacheArtifact 把同一份 PNG 存到 history/cache/<UUID>.png 并调 addImage
+        clock.now = clock.now.addingTimeInterval(0.2)
+        let cacheURL = root.appendingPathComponent("\(UUID().uuidString).png")
+        try png.write(to: cacheURL)
+        let pushed = store.addImage(filePath: cacheURL.path, title: nil, sourceAppName: nil)
+
+        #expect(store.items.count == 1, "同一份截图 PNG 双入口入库必须合并为 1 条，不得产生双份")
+        #expect(pushed.id == polled.id, "合并后应复用原条目稳定 ID")
+        #expect(pushed.title == "图片 120×80", "不得用 UUID 文件名覆盖已有可读尺寸标题")
+        #expect(pushed.sourceAppName == "Linger", "不得丢失原有来源应用名")
+        #expect(syncPushCount == 1, "5 秒内双入口汇合到顶部的同图不得重复触发多端同步上行")
+
+        // 3) 再次重复复制完全相同的图片到剪贴板，不新增条目也不多落盘受管副本
+        let imagesDir = root.appendingPathComponent("images", isDirectory: true)
+        let filesBefore = (try? FileManager.default.contentsOfDirectory(atPath: imagesDir.path)) ?? []
+        clock.now = clock.now.addingTimeInterval(10)
+        board.clearContents()
+        #expect(board.setData(png, forType: .png))
+        _ = store.pollNow()
+        let filesAfter = (try? FileManager.default.contentsOfDirectory(atPath: imagesDir.path)) ?? []
+        #expect(store.items.count == 1, "重复复制同一张图不得产生第二条卡片")
+        #expect(filesAfter.count == filesBefore.count, "重复复制同一张图不得在 images/ 产生多余副本")
+
+        // 4) 不同画面的新截图正常保留为第二条
+        let secondPNG = try makeNoisePNG(width: 100, height: 70)
+        let secondUUIDURL = root.appendingPathComponent("\(UUID().uuidString).png")
+        try secondPNG.write(to: secondUUIDURL)
+        let secondItem = store.addImage(filePath: secondUUIDURL.path, title: nil, sourceAppName: "T3 Code")
+        #expect(store.items.count == 2)
+        #expect(secondItem.title == "图片 100×70", "无显式标题的 UUID 截图文件应自动生成可读像素尺寸标题")
+    }
+
+    @Test("文本换行空白规范化、跨类型归一去重与历史遗留重复一键整理合并")
+    func normalizedTextCrossKindAndExistingHistoryDeduplication() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_750_000_500))
+        let (store, _) = makeStore(root: root, defaults: defaults, clock: clock)
+
+        // 1) \r\n 与 \n、首尾空白差异应归一为同一条文本
+        let first = try #require(store.addText("第一行\r\n第二行  ", sourceAppName: "Safari"))
+        clock.now = clock.now.addingTimeInterval(2)
+        let second = try #require(store.addText("  第一行\n第二行\n", sourceAppName: "Safari"))
+        #expect(store.items.count == 1)
+        #expect(first.id == second.id)
+
+        // 2) 本地链接 + 远端误标为 text 的同一链接必须合并去重
+        let localLink = try #require(store.addText("https://github.com/zzhang-AL/anShot", sourceAppName: "Safari"))
+        #expect(localLink.kind == .link)
+        let remoteAsText = ShelfClipboardItem(
+            kind: .text,
+            createdAt: clock.now.addingTimeInterval(5),
+            title: "https://github.com/zzhang-AL/anShot",
+            textContent: "https://github.com/zzhang-AL/anShot\n",
+            sourceAppName: "iPhone"
+        )
+        let mergedLink = store.applyRemoteSyncedItem(remoteAsText, copyToPasteboard: false)
+        #expect(mergedLink.id == localLink.id)
+        #expect(store.items.filter { $0.textContent == "https://github.com/zzhang-AL/anShot" }.count == 1)
+
+        // 3) 历史遗留的旧版无哈希双份图片，调用 deduplicateExistingItems / organizeAndClean 自动合并
+        let png = try makeNoisePNG(width: 88, height: 66)
+        let pathA = root.appendingPathComponent("legacy-a.png")
+        let pathB = root.appendingPathComponent("legacy-b.png")
+        try png.write(to: pathA)
+        try png.write(to: pathB)
+        // 手动构造旧版未带 imageContentHash 的双份落盘索引后重新加载
+        let legacyArchive = """
+        {
+          "collections": [],
+          "items": [
+            {
+              "collectionIDs": [],
+              "createdAt": 760000100,
+              "fileURLs": [],
+              "id": "\(UUID().uuidString)",
+              "imagePath": "\(pathA.path)",
+              "isFavorite": false,
+              "isPinned": false,
+              "isTrash": false,
+              "kind": "image",
+              "sourceAppName": "Linger",
+              "tags": [],
+              "title": "图片 88×66",
+              "useCount": 0
+            },
+            {
+              "collectionIDs": [],
+              "createdAt": 760000090,
+              "fileURLs": [],
+              "id": "\(UUID().uuidString)",
+              "imagePath": "\(pathB.path)",
+              "isFavorite": true,
+              "isPinned": false,
+              "isTrash": false,
+              "kind": "image",
+              "tags": ["旧标签"],
+              "title": "\(UUID().uuidString).png",
+              "useCount": 0
+            }
+          ],
+          "knownTags": [],
+          "trash": [],
+          "version": 2
+        }
+        """
+        try Data(legacyArchive.utf8).write(to: root.appendingPathComponent("index.json"))
+        store.reloadFromDisk()
+        #expect(store.items.count == 2)
+
+        let mergedCount = store.deduplicateExistingItems()
+        #expect(mergedCount == 1, "历史遗留的同图双份必须合并移除 1 条")
+        #expect(store.items.count == 1)
+        #expect(store.items.first?.title == "图片 88×66")
+        #expect(store.items.first?.sourceAppName == "Linger")
+        #expect(store.items.first?.isFavorite == true, "合并重复项时不得丢失旧条目的收藏状态")
+        #expect(store.items.first?.tags.contains("旧标签") == true, "合并重复项时不得丢失旧条目的标签")
     }
 }

@@ -40,6 +40,7 @@
 
 import AnShotCore
 import AppKit
+import CryptoKit
 import ImageIO
 
 // MARK: - 条目类型
@@ -194,8 +195,29 @@ public struct ShelfOrganizeReport: Equatable, Sendable {
     public let reclaimedBytes: Int64
     public let snapshotExpiresAt: Date
 
+    /// 一键整理中合并移除的重复条目数。
+    public let deduplicatedCount: Int
+
     public var totalCleanedItems: Int {
-        expiredRemovedCount + limitEvictedCount + missingRemovedCount
+        expiredRemovedCount + limitEvictedCount + missingRemovedCount + deduplicatedCount
+    }
+
+    public init(
+        expiredRemovedCount: Int,
+        limitEvictedCount: Int,
+        missingRemovedCount: Int,
+        orphanFilesRemovedCount: Int,
+        reclaimedBytes: Int64,
+        snapshotExpiresAt: Date,
+        deduplicatedCount: Int = 0
+    ) {
+        self.expiredRemovedCount = expiredRemovedCount
+        self.limitEvictedCount = limitEvictedCount
+        self.missingRemovedCount = missingRemovedCount
+        self.orphanFilesRemovedCount = orphanFilesRemovedCount
+        self.reclaimedBytes = reclaimedBytes
+        self.snapshotExpiresAt = snapshotExpiresAt
+        self.deduplicatedCount = deduplicatedCount
     }
 
     public var didCleanAnything: Bool {
@@ -238,6 +260,18 @@ public struct ShelfClipboardItem: Codable, Equatable, Sendable, Identifiable {
     /// 图片文件的绝对路径（绝不内嵌图片数据）。
     public var imagePath: String?
 
+    /// 图片原始字节的 SHA-256 指纹（小写 hex；入库时计算一次，用于精确内容去重）。
+    public var imageContentHash: String?
+
+    /// 图片 8×8 差值感知哈希（dHash；仅用于跨端同步重编码回环去重，不用于本地不同截图去重）。
+    public var imagePerceptualHash: UInt64?
+
+    /// 图片像素宽度（仅元数据，用于生成可读标题与跨端宽高比校验）。
+    public var imagePixelWidth: Int?
+
+    /// 图片像素高度（仅元数据，用于生成可读标题与跨端宽高比校验）。
+    public var imagePixelHeight: Int?
+
     /// 规范化后的色值（`#RRGGBB` 或 `#RRGGBBAA`）。
     public var colorHex: String?
 
@@ -269,6 +303,10 @@ public struct ShelfClipboardItem: Codable, Equatable, Sendable, Identifiable {
         textContent: String? = nil,
         fileURLs: [String] = [],
         imagePath: String? = nil,
+        imageContentHash: String? = nil,
+        imagePerceptualHash: UInt64? = nil,
+        imagePixelWidth: Int? = nil,
+        imagePixelHeight: Int? = nil,
         colorHex: String? = nil,
         sourceAppName: String? = nil,
         tags: [String] = [],
@@ -286,6 +324,10 @@ public struct ShelfClipboardItem: Codable, Equatable, Sendable, Identifiable {
         self.textContent = textContent
         self.fileURLs = fileURLs
         self.imagePath = imagePath
+        self.imageContentHash = imageContentHash
+        self.imagePerceptualHash = imagePerceptualHash
+        self.imagePixelWidth = imagePixelWidth
+        self.imagePixelHeight = imagePixelHeight
         self.colorHex = colorHex
         self.sourceAppName = sourceAppName
         self.tags = tags
@@ -305,6 +347,10 @@ public struct ShelfClipboardItem: Codable, Equatable, Sendable, Identifiable {
         case textContent
         case fileURLs
         case imagePath
+        case imageContentHash
+        case imagePerceptualHash
+        case imagePixelWidth
+        case imagePixelHeight
         case colorHex
         case sourceAppName
         case tags
@@ -325,6 +371,10 @@ public struct ShelfClipboardItem: Codable, Equatable, Sendable, Identifiable {
         textContent = try container.decodeIfPresent(String.self, forKey: .textContent)
         fileURLs = try container.decodeIfPresent([String].self, forKey: .fileURLs) ?? []
         imagePath = try container.decodeIfPresent(String.self, forKey: .imagePath)
+        imageContentHash = try container.decodeIfPresent(String.self, forKey: .imageContentHash)
+        imagePerceptualHash = try container.decodeIfPresent(UInt64.self, forKey: .imagePerceptualHash)
+        imagePixelWidth = try container.decodeIfPresent(Int.self, forKey: .imagePixelWidth)
+        imagePixelHeight = try container.decodeIfPresent(Int.self, forKey: .imagePixelHeight)
         colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
         sourceAppName = try container.decodeIfPresent(String.self, forKey: .sourceAppName)
         tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
@@ -381,24 +431,72 @@ public struct ShelfClipboardItem: Codable, Equatable, Sendable, Identifiable {
         imagePath.map { URL(fileURLWithPath: $0) }
     }
 
-    /// 内容指纹：用于「相同内容去重置顶」与轮询后的二次去重。
+    /// 统一换行符并裁剪首尾空白，确保跨 macOS / Android / iOS 文本去重口径一致。
+    public static func normalizedText(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 判断标题是否为自动落盘生成的 UUID 文件名（如 `1A270B71-...png` 或 `sync-...jpg`）。
+    public static func isGeneratedUUIDImageTitle(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let stem = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent
+        let candidate = stem.hasPrefix("sync-") ? String(stem.dropFirst(5)) : stem
+        return UUID(uuidString: candidate) != nil
+    }
+
+    /// 判断两张图片在跨端重编码（如 PNG ↔ JPEG 压缩）后是否仍为同一张图片。
     ///
-    /// 图片按路径区分（每次采集都会落成独立小副本，跨次内容哈希的收益
-    /// 不值一次整图读盘），其余类型按规范化后的正文比较。
+    /// 仅在跨端同步入库时调用，要求宽高比差异 ≤ 5% 且 64-bit dHash 汉明距离 ≤ 阈值，
+    /// 避免误伤本地连续截取的两张相似界面截图。
+    public static func isPerceptuallySameImage(
+        hash1: UInt64?,
+        width1: Int?,
+        height1: Int?,
+        hash2: UInt64?,
+        width2: Int?,
+        height2: Int?,
+        maxHammingDistance: Int = 2
+    ) -> Bool {
+        guard let h1 = hash1, let h2 = hash2 else { return false }
+        if let w1 = width1, let ht1 = height1, let w2 = width2, let ht2 = height2,
+           w1 > 0, ht1 > 0, w2 > 0, ht2 > 0
+        {
+            let r1 = Double(w1) / Double(ht1)
+            let r2 = Double(w2) / Double(ht2)
+            let maxR = max(r1, r2)
+            if maxR > 0, abs(r1 - r2) / maxR > 0.05 {
+                return false
+            }
+        }
+        return (h1 ^ h2).nonzeroBitCount <= maxHammingDistance
+    }
+
+    /// 内容指纹：用于「相同内容去重置顶」与跨端同步二次去重。
+    ///
+    /// 图片优先按入库时一次性算好的内容 SHA-256 区分（无盘 I/O，彻底消除同图不同路径导致的双份），
+    /// 缺失哈希的旧条目回退到路径；文本类统一规范化换行与首尾空白。
     public var contentSignature: String {
         switch kind {
         case .image:
+            if let hash = imageContentHash, !hash.isEmpty {
+                return "image-sha256:" + hash
+            }
             return "image:" + (imagePath ?? id.uuidString)
         case .file:
             return "file:" + fileURLs.joined(separator: "\u{1F}")
         case .color:
-            return "color:" + ((colorHex ?? textContent ?? title).uppercased())
+            let raw = colorHex ?? textContent ?? title
+            return "color:" + Self.normalizedText(raw).uppercased()
         case .link:
-            return "link:" + (textContent ?? title).trimmingCharacters(in: .whitespacesAndNewlines)
+            return "link:" + Self.normalizedText(textContent ?? title)
         case .note:
-            return "note:" + (textContent ?? "")
+            return "note:" + Self.normalizedText(textContent ?? "")
         case .text:
-            return "text:" + (textContent ?? title)
+            return "text:" + Self.normalizedText(textContent ?? title)
         }
     }
 
@@ -755,6 +853,27 @@ public struct ClipboardBlacklistMatcher: Equatable, Sendable {
     }
 }
 
+// MARK: - 图片内容指纹
+
+/// 图片内容指纹（入库时一次性计算，不驻留图片字节）。
+public struct ShelfImageFingerprint: Equatable, Sendable {
+    /// 原始文件字节的 SHA-256（小写 hex，用于精确去重）。
+    public let sha256: String
+    /// 9×8 灰度差值感知哈希（64-bit dHash，仅用于跨端同步重编码回环去重）。
+    public let perceptualHash: UInt64?
+    /// 像素宽度（已考虑 EXIF 方向）。
+    public let pixelWidth: Int
+    /// 像素高度（已考虑 EXIF 方向）。
+    public let pixelHeight: Int
+
+    public init(sha256: String, perceptualHash: UInt64?, pixelWidth: Int, pixelHeight: Int) {
+        self.sha256 = sha256
+        self.perceptualHash = perceptualHash
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+    }
+}
+
 // MARK: - 剪贴板历史存储
 
 /// 轻量剪贴板历史存储（主线程独占）。
@@ -778,6 +897,12 @@ public final class ClipboardHistoryStore {
     private static let undoSnapshotDirectoryName = ".undo-snapshot"
     private static let undoSnapshotLifetime: TimeInterval = 300
     private static let knownTagsDefaultsKey = "clipboardHistory.knownTags"
+
+    /// 内部静默替换系统剪贴板内容（例如后台无损 PNG 精压替换）时发出的通知，
+    /// 供正在轮询系统剪贴板的存储实例立即对齐 `lastChangeCount`，切断二次采集回环。
+    public static let didSilentlyReplacePasteboardNotification = Notification.Name(
+        "com.anshot.pasteboardDidSilentlyReplace"
+    )
 
     // MARK: 配置
 
@@ -877,6 +1002,7 @@ public final class ClipboardHistoryStore {
     public private(set) var lastChangeCount: Int = 0
 
     private var pollTimer: Timer?
+    private var silentPasteboardObserver: NSObjectProtocol?
 
     // MARK: 初始化
 
@@ -930,6 +1056,9 @@ public final class ClipboardHistoryStore {
 
     isolated deinit {
         pollTimer?.invalidate()
+        if let silentPasteboardObserver {
+            NotificationCenter.default.removeObserver(silentPasteboardObserver)
+        }
     }
 
     // MARK: 默认目录
@@ -968,13 +1097,33 @@ public final class ClipboardHistoryStore {
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+        if pasteboard === NSPasteboard.general, silentPasteboardObserver == nil {
+            silentPasteboardObserver = NotificationCenter.default.addObserver(
+                forName: Self.didSilentlyReplacePasteboardNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.acknowledgeExternalPasteboardWrite()
+                }
+            }
+        }
     }
 
     /// 停止轮询（关闭总开关 / 销毁控制器时调用）。
     public func stopMonitoring() {
         pollTimer?.invalidate()
         pollTimer = nil
+        if let silentPasteboardObserver {
+            NotificationCenter.default.removeObserver(silentPasteboardObserver)
+            self.silentPasteboardObserver = nil
+        }
         isMonitoring = false
+    }
+
+    /// 对齐外部静默写入剪贴板后的 `changeCount`，避免轮询把同一份内容再采集一遍。
+    public func acknowledgeExternalPasteboardWrite() {
+        lastChangeCount = pasteboard.changeCount
     }
 
     /// 动态调整剪贴板轮询节拍（多端实时同步开启时提速至 0.25s 压低复制同步延迟，关闭时恢复 0.8s）。
@@ -1040,25 +1189,43 @@ public final class ClipboardHistoryStore {
             return record(item)
         }
 
-        // 2) 图片：像素先落盘成小副本，JSON 里只留路径（尊重单张图片大小上限）。
+        // 2) 图片：先算内容指纹，若已存在相同字节的图片则直接复用旧文件（0 多余写盘），再入库去重。
         if let payload = imagePayload(from: pasteboard) {
             if policy.maximumImageBytes > 0, Int64(payload.data.count) > policy.maximumImageBytes {
                 let limitText = ShelfStorageStats.formattedByteCount(policy.maximumImageBytes)
                 lastError = "剪贴板图片超过单图大小上限（\(limitText)），已跳过缓存"
                 return nil
             }
-            guard let fileURL = storeImageFile(payload.data) else { return nil }
+            let fingerprint = Self.computeImageFingerprint(data: payload.data)
+            let resolvedWidth = payload.pixelWidth > 0 ? payload.pixelWidth : fingerprint.pixelWidth
+            let resolvedHeight = payload.pixelHeight > 0 ? payload.pixelHeight : fingerprint.pixelHeight
             let title: String
-            if payload.pixelWidth > 0, payload.pixelHeight > 0 {
-                title = "图片 \(payload.pixelWidth)×\(payload.pixelHeight)"
+            if resolvedWidth > 0, resolvedHeight > 0 {
+                title = "图片 \(resolvedWidth)×\(resolvedHeight)"
             } else {
                 title = "剪贴板图片"
             }
+
+            let resolvedImagePath: String
+            if let existingIdx = findActiveImageIndex(matchingContentHash: fingerprint.sha256),
+               let existingPath = items[existingIdx].imagePath,
+               fileManager.fileExists(atPath: existingPath)
+            {
+                resolvedImagePath = existingPath
+            } else {
+                guard let fileURL = storeImageFile(payload.data) else { return nil }
+                resolvedImagePath = fileURL.path
+            }
+
             let item = ShelfClipboardItem(
                 kind: .image,
                 createdAt: clock(),
                 title: title,
-                imagePath: fileURL.path,
+                imagePath: resolvedImagePath,
+                imageContentHash: fingerprint.sha256,
+                imagePerceptualHash: fingerprint.perceptualHash,
+                imagePixelWidth: resolvedWidth > 0 ? resolvedWidth : nil,
+                imagePixelHeight: resolvedHeight > 0 ? resolvedHeight : nil,
                 sourceAppName: context.appName
             )
             return record(item)
@@ -1082,7 +1249,7 @@ public final class ClipboardHistoryStore {
         sourceAppName: String? = nil,
         tags: [String] = []
     ) -> ShelfClipboardItem? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = ShelfClipboardItem.normalizedText(text)
         guard !trimmed.isEmpty else { return nil }
 
         if let color = ClipboardColorParser.parse(trimmed) {
@@ -1127,7 +1294,7 @@ public final class ClipboardHistoryStore {
     /// 新增一条手写便签（便签不受容量上限淘汰）。
     @discardableResult
     public func addNote(_ text: String, tags: [String] = []) -> ShelfClipboardItem? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = ShelfClipboardItem.normalizedText(text)
         guard !trimmed.isEmpty else { return nil }
         let item = ShelfClipboardItem(
             kind: .note,
@@ -1141,7 +1308,8 @@ public final class ClipboardHistoryStore {
 
     /// 新增一条图片条目（截图产物 / 外部图片文件）。
     ///
-    /// 只引用磁盘上的文件，不复制也不读取内容。
+    /// 引用磁盘上的文件并计算一次内容指纹，确保同一张截图即使同时走剪贴板轮询
+    /// 也不会在暂存坞与多端同步中产生重复卡片。
     @discardableResult
     public func addImage(
         filePath: String,
@@ -1149,14 +1317,33 @@ public final class ClipboardHistoryStore {
         sourceAppName: String? = nil,
         tags: [String] = []
     ) -> ShelfClipboardItem {
-        let fileName = URL(fileURLWithPath: filePath).lastPathComponent
+        let fileURL = URL(fileURLWithPath: filePath)
+        let fileName = fileURL.lastPathComponent
+        let fingerprint = Self.computeImageFingerprint(fileURL: fileURL)
+
+        let explicitTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle: String
+        if !explicitTitle.isEmpty {
+            resolvedTitle = explicitTitle
+        } else if ShelfClipboardItem.isGeneratedUUIDImageTitle(fileName),
+                  let fingerprint,
+                  fingerprint.pixelWidth > 0,
+                  fingerprint.pixelHeight > 0
+        {
+            resolvedTitle = "图片 \(fingerprint.pixelWidth)×\(fingerprint.pixelHeight)"
+        } else {
+            resolvedTitle = fileName
+        }
+
         let item = ShelfClipboardItem(
             kind: .image,
             createdAt: clock(),
-            title: title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? title!
-                : fileName,
+            title: resolvedTitle,
             imagePath: filePath,
+            imageContentHash: fingerprint?.sha256,
+            imagePerceptualHash: fingerprint?.perceptualHash,
+            imagePixelWidth: (fingerprint?.pixelWidth ?? 0) > 0 ? fingerprint?.pixelWidth : nil,
+            imagePixelHeight: (fingerprint?.pixelHeight ?? 0) > 0 ? fingerprint?.pixelHeight : nil,
             sourceAppName: sourceAppName,
             tags: tags
         )
@@ -1165,28 +1352,71 @@ public final class ClipboardHistoryStore {
 
     /// 插入 / 去重置顶一条条目。
     ///
-    /// 相同内容（按 `contentSignature`）不会产生第二条：旧条目的置顶状态、
-    /// 标签与 id 全部保留，只刷新时间并移到最前。
+    /// 相同内容（按规范化 `contentSignature` / 图片 SHA-256 内容哈希）不会产生第二条：
+    /// 旧条目的置顶状态、标签与 id 全部保留，只刷新时间并移到最前。
     @discardableResult
     public func record(_ item: ShelfClipboardItem) -> ShelfClipboardItem {
         var incoming = item
         incoming.isTrash = false
+        if incoming.kind == .image, incoming.imageContentHash == nil, let path = incoming.imagePath, !path.isEmpty {
+            if let fp = Self.computeImageFingerprint(fileURL: URL(fileURLWithPath: path)) {
+                incoming.imageContentHash = fp.sha256
+                incoming.imagePerceptualHash = incoming.imagePerceptualHash ?? fp.perceptualHash
+                if (incoming.imagePixelWidth ?? 0) <= 0, fp.pixelWidth > 0 { incoming.imagePixelWidth = fp.pixelWidth }
+                if (incoming.imagePixelHeight ?? 0) <= 0, fp.pixelHeight > 0 { incoming.imagePixelHeight = fp.pixelHeight }
+            }
+        }
         // 带进来的标签同时记入跨清空保留的标签目录。
         for tag in incoming.tags {
             registerKnownTag(tag)
         }
 
-        if let index = items.firstIndex(where: {
-            !$0.isTrash && $0.contentSignature == incoming.contentSignature
-        }) {
+        if let index = findActiveDuplicateIndex(for: incoming, allowPerceptualImageMatch: false) {
             var existing = items.remove(at: index)
-            existing.createdAt = incoming.createdAt
-            // 用非空的新值补齐旧值，但绝不因为一次去重丢掉已有的标签 / 置顶。
-            if !incoming.title.isEmpty { existing.title = incoming.title }
+            let previousCreatedAt = existing.createdAt
+            let previousPinned = existing.isPinned
+            let previousFavorite = existing.isFavorite
+            let previousTags = existing.tags
+            let previousCollections = existing.collectionIDs
+            let wasAlreadyTop = (index == 0)
+
+            existing.createdAt = max(existing.createdAt, incoming.createdAt)
+            // 优先保留友好可读标题，绝不用 UUID 文件名覆盖已有可读标题（如「图片 2940×1912」）。
+            existing.title = Self.preferredTitle(existing: existing.title, incoming: incoming.title, kind: existing.kind)
             if let textContent = incoming.textContent, !textContent.isEmpty {
                 existing.textContent = textContent
             }
-            if let imagePath = incoming.imagePath { existing.imagePath = imagePath }
+            if incoming.kind == .image {
+                if let hash = incoming.imageContentHash, !hash.isEmpty {
+                    existing.imageContentHash = hash
+                }
+                if let pHash = incoming.imagePerceptualHash {
+                    existing.imagePerceptualHash = existing.imagePerceptualHash ?? pHash
+                }
+                if let w = incoming.imagePixelWidth, w > 0, (existing.imagePixelWidth ?? 0) <= 0 {
+                    existing.imagePixelWidth = w
+                }
+                if let h = incoming.imagePixelHeight, h > 0, (existing.imagePixelHeight ?? 0) <= 0 {
+                    existing.imagePixelHeight = h
+                }
+                if let incomingPath = incoming.imagePath, !incomingPath.isEmpty {
+                    if let existingPath = existing.imagePath,
+                       !existingPath.isEmpty,
+                       fileManager.fileExists(atPath: existingPath)
+                    {
+                        // 已有完好图片文件时保留旧路径，若新入库项生成了多余受管副本则立即清理，避免孤儿文件堆积。
+                        if URL(fileURLWithPath: incomingPath).standardizedFileURL.path
+                            != URL(fileURLWithPath: existingPath).standardizedFileURL.path
+                        {
+                            removeUnreferencedOwnedImage(at: incomingPath, excludingIDs: [existing.id])
+                        }
+                    } else {
+                        existing.imagePath = incomingPath
+                    }
+                }
+            } else if let imagePath = incoming.imagePath {
+                existing.imagePath = imagePath
+            }
             if let colorHex = incoming.colorHex { existing.colorHex = colorHex }
             if !incoming.fileURLs.isEmpty { existing.fileURLs = incoming.fileURLs }
             if let sourceAppName = incoming.sourceAppName, !sourceAppName.isEmpty {
@@ -1206,7 +1436,18 @@ public final class ClipboardHistoryStore {
             enforceCapacity()
             persist()
             notifyChange()
-            onLocalItemUpserted?(existing)
+
+            // 截图复制同时触发剪贴板轮询与 pushScreenshot 时，5 秒内二次汇合到顶部且状态未变则不再重推多端同步。
+            let hasMetadataMutation = (existing.isPinned != previousPinned)
+                || (existing.isFavorite != previousFavorite)
+                || (existing.tags != previousTags)
+                || (existing.collectionIDs != previousCollections)
+            let isImmediateTopDuplicate = wasAlreadyTop
+                && !hasMetadataMutation
+                && abs(incoming.createdAt.timeIntervalSince(previousCreatedAt)) < 5.0
+            if !isImmediateTopDuplicate {
+                onLocalItemUpserted?(existing)
+            }
             return existing
         }
 
@@ -1219,6 +1460,44 @@ public final class ClipboardHistoryStore {
     }
 
     // MARK: 多端同步远端静默落库（防自回环）
+
+    /// 查找本地活跃条目中是否已有对应的同步图片（供同步引擎在下载或落盘前先查重，避免重复下载与重复落盘）。
+    public func findMatchingRemoteImageItem(
+        id: UUID,
+        contentHash: String? = nil,
+        perceptualHash: UInt64? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        allowPerceptualMatch: Bool = true
+    ) -> ShelfClipboardItem? {
+        if let existing = items.first(where: { !$0.isTrash && $0.id == id && $0.kind == .image }),
+           let path = existing.imagePath,
+           fileManager.fileExists(atPath: path)
+        {
+            return existing
+        }
+        if let contentHash, !contentHash.isEmpty,
+           let idx = findActiveImageIndex(matchingContentHash: contentHash),
+           let path = items[idx].imagePath,
+           fileManager.fileExists(atPath: path)
+        {
+            return items[idx]
+        }
+        if allowPerceptualMatch,
+           let perceptualHash,
+           let idx = findActiveImageIndex(
+               matchingPerceptualHash: perceptualHash,
+               pixelWidth: pixelWidth,
+               pixelHeight: pixelHeight,
+               maxSearchCount: 30
+           ),
+           let path = items[idx].imagePath,
+           fileManager.fileExists(atPath: path)
+        {
+            return items[idx]
+        }
+        return nil
+    }
 
     /// 将来自多端同步服务的图片字节流落盘至受管 `images/` 目录（遵守单图大小上限）。
     public func storeRemoteImageData(_ data: Data, fileExtension: String = "jpg") -> URL? {
@@ -1252,13 +1531,57 @@ public final class ClipboardHistoryStore {
     ) -> ShelfClipboardItem {
         var incoming = item
         incoming.isTrash = false
+        if incoming.kind == .image, incoming.imageContentHash == nil, let path = incoming.imagePath, !path.isEmpty {
+            if let fp = Self.computeImageFingerprint(fileURL: URL(fileURLWithPath: path)) {
+                incoming.imageContentHash = fp.sha256
+                incoming.imagePerceptualHash = incoming.imagePerceptualHash ?? fp.perceptualHash
+                if (incoming.imagePixelWidth ?? 0) <= 0, fp.pixelWidth > 0 { incoming.imagePixelWidth = fp.pixelWidth }
+                if (incoming.imagePixelHeight ?? 0) <= 0, fp.pixelHeight > 0 { incoming.imagePixelHeight = fp.pixelHeight }
+            }
+        }
 
         let saved: ShelfClipboardItem
+        let shouldSkipAutoCopy: Bool
         if let idIndex = items.firstIndex(where: { $0.id == incoming.id }) {
             var existing = items.remove(at: idIndex)
-            existing.title = incoming.title.isEmpty ? existing.title : incoming.title
+            let hadSameContent = (existing.kind == incoming.kind && existing.contentSignature == incoming.contentSignature)
+            let onlyPinOrFavoriteChanged = hadSameContent
+                && (existing.isPinned != incoming.isPinned || existing.isFavorite != incoming.isFavorite)
+            let wasAlreadyTop = (idIndex == 0)
+            shouldSkipAutoCopy = onlyPinOrFavoriteChanged
+                || (wasAlreadyTop && hadSameContent && isItemAlreadyOnPasteboard(existing))
+            existing.title = Self.preferredTitle(existing: existing.title, incoming: incoming.title, kind: existing.kind)
             if let text = incoming.textContent, !text.isEmpty { existing.textContent = text }
-            if let imagePath = incoming.imagePath, !imagePath.isEmpty { existing.imagePath = imagePath }
+            if incoming.kind == .image {
+                if let hash = incoming.imageContentHash, !hash.isEmpty {
+                    existing.imageContentHash = existing.imageContentHash ?? hash
+                }
+                if let pHash = incoming.imagePerceptualHash {
+                    existing.imagePerceptualHash = existing.imagePerceptualHash ?? pHash
+                }
+                if let w = incoming.imagePixelWidth, w > 0, (existing.imagePixelWidth ?? 0) <= 0 {
+                    existing.imagePixelWidth = w
+                }
+                if let h = incoming.imagePixelHeight, h > 0, (existing.imagePixelHeight ?? 0) <= 0 {
+                    existing.imagePixelHeight = h
+                }
+                if let incomingPath = incoming.imagePath, !incomingPath.isEmpty {
+                    if let existingPath = existing.imagePath,
+                       !existingPath.isEmpty,
+                       fileManager.fileExists(atPath: existingPath)
+                    {
+                        if URL(fileURLWithPath: incomingPath).standardizedFileURL.path
+                            != URL(fileURLWithPath: existingPath).standardizedFileURL.path
+                        {
+                            removeUnreferencedOwnedImage(at: incomingPath, excludingIDs: [existing.id])
+                        }
+                    } else {
+                        existing.imagePath = incomingPath
+                    }
+                }
+            } else if let imagePath = incoming.imagePath, !imagePath.isEmpty {
+                existing.imagePath = imagePath
+            }
             if let colorHex = incoming.colorHex, !colorHex.isEmpty { existing.colorHex = colorHex }
             if let source = incoming.sourceAppName, !source.isEmpty { existing.sourceAppName = source }
             existing.isPinned = incoming.isPinned
@@ -1272,30 +1595,62 @@ public final class ClipboardHistoryStore {
                 existing.createdAt = incoming.createdAt
             }
             existing.isTrash = false
+            absorbDuplicateItems(into: &existing)
             items.insert(existing, at: 0)
             saved = existing
-        } else if let sigIndex = items.firstIndex(where: {
-            !$0.isTrash && $0.contentSignature == incoming.contentSignature
-        }) {
-            var existing = items.remove(at: sigIndex)
+        } else if let dupIndex = findActiveDuplicateIndex(for: incoming, allowPerceptualImageMatch: true) {
+            var existing = items.remove(at: dupIndex)
+            let wasAlreadyTop = (dupIndex == 0)
+            shouldSkipAutoCopy = wasAlreadyTop && isItemAlreadyOnPasteboard(existing)
             existing.createdAt = max(existing.createdAt, incoming.createdAt)
             if let incomingUsed = incoming.lastUsedAt {
                 existing.lastUsedAt = max(existing.lastUsedAt ?? .distantPast, incomingUsed)
             }
+            existing.title = Self.preferredTitle(existing: existing.title, incoming: incoming.title, kind: existing.kind)
             existing.isPinned = existing.isPinned || incoming.isPinned
             existing.isFavorite = existing.isFavorite || incoming.isFavorite
             if let source = incoming.sourceAppName, !source.isEmpty { existing.sourceAppName = source }
+            if incoming.kind == .image {
+                if existing.imageContentHash == nil, let hash = incoming.imageContentHash {
+                    existing.imageContentHash = hash
+                }
+                if existing.imagePerceptualHash == nil, let pHash = incoming.imagePerceptualHash {
+                    existing.imagePerceptualHash = pHash
+                }
+                if (existing.imagePixelWidth ?? 0) <= 0, let w = incoming.imagePixelWidth, w > 0 {
+                    existing.imagePixelWidth = w
+                }
+                if (existing.imagePixelHeight ?? 0) <= 0, let h = incoming.imagePixelHeight, h > 0 {
+                    existing.imagePixelHeight = h
+                }
+                if let incomingPath = incoming.imagePath, !incomingPath.isEmpty {
+                    if let existingPath = existing.imagePath,
+                       !existingPath.isEmpty,
+                       fileManager.fileExists(atPath: existingPath)
+                    {
+                        if URL(fileURLWithPath: incomingPath).standardizedFileURL.path
+                            != URL(fileURLWithPath: existingPath).standardizedFileURL.path
+                        {
+                            removeUnreferencedOwnedImage(at: incomingPath, excludingIDs: [existing.id])
+                        }
+                    } else {
+                        existing.imagePath = incomingPath
+                    }
+                }
+            }
             existing.isTrash = false
+            absorbDuplicateItems(into: &existing)
             items.insert(existing, at: 0)
             saved = existing
         } else {
+            shouldSkipAutoCopy = false
             items.insert(incoming, at: 0)
             saved = incoming
         }
 
         enforceCapacity()
         persist()
-        if copyToPasteboard {
+        if copyToPasteboard, !shouldSkipAutoCopy {
             _ = copyItemToPasteboard(saved)
         }
         notifyChange()
@@ -1751,6 +2106,9 @@ public final class ClipboardHistoryStore {
         }
         trash.removeAll { isMissingBackingFile($0) }
 
+        // 2.5) 合并重复条目（相同规范化文本 / 相同图片 SHA-256），保留友好标题、置顶/收藏/标签与完好文件
+        let deduplicatedCount = deduplicateExistingItemsInternal(stageFileForRemoval: stageFileForRemoval)
+
         // 3) 按数量上限与空间上限裁剪超限非保护条目
         var limitEvicted = 0
         if policy.maximumEntries > 0 {
@@ -1813,7 +2171,8 @@ public final class ClipboardHistoryStore {
             missingRemovedCount: missingRemoved,
             orphanFilesRemovedCount: orphanRemoved,
             reclaimedBytes: reclaimed,
-            snapshotExpiresAt: expiresAt
+            snapshotExpiresAt: expiresAt,
+            deduplicatedCount: deduplicatedCount
         )
 
         if report.didCleanAnything {
@@ -2018,11 +2377,24 @@ public final class ClipboardHistoryStore {
                 let data = try? Data(contentsOf: URL(fileURLWithPath: path))
             {
                 let pasteboardItem = NSPasteboardItem()
-                pasteboardItem.setData(data, forType: .png)
-                if let rep = NSBitmapImageRep(data: data),
-                    let tiff = rep.tiffRepresentation
-                {
-                    pasteboardItem.setData(tiff, forType: .tiff)
+                let isPNGHeader = data.count >= 8
+                    && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+                if isPNGHeader {
+                    pasteboardItem.setData(data, forType: .png)
+                    if let rep = NSBitmapImageRep(data: data),
+                        let tiff = rep.tiffRepresentation
+                    {
+                        pasteboardItem.setData(tiff, forType: .tiff)
+                    }
+                } else if let rep = NSBitmapImageRep(data: data) {
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        pasteboardItem.setData(png, forType: .png)
+                    }
+                    if let tiff = rep.tiffRepresentation {
+                        pasteboardItem.setData(tiff, forType: .tiff)
+                    }
+                } else {
+                    pasteboardItem.setData(data, forType: .png)
                 }
                 pasteboardItem.setString(
                     URL(fileURLWithPath: path).absoluteString,
@@ -2200,7 +2572,395 @@ public final class ClipboardHistoryStore {
         return decoder
     }
 
+    /// 扫描当前活跃条目并合并重复项（相同规范化文本 / 相同图片 SHA-256 内容哈希）。
+    ///
+    /// 合并后保留置顶/收藏/标签/分组与友好标题，同时清理多余的受管图片副本。
+    @discardableResult
+    public func deduplicateExistingItems() -> Int {
+        var filesToRemove: [URL] = []
+        let removedCount = deduplicateExistingItemsInternal { url in
+            filesToRemove.append(url)
+        }
+        guard removedCount > 0 else { return 0 }
+        let referencedPaths = Set((items + trash).compactMap { ownedImagePath(for: $0) })
+        for url in filesToRemove where !referencedPaths.contains(url.standardizedFileURL.path) {
+            try? fileManager.removeItem(at: url)
+        }
+        persist()
+        notifyChange()
+        return removedCount
+    }
+
+    /// 计算图片字节的内容指纹（SHA-256 + 零全图解码读尺寸 + 32px 缩略 9×8 dHash）。
+    public nonisolated static func computeImageFingerprint(data: Data) -> ShelfImageFingerprint {
+        let sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return autoreleasepool {
+            let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, srcOpts) else {
+                return ShelfImageFingerprint(sha256: sha256, perceptualHash: nil, pixelWidth: 0, pixelHeight: 0)
+            }
+            var width = 0
+            var height = 0
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                let rawW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+                let rawH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+                let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                if (5...8).contains(orientation) {
+                    width = rawH
+                    height = rawW
+                } else {
+                    width = rawW
+                    height = rawH
+                }
+            }
+            let perceptualHash = computeDifferenceHash(from: source)
+            return ShelfImageFingerprint(
+                sha256: sha256,
+                perceptualHash: perceptualHash,
+                pixelWidth: width,
+                pixelHeight: height
+            )
+        }
+    }
+
+    /// 从磁盘文件计算图片内容指纹。
+    public nonisolated static func computeImageFingerprint(fileURL: URL) -> ShelfImageFingerprint? {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { return nil }
+        return computeImageFingerprint(data: data)
+    }
+
+    /// 硬件降采样到 ≤ 32px 后绘制 9×8 灰度图计算 64-bit dHash（横向相邻像素梯度，极低内存）。
+    private nonisolated static func computeDifferenceHash(from source: CGImageSource) -> UInt64? {
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: 32,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        var pixels = [UInt8](repeating: 0, count: 9 * 8)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: 9,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 9,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: 9, height: 8))
+
+        var hash: UInt64 = 0
+        var bitIndex: UInt64 = 0
+        for row in 0..<8 {
+            let rowOffset = row * 9
+            for col in 0..<8 {
+                if pixels[rowOffset + col] >= pixels[rowOffset + col + 1] {
+                    hash |= (UInt64(1) << bitIndex)
+                }
+                bitIndex += 1
+            }
+        }
+        return hash
+    }
+
     // MARK: 内部工具
+
+    private static func preferredTitle(existing: String, incoming: String, kind: ClipboardItemKind) -> String {
+        let existingTrimmed = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+        let incomingTrimmed = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !incomingTrimmed.isEmpty else { return existing }
+        guard !existingTrimmed.isEmpty else { return incoming }
+        if kind == .image {
+            let existingIsUUID = ShelfClipboardItem.isGeneratedUUIDImageTitle(existingTrimmed)
+            let incomingIsUUID = ShelfClipboardItem.isGeneratedUUIDImageTitle(incomingTrimmed)
+            if !existingIsUUID && incomingIsUUID {
+                return existing
+            }
+            if existingIsUUID && !incomingIsUUID {
+                return incoming
+            }
+        }
+        return incoming
+    }
+
+    private func ensureImageFingerprintIfMissing(at index: Int) {
+        guard items.indices.contains(index),
+              items[index].kind == .image,
+              items[index].imageContentHash == nil,
+              let path = items[index].imagePath,
+              !path.isEmpty,
+              let fp = Self.computeImageFingerprint(fileURL: URL(fileURLWithPath: path))
+        else { return }
+        items[index].imageContentHash = fp.sha256
+        if items[index].imagePerceptualHash == nil {
+            items[index].imagePerceptualHash = fp.perceptualHash
+        }
+        if (items[index].imagePixelWidth ?? 0) <= 0, fp.pixelWidth > 0 {
+            items[index].imagePixelWidth = fp.pixelWidth
+        }
+        if (items[index].imagePixelHeight ?? 0) <= 0, fp.pixelHeight > 0 {
+            items[index].imagePixelHeight = fp.pixelHeight
+        }
+    }
+
+    private func findActiveImageIndex(matchingContentHash hash: String) -> Int? {
+        guard !hash.isEmpty else { return nil }
+        for idx in items.indices where !items[idx].isTrash && items[idx].kind == .image {
+            if items[idx].imageContentHash == nil {
+                ensureImageFingerprintIfMissing(at: idx)
+            }
+            if items[idx].imageContentHash == hash {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private func findActiveImageIndex(
+        matchingPerceptualHash perceptualHash: UInt64,
+        pixelWidth: Int?,
+        pixelHeight: Int?,
+        maxSearchCount: Int = 30
+    ) -> Int? {
+        var inspected = 0
+        for idx in items.indices where !items[idx].isTrash && items[idx].kind == .image {
+            if inspected >= maxSearchCount { break }
+            inspected += 1
+            if items[idx].imagePerceptualHash == nil {
+                ensureImageFingerprintIfMissing(at: idx)
+            }
+            if ShelfClipboardItem.isPerceptuallySameImage(
+                hash1: items[idx].imagePerceptualHash,
+                width1: items[idx].imagePixelWidth,
+                height1: items[idx].imagePixelHeight,
+                hash2: perceptualHash,
+                width2: pixelWidth,
+                height2: pixelHeight,
+                maxHammingDistance: 2
+            ) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private func findActiveDuplicateIndex(
+        for incoming: ShelfClipboardItem,
+        allowPerceptualImageMatch: Bool
+    ) -> Int? {
+        if incoming.kind == .image {
+            if let hash = incoming.imageContentHash, !hash.isEmpty,
+               let exactIdx = findActiveImageIndex(matchingContentHash: hash)
+            {
+                return exactIdx
+            }
+            if let path = incoming.imagePath, !path.isEmpty {
+                let targetPath = URL(fileURLWithPath: path).standardizedFileURL.path
+                if let pathIdx = items.firstIndex(where: {
+                    !$0.isTrash
+                        && $0.kind == .image
+                        && $0.imagePath.map({ URL(fileURLWithPath: $0).standardizedFileURL.path }) == targetPath
+                }) {
+                    return pathIdx
+                }
+            }
+            if allowPerceptualImageMatch,
+               let pHash = incoming.imagePerceptualHash,
+               let pIdx = findActiveImageIndex(
+                   matchingPerceptualHash: pHash,
+                   pixelWidth: incoming.imagePixelWidth,
+                   pixelHeight: incoming.imagePixelHeight,
+                   maxSearchCount: 30
+               )
+            {
+                return pIdx
+            }
+            return nil
+        }
+
+        let targetSig = incoming.contentSignature
+        if let idx = items.firstIndex(where: { !$0.isTrash && $0.contentSignature == targetSig }) {
+            return idx
+        }
+        // 兼容跨端文本与链接/色值分类不一致导致的重复：仅当两者规范化正文完全一致且同属文本系（不含便签）时合并。
+        if incoming.kind == .text || incoming.kind == .link || incoming.kind == .color {
+            let incomingNorm = ShelfClipboardItem.normalizedText(incoming.textContent ?? incoming.title)
+            guard !incomingNorm.isEmpty else { return nil }
+            let incomingColorHex = ClipboardColorParser.parse(incomingNorm)?.hex
+            return items.firstIndex { existing in
+                guard !existing.isTrash,
+                      existing.kind == .text || existing.kind == .link || existing.kind == .color
+                else { return false }
+                let existingNorm = ShelfClipboardItem.normalizedText(existing.textContent ?? existing.title)
+                if existingNorm == incomingNorm {
+                    return true
+                }
+                if let incomingColorHex,
+                   let existingHex = existing.colorHex ?? ClipboardColorParser.parse(existingNorm)?.hex,
+                   existingHex.caseInsensitiveCompare(incomingColorHex) == .orderedSame
+                {
+                    return true
+                }
+                return false
+            }
+        }
+        return nil
+    }
+
+    private func absorbDuplicateItems(into primary: inout ShelfClipboardItem) {
+        let primarySig = primary.contentSignature
+        let primaryHash = primary.imageContentHash
+        var kept: [ShelfClipboardItem] = []
+        kept.reserveCapacity(items.count)
+        for candidate in items {
+            let isDup: Bool
+            if candidate.id == primary.id {
+                isDup = true
+            } else if candidate.contentSignature == primarySig {
+                isDup = true
+            } else if primary.kind == .image,
+                      candidate.kind == .image,
+                      let primaryHash, !primaryHash.isEmpty,
+                      candidate.imageContentHash == primaryHash
+            {
+                isDup = true
+            } else {
+                isDup = false
+            }
+
+            if isDup {
+                primary.createdAt = max(primary.createdAt, candidate.createdAt)
+                if let candUsed = candidate.lastUsedAt {
+                    primary.lastUsedAt = max(primary.lastUsedAt ?? .distantPast, candUsed)
+                }
+                primary.title = Self.preferredTitle(existing: candidate.title, incoming: primary.title, kind: primary.kind)
+                if (primary.sourceAppName ?? "").isEmpty, let src = candidate.sourceAppName, !src.isEmpty {
+                    primary.sourceAppName = src
+                }
+                primary.isPinned = primary.isPinned || candidate.isPinned
+                primary.isFavorite = primary.isFavorite || candidate.isFavorite
+                primary.tags = Self.mergedTags(primary.tags, candidate.tags)
+                for cid in candidate.collectionIDs where !primary.collectionIDs.contains(cid) {
+                    primary.collectionIDs.append(cid)
+                }
+                if let candPath = candidate.imagePath,
+                   candPath != primary.imagePath
+                {
+                    removeUnreferencedOwnedImage(at: candPath, excludingIDs: [primary.id, candidate.id])
+                }
+            } else {
+                kept.append(candidate)
+            }
+        }
+        items = kept
+    }
+
+    private func deduplicateExistingItemsInternal(
+        stageFileForRemoval: (URL) -> Void
+    ) -> Int {
+        // 先补齐活跃图片缺失的内容哈希，让历史遗留的同图不同路径也能被一次性合并。
+        for idx in items.indices where items[idx].kind == .image && items[idx].imageContentHash == nil {
+            ensureImageFingerprintIfMissing(at: idx)
+        }
+
+        var uniqueItems: [ShelfClipboardItem] = []
+        uniqueItems.reserveCapacity(items.count)
+        var indexByKey: [String: Int] = [:]
+        var removedCount = 0
+
+        for candidate in items {
+            let key: String
+            if candidate.kind == .text || candidate.kind == .link || candidate.kind == .color {
+                let norm = ShelfClipboardItem.normalizedText(candidate.textContent ?? candidate.title)
+                if let color = ClipboardColorParser.parse(norm) {
+                    key = "text-like:color:" + color.hex.uppercased()
+                } else {
+                    key = "text-like:" + norm
+                }
+            } else {
+                key = candidate.contentSignature
+            }
+
+            if let existingIdx = indexByKey[key] {
+                removedCount += 1
+                var primary = uniqueItems[existingIdx]
+                primary.createdAt = max(primary.createdAt, candidate.createdAt)
+                if let candUsed = candidate.lastUsedAt {
+                    primary.lastUsedAt = max(primary.lastUsedAt ?? .distantPast, candUsed)
+                }
+                primary.title = Self.preferredTitle(existing: candidate.title, incoming: primary.title, kind: primary.kind)
+                if (primary.sourceAppName ?? "").isEmpty, let src = candidate.sourceAppName, !src.isEmpty {
+                    primary.sourceAppName = src
+                }
+                primary.isPinned = primary.isPinned || candidate.isPinned
+                primary.isFavorite = primary.isFavorite || candidate.isFavorite
+                primary.tags = Self.mergedTags(primary.tags, candidate.tags)
+                for cid in candidate.collectionIDs where !primary.collectionIDs.contains(cid) {
+                    primary.collectionIDs.append(cid)
+                }
+                if primary.kind == .image {
+                    if let primaryPath = primary.imagePath, fileManager.fileExists(atPath: primaryPath) {
+                        if let candOwned = ownedImageURL(for: candidate),
+                           candOwned.path != URL(fileURLWithPath: primaryPath).standardizedFileURL.path
+                        {
+                            stageFileForRemoval(candOwned)
+                        }
+                    } else if let candPath = candidate.imagePath, fileManager.fileExists(atPath: candPath) {
+                        primary.imagePath = candPath
+                    }
+                    if primary.imageContentHash == nil { primary.imageContentHash = candidate.imageContentHash }
+                    if primary.imagePerceptualHash == nil { primary.imagePerceptualHash = candidate.imagePerceptualHash }
+                    if (primary.imagePixelWidth ?? 0) <= 0 { primary.imagePixelWidth = candidate.imagePixelWidth }
+                    if (primary.imagePixelHeight ?? 0) <= 0 { primary.imagePixelHeight = candidate.imagePixelHeight }
+                }
+                uniqueItems[existingIdx] = primary
+            } else {
+                indexByKey[key] = uniqueItems.count
+                uniqueItems.append(candidate)
+            }
+        }
+
+        items = uniqueItems
+        return removedCount
+    }
+
+    private func isItemAlreadyOnPasteboard(_ item: ShelfClipboardItem) -> Bool {
+        switch item.kind {
+        case .text, .link, .note:
+            guard let current = pasteboard.string(forType: .string) else { return false }
+            let target = item.textContent ?? item.title
+            return ShelfClipboardItem.normalizedText(current) == ShelfClipboardItem.normalizedText(target)
+        case .color:
+            guard let current = pasteboard.string(forType: .string) else { return false }
+            let targetHex = (item.colorHex ?? item.textContent ?? item.title).uppercased()
+            if let parsed = ClipboardColorParser.parse(current) {
+                return parsed.hex.uppercased() == targetHex
+            }
+            return ShelfClipboardItem.normalizedText(current).uppercased() == targetHex
+        case .image:
+            // 图片已在顶部且 5 秒内刚刚入库/同步时视为仍在剪贴板，避免无谓整图读剪贴板。
+            return abs(clock().timeIntervalSince(item.lastActivityAt)) < 5.0
+        case .file:
+            return false
+        }
+    }
+
+    private func removeUnreferencedOwnedImage(at path: String, excludingIDs: Set<UUID>) {
+        let ownedRoot = imagesDirectory.standardizedFileURL.path + "/"
+        let target = URL(fileURLWithPath: path).standardizedFileURL
+        guard target.path.hasPrefix(ownedRoot) else { return }
+        let stillReferenced = (items + trash).contains { item in
+            guard !excludingIDs.contains(item.id), let p = item.imagePath else { return false }
+            return URL(fileURLWithPath: p).standardizedFileURL.path == target.path
+        }
+        guard !stillReferenced else { return }
+        try? fileManager.removeItem(at: target)
+    }
 
     private func notifyChange() {
         onChange?()
