@@ -85,12 +85,9 @@ struct UpdateRelease: Equatable, Sendable {
         self.publishedAt = publishedAt
     }
 
-    /// 包含构建号的版本展示文本，供热修更新日志与忽略版本号区分使用。
+    /// 对外展示的纯净版本号（不带内部 build 数字）。
     var displayVersion: String {
-        if let buildNumber {
-            return "\(version) (\(buildNumber))"
-        }
-        return version.description
+        version.description
     }
 }
 

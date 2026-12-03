@@ -105,13 +105,10 @@ final class UpdateCoordinator {
 
     // MARK: - 版本信息
 
-    /// "1.0.0 (15)"。设置「关于」页直接显示这一串。
+    /// 纯净语义版本号（例如 "1.1.4"），供设置侧栏、关于页与更新窗口统一展示。
     var currentVersionDescription: String {
         guard let short = bundleString("CFBundleShortVersionString"), !short.isEmpty else {
             return "未知版本"
-        }
-        if let build = bundleString("CFBundleVersion"), !build.isEmpty {
-            return "\(short) (\(build))"
         }
         return short
     }

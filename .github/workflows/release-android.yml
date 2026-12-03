@@ -214,7 +214,7 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: anShot Android v${{ needs.prepare.outputs.version }} (build ${{ needs.prepare.outputs.build_number }})
+          name: anShot Android v${{ needs.prepare.outputs.version }}
           body_path: /tmp/RELEASE_BODY.md
           prerelease: ${{ inputs.prerelease == true }}
           make_latest: false

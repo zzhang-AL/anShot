@@ -135,7 +135,7 @@ object AppUpdateManager {
             get() = if (buildNumber != null) "$version+$buildNumber" else version.toString()
 
         val displayTitle: String
-            get() = if (buildNumber != null) "v$version (build $buildNumber)" else "v$version"
+            get() = "v$version"
     }
 
     /** 更新器状态机（UI 直接订阅渲染，支持抽屉开关间无缝保持进度）。 */
@@ -190,7 +190,7 @@ object AppUpdateManager {
         get() = currentStateRef.get()
 
     val currentVersionLabel: String
-        get() = "v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
+        get() = "v${BuildConfig.VERSION_NAME}"
 
     fun addListener(listener: (UpdateState) -> Unit) {
         listeners.add(listener)
