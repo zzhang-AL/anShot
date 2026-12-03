@@ -139,8 +139,8 @@ type wsInboundMessage struct {
 }
 
 const (
-	defaultAndroidAPKURL      = "https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk"
-	defaultAndroidReleasesURL = "https://github.com/zzhang-AL/anShot/releases/latest"
+	defaultAndroidAPKURL      = "https://github.com/zzhang-AL/anShot/releases/download/android-latest/anShot-Sync-Android.apk"
+	defaultAndroidReleasesURL = "https://github.com/zzhang-AL/anShot/releases"
 	shortcutSyncedSentinel    = "__ANSHOT_SYNCED__"
 )
 
