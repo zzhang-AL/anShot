@@ -592,3 +592,49 @@ func TestShortcutSmartSyncEndpoint(t *testing.T) {
 		t.Fatalf("force=push 应强制推送，实际 code=%d action=%q", code, action)
 	}
 }
+
+func TestShortcutPushUUIDAndDuplicateSuppression(t *testing.T) {
+	ts, store, _ := newTestServer(t, 50, 1024*1024, "")
+	room := "room_shortcut_dedup_01"
+	token := "token_shortcut_dedup_0123456789"
+
+	pushOnce := func(text string) SyncEnvelope {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/shortcuts/push", strings.NewReader(text))
+		req.Header.Set("X-Sync-Room", room)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("push 失败: %d", resp.StatusCode)
+		}
+		var env SyncEnvelope
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("解码失败: %v", err)
+		}
+		return env
+	}
+
+	first := pushOnce("连点防重测试 9527")
+	// 必须是标准 36 位带连字符 UUID，确保 macOS UUID(uuidString:) 可稳定解析
+	if len(first.ID) != 36 || strings.Count(first.ID, "-") != 4 {
+		t.Fatalf("服务端应生成标准 UUIDv4，实际 ID=%q", first.ID)
+	}
+
+	// 短时间内再次推送相同文本（含首尾空白差异）应复用同一信封，房间中仅存 1 条
+	second := pushOnce("  连点防重测试 9527 \r\n")
+	if second.ID != first.ID || second.Seq != first.Seq {
+		t.Fatalf("短时重复推送应复用原信封，first=%+v second=%+v", first, second)
+	}
+	items, _, err := store.ListSince(room, token, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("房间内应只有 1 条去重后的记录，实际 %d 条", len(items))
+	}
+}

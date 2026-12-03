@@ -183,6 +183,13 @@ type shortcutSnapshot struct {
 	Fingerprint shortcutFingerprint
 }
 
+// shortcutLastPush 记录最近一次通过快捷指令推送落库的信封及指纹，用于短时防连点/重试去重。
+type shortcutLastPush struct {
+	Fingerprint shortcutFingerprint
+	Envelope    SyncEnvelope
+	UpdatedAt   int64
+}
+
 // SyncServer 封装 HTTP + WebSocket 同步服务，便于独立运行与单元测试复用。
 type SyncServer struct {
 	store              *SyncStore
@@ -194,6 +201,7 @@ type SyncServer struct {
 	shortcutMu         sync.RWMutex
 	shortcutLatest     map[string]shortcutSnapshot
 	shortcutLastSynced map[string]shortcutFingerprint
+	shortcutLastPushed map[string]shortcutLastPush
 }
 
 func NewSyncServer(store *SyncStore, accessKey string) *SyncServer {
@@ -206,6 +214,7 @@ func NewSyncServer(store *SyncStore, accessKey string) *SyncServer {
 		startedAt:          time.Now(),
 		shortcutLatest:     make(map[string]shortcutSnapshot),
 		shortcutLastSynced: make(map[string]shortcutFingerprint),
+		shortcutLastPushed: make(map[string]shortcutLastPush),
 	}
 	srv.registerRoutes()
 	return srv
@@ -435,7 +444,7 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if env.ID == "" {
-				env.ID = randomHex(16)
+				env.ID = randomUUID()
 			}
 			saved, err := s.store.AppendEnvelope(roomID, authToken, env)
 			if err != nil {
@@ -498,7 +507,7 @@ func (s *SyncServer) handleItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if env.ID == "" {
-			env.ID = randomHex(16)
+			env.ID = randomUUID()
 		}
 		saved, err := s.store.AppendEnvelope(roomID, authToken, env)
 		if err != nil {
@@ -847,7 +856,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 			"createdAtMs":   time.Now().UnixMilli(),
 		})
 		saved, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
-			ID:               randomHex(16),
+			ID:               randomUUID(),
 			OriginDeviceID:   "shortcut-" + item.Platform,
 			OriginDeviceName: item.DeviceName,
 			Platform:         item.Platform,
@@ -861,6 +870,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 		if err != nil {
 			return SyncEnvelope{}, err
 		}
+		s.recordShortcutLastPushed(roomID, item.Fingerprint, saved)
 		s.broadcastEvent(roomID, saved)
 		return saved, nil
 	}
@@ -874,7 +884,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 		"createdAtMs":   time.Now().UnixMilli(),
 	})
 	saved, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
-		ID:               randomHex(16),
+		ID:               randomUUID(),
 		OriginDeviceID:   "shortcut-" + item.Platform,
 		OriginDeviceName: item.DeviceName,
 		Platform:         item.Platform,
@@ -885,8 +895,19 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 	if err != nil {
 		return SyncEnvelope{}, err
 	}
+	s.recordShortcutLastPushed(roomID, item.Fingerprint, saved)
 	s.broadcastEvent(roomID, saved)
 	return saved, nil
+}
+
+func (s *SyncServer) recordShortcutLastPushed(roomID string, fp shortcutFingerprint, env SyncEnvelope) {
+	s.shortcutMu.Lock()
+	s.shortcutLastPushed[roomID] = shortcutLastPush{
+		Fingerprint: fp,
+		Envelope:    env,
+		UpdatedAt:   time.Now().UnixMilli(),
+	}
+	s.shortcutMu.Unlock()
 }
 
 // handleShortcutSmartSync 单指令智能双向同步接口：自动判断推送手机新剪贴板到 Mac，或拉取 Mac 最新内容回手机。
@@ -1017,6 +1038,15 @@ func (s *SyncServer) handleShortcutPush(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "empty text", http.StatusBadRequest)
 		return
 	}
+	// 短时重复推送去重：同一房间 30 秒内收到完全相同内容（含图片感知指纹）直接复用上次信封，避免连点/重试产生双份。
+	s.shortcutMu.RLock()
+	lastPush, hasLastPush := s.shortcutLastPushed[roomID]
+	s.shortcutMu.RUnlock()
+	if hasLastPush && (time.Now().UnixMilli()-lastPush.UpdatedAt) <= 30_000 && parsed.Fingerprint.matches(lastPush.Fingerprint) {
+		s.setShortcutLastSynced(roomID, parsed.Fingerprint)
+		writeJSON(w, http.StatusOK, lastPush.Envelope)
+		return
+	}
 	saved, err := s.persistShortcutInbound(roomID, authToken, parsed)
 	if err != nil {
 		http.Error(w, "failed to save", http.StatusInternalServerError)
@@ -1142,6 +1172,15 @@ func randomHex(byteLen int) string {
 	b := make([]byte, byteLen)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func randomUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
 func envOrDefault(key, fallback string) string {
