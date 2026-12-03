@@ -37,6 +37,64 @@ import AppKit
 import ApplicationServices
 import QuartzCore
 
+// MARK: - 并发取消与渲染对象复用缓存
+
+/// 跨线程轻量取消标记（供受控缩略图解码队列与卡片卸载共享，零 Swift 6 并发告警）。
+final class ShelfAtomicCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
+/// 暂存坞轻量绘制缓存：复用 DeviceRGB 色彩空间与高频 SF Symbol 配置实例，避免每帧重复解析 CoreSVG。
+@MainActor
+enum ShelfRenderCache {
+    static let deviceRGBColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    private static let symbolCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 96
+        return cache
+    }()
+
+    static func symbolImage(name: String, pointSize: CGFloat, color: NSColor) -> NSImage? {
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        let r = Int((srgb.redComponent * 255).rounded())
+        let g = Int((srgb.greenComponent * 255).rounded())
+        let b = Int((srgb.blueComponent * 255).rounded())
+        let a = Int((srgb.alphaComponent * 255).rounded())
+        let pt = Int((pointSize * 10).rounded())
+        let key = "\(name)|\(pt)|\(r),\(g),\(b),\(a)" as NSString
+        if let cached = symbolCache.object(forKey: key) {
+            return cached
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        else {
+            return nil
+        }
+        symbolCache.setObject(image, forKey: key)
+        return image
+    }
+
+    static func clearAll() {
+        symbolCache.removeAllObjects()
+    }
+}
+
 // MARK: - 动效辅助
 
 /// 暂存坞私有的极简动效工具：Apple 三次贝塞尔求解 + 减弱动态判定。
@@ -768,8 +826,37 @@ struct ShelfPalette {
     let badgeFill: NSColor
     let badgeInk: NSColor
 
+    private struct PaletteCacheKey: Hashable {
+        let theme: TopDockShelfTheme
+        let isDark: Bool
+        let accentRGBA: UInt32
+    }
+
+    @MainActor
+    private static var paletteCache: [PaletteCacheKey: ShelfPalette] = [:]
+
+    @MainActor
     static func resolve(theme: TopDockShelfTheme, isDark: Bool) -> ShelfPalette {
         let accent = NSColor.controlAccentColor
+        let srgb = accent.usingColorSpace(.sRGB) ?? accent
+        let rgba: UInt32 =
+            (UInt32(max(0, min(255, Int((srgb.redComponent * 255).rounded())))) << 24)
+            | (UInt32(max(0, min(255, Int((srgb.greenComponent * 255).rounded())))) << 16)
+            | (UInt32(max(0, min(255, Int((srgb.blueComponent * 255).rounded())))) << 8)
+            | UInt32(max(0, min(255, Int((srgb.alphaComponent * 255).rounded()))))
+        let cacheKey = PaletteCacheKey(theme: theme, isDark: isDark, accentRGBA: rgba)
+        if let cached = paletteCache[cacheKey] {
+            return cached
+        }
+        let built = buildPalette(theme: theme, isDark: isDark, accent: accent)
+        if paletteCache.count > 12 {
+            paletteCache.removeAll(keepingCapacity: true)
+        }
+        paletteCache[cacheKey] = built
+        return built
+    }
+
+    private static func buildPalette(theme: TopDockShelfTheme, isDark: Bool, accent: NSColor) -> ShelfPalette {
 
         switch theme {
         case .liquidGlass:
@@ -3679,8 +3766,8 @@ final class ShelfCardsContainerView: NSView {
         )
     }
 
-    /// 按当前可见区域做 O(可见数) 虚拟化挂载与卸载，并对缓冲卡片预热异步缩略图解码。
-    func syncVisibleCards(for visibleRect: NSRect, bufferCount: Int = 2) {
+    /// 按当前可见区域做 O(可见数) 虚拟化挂载与卸载，并对缓冲卡片预热受控后台缩略图解码（左右各 1 张缓冲严控常驻位图数）。
+    func syncVisibleCards(for visibleRect: NSRect, bufferCount: Int = 1) {
         let total = totalCardCount
         guard total > 0 else {
             unmountAllMountedCards()
@@ -3850,31 +3937,43 @@ final class ShelfCardView: NSView, NSDraggingSource {
     }
     private var hoveredQuickAction: QuickActionHover? {
         didSet {
-            if oldValue != hoveredQuickAction { invalidateCardVisual() }
+            if oldValue != hoveredQuickAction {
+                invalidateQuickActionOverlay()
+            }
         }
     }
 
-    /// 悬停进度 0...1：晾衣绳主题下同时驱动「回正 + 抬升 + 阴影柔扩」。
+    /// 悬停进度 0...1：纯 GPU 驱动「回正 + 抬升 + 高光圈 + 快捷胶囊淡入」，0 次整卡 CPU 重光栅。
     private var hoverProgress: CGFloat = 0 {
         didSet {
             guard oldValue != hoverProgress else { return }
-            invalidateCardVisual()
+            applyHoverAndPressGPUTransform()
         }
     }
 
-    /// 按压脉冲 0...1：单击复制的轻盈微缩放反馈。
+    /// 按压脉冲 0...1：纯 GPU 微缩放反馈，0 次整卡 CPU 重光栅。
     private var pressProgress: CGFloat = 0 {
         didSet {
             guard oldValue != pressProgress else { return }
-            invalidateCardVisual()
+            applyHoverAndPressGPUTransform()
         }
     }
 
-    /// 图层纹理脏标记：滚动平移时保持 false，直接复用 GPU 缓存位图，0 次 CPU 重绘。
+    /// 独立静态卡片底图图层（与外层 `card.layer` 的展开涟漪变换彻底隔离）。
+    private let visualContentLayer = CALayer()
+    /// 悬停高光连续圆角描边图层（GPU 直接调节透明度，零 CPU 重绘）。
+    private let hoverRingLayer = CAShapeLayer()
+    /// 右上角收藏/置顶磨砂微胶囊独立轻量图层（仅 64×38pt，悬停期间零整卡重绘）。
+    private let quickActionOverlayLayer = CALayer()
+
+    /// 图层纹理脏标记：滚动平移与悬停动画时均保持 false，直接复用 GPU 缓存位图，0 次 CPU 重绘。
     private var needsCardRender = true
+    private var needsQuickActionRender = true
     private var lastRenderedScale: CGFloat = 0
     private var lastRenderedAppearanceName: NSAppearance.Name?
     private var didRequestAsyncThumbnail = false
+    /// 单元测试与诊断观测：静态卡片 CPU 光栅化累计次数。
+    private(set) var cardRasterizeCountForTesting = 0
 
     private lazy var hoverDriver = ShelfTransitionDriver(
         duration: 0.16,
@@ -3914,6 +4013,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
 
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        configureLayeredRenderingHierarchy()
 
         toolTip = item.displayTitle
         setAccessibilityElement(true)
@@ -3927,20 +4027,147 @@ final class ShelfCardView: NSView, NSDraggingSource {
         fatalError("不支持从 nib 构造")
     }
 
-    /// 标记卡片离屏纹理失效，下个显示周期重建单张 GPU 位图。
+    /// 标记卡片静态底图失效，下个显示周期重建单张 GPU 位图。
     func invalidateCardVisual() {
         needsCardRender = true
+        needsQuickActionRender = true
         needsDisplay = true
     }
 
-    /// 卡片滑出视口缓冲区时释放离屏纹理内存，下次滑入自动按需重建。
-    func releaseCachedSurface() {
-        layer?.contents = nil
-        needsCardRender = true
-        didRequestAsyncThumbnail = false
+    /// 仅标记右上角快捷胶囊微图层失效（避免悬停在收藏/置顶小按钮上时重画整张卡片）。
+    private func invalidateQuickActionOverlay() {
+        needsQuickActionRender = true
+        if hoverProgress > 0.06 {
+            updateQuickActionOverlayIfNeeded()
+        }
     }
 
-    /// 预加载图片缩略图（仅在后台线程解码，不阻塞滚动帧率）。
+    /// 卡片滑出视口缓冲区时释放离屏纹理内存并取消在途缩略图解码，下次滑入自动按需重建。
+    func releaseCachedSurface() {
+        visualContentLayer.contents = nil
+        quickActionOverlayLayer.contents = nil
+        layer?.contents = nil
+        needsCardRender = true
+        needsQuickActionRender = true
+        if didRequestAsyncThumbnail {
+            didRequestAsyncThumbnail = false
+            controller?.cancelThumbnailRequest(for: item.id)
+        }
+    }
+
+    /// 组装静态底图 + GPU 悬停高光环 + 右上角微胶囊三层轻量结构。
+    private func configureLayeredRenderingHierarchy() {
+        guard let hostLayer = layer else { return }
+        hostLayer.masksToBounds = false
+
+        visualContentLayer.frame = bounds
+        visualContentLayer.isGeometryFlipped = true
+        visualContentLayer.masksToBounds = false
+        hostLayer.addSublayer(visualContentLayer)
+
+        let insetRect = Self.cardRect.insetBy(dx: 0.6, dy: 0.6)
+        hoverRingLayer.frame = bounds
+        hoverRingLayer.isGeometryFlipped = true
+        hoverRingLayer.fillColor = nil
+        hoverRingLayer.path = CaptureFrameStyle.continuousRoundedRect(insetRect, radius: 11.4)
+        hoverRingLayer.lineWidth = theme == .clothesline ? 1.0 : 1.25
+        hoverRingLayer.opacity = 0
+        visualContentLayer.addSublayer(hoverRingLayer)
+
+        quickActionOverlayLayer.frame = Self.quickActionOverlayFrame
+        quickActionOverlayLayer.isGeometryFlipped = true
+        quickActionOverlayLayer.opacity = 0
+        visualContentLayer.addSublayer(quickActionOverlayLayer)
+
+        applyHoverAndPressGPUTransform()
+    }
+
+    /// 右上角快捷胶囊独立图层区域（含微投影安全外边距，仅 64×38pt）。
+    private static var quickActionOverlayFrame: NSRect {
+        actionPillRect.insetBy(dx: -9, dy: -8)
+    }
+
+    /// 纯 GPU 更新悬停抬升、晾衣绳回正、按压微缩、高光描边与快捷胶囊透明度（0 次整卡 CPU 光栅化）。
+    private func applyHoverAndPressGPUTransform() {
+        let rect = Self.cardRect
+        let lift = (theme == .clothesline ? 3.0 : 2.0) * hoverProgress
+        let rotation = rotationDegrees * (1 - hoverProgress)
+        let scale = 1 - 0.028 * pressProgress
+
+        let cx = rect.midX
+        let cy = rect.midY
+        var transform = CATransform3DIdentity
+        transform = CATransform3DTranslate(transform, cx, cy - lift, 0)
+        if abs(rotation) > 0.0001 {
+            transform = CATransform3DRotate(transform, rotation * .pi / 180, 0, 0, 1)
+        }
+        if scale < 0.9999 {
+            transform = CATransform3DScale(transform, scale, scale, 1)
+        }
+        transform = CATransform3DTranslate(transform, -cx, -cy, 0)
+
+        let ringOpacity: Float
+        if hoverProgress > 0.02 {
+            let ringAlpha = theme == .clothesline
+                ? (0.08 + 0.16 * hoverProgress)
+                : (0.12 + 0.36 * hoverProgress)
+            ringOpacity = Float(ringAlpha)
+        } else {
+            ringOpacity = 0
+        }
+
+        let quickAlpha: Float = hoverProgress > 0.06 ? Float(min(1, hoverProgress)) : 0
+        if quickAlpha > 0 && (needsQuickActionRender || quickActionOverlayLayer.contents == nil) {
+            updateQuickActionOverlayIfNeeded()
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        visualContentLayer.transform = transform
+        hoverRingLayer.opacity = ringOpacity
+        quickActionOverlayLayer.opacity = quickAlpha
+        CATransaction.commit()
+    }
+
+    /// 仅绘制右上角 64×38pt 磨砂微胶囊（替代原先悬停每帧重画 430KB 整卡位图）。
+    private func updateQuickActionOverlayIfNeeded() {
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        let overlayRect = Self.quickActionOverlayFrame
+        let width = max(1, Int(ceil(overlayRect.width * scale)))
+        let height = max(1, Int(ceil(overlayRect.height * scale)))
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: ShelfRenderCache.deviceRGBColorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return
+        }
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.translateBy(x: -overlayRect.minX, y: -overlayRect.minY)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            drawHoverQuickActionPill(palette: currentPalette())
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        if let cgImage = ctx.makeImage() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            quickActionOverlayLayer.contentsScale = scale
+            quickActionOverlayLayer.contents = cgImage
+            CATransaction.commit()
+            needsQuickActionRender = false
+        }
+    }
+
+    /// 预加载图片缩略图（仅在受控后台队列解码，不阻塞滚动帧率；失败时复位状态允许下次重试）。
     func preloadThumbnailIfNeeded() {
         guard item.kind == .image,
               let controller,
@@ -3948,8 +4175,13 @@ final class ShelfCardView: NSView, NSDraggingSource {
               !didRequestAsyncThumbnail
         else { return }
         didRequestAsyncThumbnail = true
-        controller.requestThumbnailAsync(for: item) { [weak self] in
-            self?.invalidateCardVisual()
+        controller.requestThumbnailAsync(for: item) { [weak self] loaded in
+            guard let self else { return }
+            if loaded {
+                self.invalidateCardVisual()
+            } else {
+                self.didRequestAsyncThumbnail = false
+            }
         }
     }
 
@@ -3961,11 +4193,11 @@ final class ShelfCardView: NSView, NSDraggingSource {
     // MARK: 绘制（CALayer 纹理缓存）
 
     override func updateLayer() {
-        guard let layer else { return }
+        guard layer != nil else { return }
         let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         let appearanceName = effectiveAppearance.name
         if !needsCardRender,
-           layer.contents != nil,
+           visualContentLayer.contents != nil,
            abs(lastRenderedScale - scale) < 0.01,
            lastRenderedAppearanceName == appearanceName
         {
@@ -3975,13 +4207,29 @@ final class ShelfCardView: NSView, NSDraggingSource {
         needsCardRender = false
         lastRenderedScale = scale
         lastRenderedAppearanceName = appearanceName
-        layer.contentsScale = scale
-        layer.contents = image
+        cardRasterizeCountForTesting += 1
+
+        let palette = currentPalette()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        visualContentLayer.frame = bounds
+        visualContentLayer.contentsScale = scale
+        visualContentLayer.contents = image
+        hoverRingLayer.frame = bounds
+        hoverRingLayer.strokeColor = palette.accent.cgColor
+        hoverRingLayer.lineWidth = theme == .clothesline ? 1.0 : 1.25
+        quickActionOverlayLayer.frame = Self.quickActionOverlayFrame
+        CATransaction.commit()
+
+        if hoverProgress > 0.06 {
+            updateQuickActionOverlayIfNeeded()
+        }
+        applyHoverAndPressGPUTransform()
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        renderCard(in: context)
+        renderStaticCard(in: context)
     }
 
     private func rasterizeCardImage(scale: CGFloat) -> CGImage? {
@@ -3994,7 +4242,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: ShelfRenderCache.deviceRGBColorSpace,
             bitmapInfo: bitmapInfo
         ) else {
             return nil
@@ -4008,31 +4256,15 @@ final class ShelfCardView: NSView, NSDraggingSource {
             let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = nsCtx
-            renderCard(in: ctx)
+            renderStaticCard(in: ctx)
             NSGraphicsContext.restoreGraphicsState()
         }
         return ctx.makeImage()
     }
 
-    private func renderCard(in context: CGContext) {
-        let rect = Self.cardRect
-        // 晾衣绳主题悬停时从 ±1.5° 微斜态平滑回正并多抬 1pt；
-        // 其余主题只做 2pt 轻柔抬升。按压时再叠一个极轻微的缩放脉冲。
-        let lift = (theme == .clothesline ? 3.0 : 2.0) * hoverProgress
-        let rotation = rotationDegrees * (1 - hoverProgress)
-        let scale = 1 - 0.028 * pressProgress
-
-        context.saveGState()
-        context.translateBy(x: rect.midX, y: rect.midY - lift)
-        if rotation != 0 {
-            context.rotate(by: rotation * .pi / 180)
-        }
-        if scale < 0.999 {
-            context.scaleBy(x: scale, y: scale)
-        }
-        context.translateBy(x: -rect.midX, y: -rect.midY)
-        drawCard(in: rect)
-        context.restoreGState()
+    /// 仅渲染静态卡片主体（抬升、旋转、按压缩放与悬停高光环均交由 GPU CALayer 实时合成）。
+    private func renderStaticCard(in context: CGContext) {
+        drawCard(in: Self.cardRect)
     }
 
     private func currentPalette() -> ShelfPalette {
@@ -4049,11 +4281,11 @@ final class ShelfCardView: NSView, NSDraggingSource {
 
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // 投影与主体底色
+        // 静态底影与主体底色（只随内容/外观变化绘制一次，不再于悬停 60Hz 动画期反复模糊重绘）
         ctx.saveGState()
         ctx.setShadow(
-            offset: CGSize(width: 0, height: -(2 + 1.4 * hoverProgress)),
-            blur: 8 + 5 * hoverProgress,
+            offset: CGSize(width: 0, height: -2.0),
+            blur: 8.0,
             color: palette.cardShadow.cgColor
         )
         ctx.setFillColor(cardFillColor(palette).cgColor)
@@ -4076,21 +4308,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
         ctx.strokePath()
         ctx.restoreGState()
 
-        if hoverProgress > 0.02 {
-            let insetRect = rect.insetBy(dx: 0.6, dy: 0.6)
-            let ringPath = CaptureFrameStyle.continuousRoundedRect(insetRect, radius: cornerRadius - 0.6)
-            let ringAlpha = theme == .clothesline
-                ? 0.08 + 0.16 * hoverProgress
-                : 0.12 + 0.36 * hoverProgress
-            ctx.saveGState()
-            ctx.setStrokeColor(palette.accent.withAlphaComponent(ringAlpha).cgColor)
-            ctx.setLineWidth(theme == .clothesline ? 1.0 : 1.0 + 0.3 * hoverProgress)
-            ctx.addPath(ringPath)
-            ctx.strokePath()
-            ctx.restoreGState()
-        }
-
-        drawQuickActionBadges(in: rect, palette: palette)
+        drawStaticQuickActionBadges(in: rect, palette: palette)
 
         if theme == .clothesline {
             drawClothespin(in: rect, palette: palette)
@@ -4462,94 +4680,93 @@ final class ShelfCardView: NSView, NSDraggingSource {
         NSRect(x: actionPillRect.minX + 24, y: actionPillRect.minY + 1, width: 20, height: 20)
     }
 
-    /// 绘制右上角「收藏 + 置顶」精致磨砂微胶囊：
-    /// - 悬停态：一体化纯净半透明白/暗玻璃胶囊 + 弥散柔影（零生硬黑线框）+ 独立按钮悬停微亮；
-    /// - 非悬停态：仅已激活的置顶/收藏以极简 16×16pt 彩色轻角标点缀，未激活完全隐身。
-    private func drawQuickActionBadges(in rect: NSRect, palette: ShelfPalette) {
+    /// 独立轻量图层绘制悬停态「收藏 + 置顶」一体化磨砂胶囊（透明度由 GPU 直接驱动，零整卡重绘）。
+    private func drawHoverQuickActionPill(palette: ShelfPalette) {
         let dark = AnShotTheme.isDark(for: effectiveAppearance)
         let starGold = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.06, alpha: 1)
+        let pillRect = Self.actionPillRect
+        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillRect.height / 2, yRadius: pillRect.height / 2)
 
-        if hoverProgress > 0.06 {
-            let alpha = min(1, hoverProgress)
-            let pillRect = Self.actionPillRect
-            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillRect.height / 2, yRadius: pillRect.height / 2)
+        // 柔和微浮阴影 + 清透磨砂底色（零黑线框）
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.36 : 0.14)
+        shadow.shadowBlurRadius = 7
+        shadow.shadowOffset = NSSize(width: 0, height: -1.5)
+        shadow.set()
+        let pillFill = dark
+            ? NSColor(white: 0.15, alpha: 0.88)
+            : NSColor(white: 1.0, alpha: 0.94)
+        pillFill.setFill()
+        pillPath.fill()
+        NSGraphicsContext.restoreGraphicsState()
 
-            // 柔和微浮阴影 + 清透磨砂底色（零黑线框）
-            NSGraphicsContext.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent((dark ? 0.36 : 0.14) * alpha)
-            shadow.shadowBlurRadius = 7
-            shadow.shadowOffset = NSSize(width: 0, height: -1.5)
-            shadow.set()
-            let pillFill = dark
-                ? NSColor(white: 0.15, alpha: 0.88 * alpha)
-                : NSColor(white: 1.0, alpha: 0.94 * alpha)
-            pillFill.setFill()
-            pillPath.fill()
-            NSGraphicsContext.restoreGraphicsState()
+        // 极细腻玻璃高光内描边
+        let rimColor = dark
+            ? NSColor(white: 1.0, alpha: 0.14)
+            : NSColor.black.withAlphaComponent(0.055)
+        rimColor.setStroke()
+        pillPath.lineWidth = 0.5
+        pillPath.stroke()
 
-            // 极细腻玻璃高光内描边
-            let rimColor = dark
-                ? NSColor(white: 1.0, alpha: 0.14 * alpha)
-                : NSColor.black.withAlphaComponent(0.055 * alpha)
-            rimColor.setStroke()
-            pillPath.lineWidth = 0.5
-            pillPath.stroke()
+        // 胶囊中间极淡 10pt 分隔微线
+        let sepX = pillRect.midX
+        let sep = NSBezierPath()
+        sep.move(to: NSPoint(x: sepX, y: pillRect.minY + 6))
+        sep.line(to: NSPoint(x: sepX, y: pillRect.maxY - 6))
+        sep.lineWidth = 0.5
+        (dark ? NSColor(white: 1, alpha: 0.12) : NSColor.black.withAlphaComponent(0.07)).setStroke()
+        sep.stroke()
 
-            // 胶囊中间极淡 10pt 分隔微线
-            let sepX = pillRect.midX
-            let sep = NSBezierPath()
-            sep.move(to: NSPoint(x: sepX, y: pillRect.minY + 6))
-            sep.line(to: NSPoint(x: sepX, y: pillRect.maxY - 6))
-            sep.lineWidth = 0.5
-            (dark ? NSColor(white: 1, alpha: 0.12 * alpha) : NSColor.black.withAlphaComponent(0.07 * alpha)).setStroke()
-            sep.stroke()
-
-            // 左：收藏按钮
-            let favRect = Self.favoriteButtonRect
-            if item.isFavorite || hoveredQuickAction == .favorite {
-                let tint = starGold.withAlphaComponent((item.isFavorite ? 0.18 : 0.12) * alpha)
-                tint.setFill()
-                NSBezierPath(ovalIn: favRect.insetBy(dx: 1, dy: 1)).fill()
-            }
-            let favColor: NSColor
-            if item.isFavorite {
-                favColor = starGold.withAlphaComponent(alpha)
-            } else if hoveredQuickAction == .favorite {
-                favColor = starGold.withAlphaComponent(0.92 * alpha)
-            } else {
-                favColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.56 * alpha)
-            }
-            drawSymbol(
-                name: item.isFavorite ? "star.fill" : "star",
-                in: favRect.insetBy(dx: 4.0, dy: 4.0),
-                pointSize: 9.5,
-                color: favColor
-            )
-
-            // 右：置顶按钮
-            let pinRect = Self.pinButtonRect
-            if item.isPinned || hoveredQuickAction == .pin {
-                let tint = palette.accent.withAlphaComponent((item.isPinned ? 0.18 : 0.12) * alpha)
-                tint.setFill()
-                NSBezierPath(ovalIn: pinRect.insetBy(dx: 1, dy: 1)).fill()
-            }
-            let pinColor: NSColor
-            if item.isPinned {
-                pinColor = palette.accent.withAlphaComponent(alpha)
-            } else if hoveredQuickAction == .pin {
-                pinColor = palette.accent.withAlphaComponent(0.92 * alpha)
-            } else {
-                pinColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.56 * alpha)
-            }
-            drawSymbol(
-                name: item.isPinned ? "pin.fill" : "pin",
-                in: pinRect.insetBy(dx: 4.0, dy: 4.0),
-                pointSize: 9.5,
-                color: pinColor
-            )
-            return
+        // 左：收藏按钮
+        let favRect = Self.favoriteButtonRect
+        if item.isFavorite || hoveredQuickAction == .favorite {
+            let tint = starGold.withAlphaComponent(item.isFavorite ? 0.18 : 0.12)
+            tint.setFill()
+            NSBezierPath(ovalIn: favRect.insetBy(dx: 1, dy: 1)).fill()
         }
+        let favColor: NSColor
+        if item.isFavorite {
+            favColor = starGold
+        } else if hoveredQuickAction == .favorite {
+            favColor = starGold.withAlphaComponent(0.92)
+        } else {
+            favColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.56)
+        }
+        drawSymbol(
+            name: item.isFavorite ? "star.fill" : "star",
+            in: favRect.insetBy(dx: 4.0, dy: 4.0),
+            pointSize: 9.5,
+            color: favColor
+        )
+
+        // 右：置顶按钮
+        let pinRect = Self.pinButtonRect
+        if item.isPinned || hoveredQuickAction == .pin {
+            let tint = palette.accent.withAlphaComponent(item.isPinned ? 0.18 : 0.12)
+            tint.setFill()
+            NSBezierPath(ovalIn: pinRect.insetBy(dx: 1, dy: 1)).fill()
+        }
+        let pinColor: NSColor
+        if item.isPinned {
+            pinColor = palette.accent
+        } else if hoveredQuickAction == .pin {
+            pinColor = palette.accent.withAlphaComponent(0.92)
+        } else {
+            pinColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.56)
+        }
+        drawSymbol(
+            name: item.isPinned ? "pin.fill" : "pin",
+            in: pinRect.insetBy(dx: 4.0, dy: 4.0),
+            pointSize: 9.5,
+            color: pinColor
+        )
+    }
+
+    /// 静态底图绘制已激活的置顶/收藏轻角标（未激活完全隐身；悬停时由上方磨砂胶囊无痕覆盖）。
+    private func drawStaticQuickActionBadges(in rect: NSRect, palette: ShelfPalette) {
+        let dark = AnShotTheme.isDark(for: effectiveAppearance)
+        let starGold = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.06, alpha: 1)
 
         // 非悬停态：仅已激活的置顶/收藏以极轻巧 16×16pt 彩色圆徽标点缀，完全无生硬黑框。
         var trailingX = rect.maxX - 9
@@ -4697,12 +4914,9 @@ final class ShelfCardView: NSView, NSDraggingSource {
         pointSize: CGFloat,
         color: NSColor
     ) {
-        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-        guard
-            let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(config)
-        else { return }
+        guard let image = ShelfRenderCache.symbolImage(name: name, pointSize: pointSize, color: color) else {
+            return
+        }
         let size = image.size
         image.draw(
             in: NSRect(
@@ -4810,6 +5024,12 @@ final class ShelfCardView: NSView, NSDraggingSource {
         } else {
             hoveredQuickAction = nil
         }
+    }
+
+    /// 测试辅助：直接推进悬停/按压进度，验证 GPU 拆层下不会触发整卡 CPU 重光栅。
+    func simulateHoverAndPressForTesting(hover: CGFloat, press: CGFloat) {
+        hoverProgress = hover
+        pressProgress = press
     }
 
     override func resetCursorRects() {
@@ -4978,7 +5198,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
     }
 
     private func dragSnapshot() -> NSImage? {
-        if let raw = layer?.contents,
+        if let raw = visualContentLayer.contents,
            CFGetTypeID(raw as CFTypeRef) == CGImage.typeID
         {
             let cg = raw as! CGImage
@@ -5631,8 +5851,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             : Float(smoothstep(maxAxis / 0.22))
         let depthEase = easeOutCubic(minAxis)
         let dynamicShadowOpacity = baseShadowOpacity * Float(depthEase)
-        let dynamicShadowRadius = 3.5 + (baseShadowRadius - 3.5) * depthEase
-        let dynamicShadowOffsetY = -1.5 + (baseShadowOffsetY + 1.5) * depthEase
         let borderOpacity = Float(smoothstep((maxAxis - 0.08) / 0.35))
 
         // Layer 2：顶部折射光带与晾衣绳装饰随高度舒展柔润浮现。
@@ -5676,8 +5894,14 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         stageBorderLayer.opacity = borderOpacity
         stageShadowView.layer?.shadowPath = morphed.path
         stageShadowView.layer?.shadowOpacity = dynamicShadowOpacity
-        stageShadowView.layer?.shadowRadius = dynamicShadowRadius
-        stageShadowView.layer?.shadowOffset = CGSize(width: 0, height: dynamicShadowOffsetY)
+        // 形变期固定 shadowRadius 与 shadowOffset，仅驱动透明度：避免 120Hz 每帧重算 920×300 高斯阴影离屏面。
+        if stageShadowView.layer?.shadowRadius != baseShadowRadius {
+            stageShadowView.layer?.shadowRadius = baseShadowRadius
+        }
+        let targetShadowOffset = CGSize(width: 0, height: baseShadowOffsetY)
+        if stageShadowView.layer?.shadowOffset != targetShadowOffset {
+            stageShadowView.layer?.shadowOffset = targetShadowOffset
+        }
         stageShadowView.layer?.transform = CATransform3DIdentity
         stageShadowView.layer?.opacity = shellOpacity
         decorationView.layer?.opacity = decorationOpacity
@@ -6453,8 +6677,23 @@ public final class TopDockShelfController {
 
     /// 缩略图缓存（面板收起 15s 后整体清空）。
     let thumbnailCache = NSCache<NSString, NSImage>()
-    /// 后台解码去重回调表：同一图片多次触发加载只解码一次，完成后刷新所有等待卡片。
-    private var inFlightThumbnailCallbacks: [UUID: [@MainActor () -> Void]] = [:]
+    /// 已缓存缩略图键集合（防止同一键重复自增导致诊断计数漂移）。
+    private var cachedThumbnailKeySet: Set<String> = []
+    /// 受控缩略图解码队列：最大并发严格限制为 2，彻底杜绝全局并发队列线程暴涨与多路原图解码堆膨胀。
+    private let thumbnailOperationQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.anshot.shelf.thumbnail"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    /// 在途缩略图任务记录（用于卡片滑出视口或休眠时立即取消，避免浪费线程与内存）。
+    private struct InFlightThumbnailTask {
+        let operation: Operation
+        let cancelFlag: ShelfAtomicCancelFlag
+        var callbacks: [@MainActor (Bool) -> Void]
+    }
+    private var inFlightThumbnailTasks: [UUID: InFlightThumbnailTask] = [:]
 
     private(set) var thumbnailCacheCount = 0
     private(set) var purgeCount = 0
@@ -7181,30 +7420,49 @@ public final class TopDockShelfController {
         return thumbnailCache.object(forKey: key)
     }
 
-    /// 异步在后台线程降采样并预解码缩略图，完成后回到主线程写入缓存并刷新目标卡片。
+    /// 异步在受控后台队列（最大并发 2）读取磁盘缩略图或降采样解码，全程包在 `autoreleasepool` 内；
+    /// 完成后回到主线程写入缓存并通知目标卡片；解码失败或取消时传 `false` 以便卡片后续重试。
     func requestThumbnailAsync(
         for item: ShelfClipboardItem,
-        onLoaded: @escaping @MainActor () -> Void
+        onFinished: @escaping @MainActor (Bool) -> Void
     ) {
         let keyString = "thumb-\(item.id.uuidString)"
         if thumbnailCache.object(forKey: keyString as NSString) != nil {
-            onLoaded()
+            onFinished(true)
             return
         }
-        guard let url = item.imageURL else { return }
-        if inFlightThumbnailCallbacks[item.id] != nil {
-            inFlightThumbnailCallbacks[item.id]?.append(onLoaded)
+        guard let url = item.imageURL else {
+            onFinished(false)
             return
         }
-        inFlightThumbnailCallbacks[item.id] = [onLoaded]
+        if var existing = inFlightThumbnailTasks[item.id] {
+            existing.callbacks.append(onFinished)
+            inFlightThumbnailTasks[item.id] = existing
+            return
+        }
         let itemID = item.id
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // 卡片预览区 136pt × 2x ≈ 272px，320px 既保证 Retina 锐利又比原 520px 减少 62% 像素解码量。
-            let cgImage = ClipboardHistoryStore.decodedThumbnailCGImage(at: url, maxPixelSize: 320)
+        let diskCacheURL = store.diskThumbnailURL(for: itemID)
+        let cancelFlag = ShelfAtomicCancelFlag()
+        let operation = BlockOperation { [weak self] in
+            guard !cancelFlag.isCancelled else { return }
+            // 优先读取/懒生成 320px 磁盘轻缩略图（~15-25KB JPEG），全程在 autoreleasepool 内立即排空临时缓冲。
+            let cgImage = ClipboardHistoryStore.loadOrCreateDiskThumbnailCGImage(
+                sourceURL: url,
+                cacheURL: diskCacheURL,
+                maxPixelSize: 320
+            )
+            guard !cancelFlag.isCancelled else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let callbacks = self.inFlightThumbnailCallbacks.removeValue(forKey: itemID) ?? []
-                guard !self.isDiscarded else { return }
+                guard let task = self.inFlightThumbnailTasks.removeValue(forKey: itemID) else {
+                    return
+                }
+                guard !self.isDiscarded, !task.cancelFlag.isCancelled else {
+                    for callback in task.callbacks {
+                        callback(false)
+                    }
+                    return
+                }
                 if let cgImage {
                     let image = NSImage(
                         cgImage: cgImage,
@@ -7212,25 +7470,58 @@ public final class TopDockShelfController {
                     )
                     let cost = Self.estimatedCost(of: image)
                     self.thumbnailCache.setObject(image, forKey: keyString as NSString, cost: cost)
-                    self.thumbnailCacheCount += 1
-                    for callback in callbacks {
-                        callback()
+                    if self.cachedThumbnailKeySet.insert(keyString).inserted {
+                        self.thumbnailCacheCount += 1
+                    }
+                    for callback in task.callbacks {
+                        callback(true)
+                    }
+                } else {
+                    for callback in task.callbacks {
+                        callback(false)
                     }
                 }
             }
         }
+        inFlightThumbnailTasks[itemID] = InFlightThumbnailTask(
+            operation: operation,
+            cancelFlag: cancelFlag,
+            callbacks: [onFinished]
+        )
+        thumbnailOperationQueue.addOperation(operation)
+    }
+
+    /// 取消单张卡片的在途缩略图解码（卡片滑出可视缓冲区时调用）。
+    func cancelThumbnailRequest(for itemID: UUID) {
+        guard let task = inFlightThumbnailTasks.removeValue(forKey: itemID) else { return }
+        task.cancelFlag.cancel()
+        task.operation.cancel()
+    }
+
+    /// 取消全部在途缩略图解码任务（面板休眠或销毁时调用）。
+    private func cancelAllThumbnailRequests() {
+        let tasks = inFlightThumbnailTasks.values
+        inFlightThumbnailTasks.removeAll()
+        for task in tasks {
+            task.cancelFlag.cancel()
+            task.operation.cancel()
+        }
+        thumbnailOperationQueue.cancelAllOperations()
     }
 
     /// 同步缩略图（供离屏快照、测试或兜底路径使用；按条目 id 缓存，收起 15s 后整体清空）。
     func thumbnail(for item: ShelfClipboardItem) -> NSImage? {
-        let key = "thumb-\(item.id.uuidString)" as NSString
+        let keyString = "thumb-\(item.id.uuidString)"
+        let key = keyString as NSString
         if let cached = thumbnailCache.object(forKey: key) {
             return cached
         }
         guard let image = store.thumbnail(for: item, maxPixelSize: 320) else { return nil }
         let cost = Self.estimatedCost(of: image)
         thumbnailCache.setObject(image, forKey: key, cost: cost)
-        thumbnailCacheCount += 1
+        if cachedThumbnailKeySet.insert(keyString).inserted {
+            thumbnailCacheCount += 1
+        }
         return image
     }
 
@@ -7660,8 +7951,9 @@ public final class TopDockShelfController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.purgeTimer = nil
+                self.cancelAllThumbnailRequests()
                 self.thumbnailCache.removeAllObjects()
-                self.inFlightThumbnailCallbacks.removeAll()
+                self.cachedThumbnailKeySet.removeAll()
                 self.thumbnailCacheCount = 0
                 self.purgeCount += 1
 
@@ -7711,8 +8003,9 @@ public final class TopDockShelfController {
             workspaceActivationObserver = nil
         }
 
+        cancelAllThumbnailRequests()
         thumbnailCache.removeAllObjects()
-        inFlightThumbnailCallbacks.removeAll()
+        cachedThumbnailKeySet.removeAll()
         thumbnailCacheCount = 0
 
         isShelfVisible = false
@@ -7970,6 +8263,10 @@ public final class TopDockShelfController {
     var thumbnailCacheForTesting: NSCache<NSString, NSImage> { thumbnailCache }
 
     var thumbnailCacheCountForTesting: Int { thumbnailCacheCount }
+
+    var thumbnailQueueMaxConcurrentForTesting: Int { thumbnailOperationQueue.maxConcurrentOperationCount }
+
+    var inFlightThumbnailCountForTesting: Int { inFlightThumbnailTasks.count }
 
     var purgeCountForTesting: Int { purgeCount }
 

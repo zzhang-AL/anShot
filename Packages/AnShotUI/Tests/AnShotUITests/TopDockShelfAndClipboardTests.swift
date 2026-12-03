@@ -1936,4 +1936,67 @@ struct TopDockShelfAndClipboardTests {
         #expect(controller.panelWindowForTesting?.isVisible == true)
         #expect(reopenedRoot.liveCardViewCountForTesting > 0 && reopenedRoot.liveCardViewCountForTesting <= 12)
     }
+
+    @Test("暂存坞性能红线：缩略图解码严格限流并发 <= 2、懒生成 320px 磁盘轻缩略图并随删除同步清理")
+    func thumbnailQueueCapsConcurrencyAndCreatesDiskThumbnailCache() async throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, store, _) = makeController(
+            root: root,
+            defaults: defaults,
+            isEnabled: true,
+            autoHoverExpand: false,
+            thumbnailPurgeDelay: 15
+        )
+        defer { controller.discard() }
+
+        #expect(controller.thumbnailQueueMaxConcurrentForTesting == 2, "缩略图后台解码队列最大并发必须严格封顶为 2")
+
+        // 生成一张 800x600 的真实 PNG 原图入库。
+        let pngData = try makeNoisePNG(width: 800, height: 600)
+        let sourceURL = root.appendingPathComponent("big-shot.png")
+        try pngData.write(to: sourceURL)
+        let saved = store.addImage(filePath: sourceURL.path, title: "大图缩略图测试")
+        let diskThumbURL = store.diskThumbnailURL(for: saved.id)
+        #expect(!FileManager.default.fileExists(atPath: diskThumbURL.path))
+
+        // 首次异步请求：懒生成 320px 磁盘轻缩略图并写入内存缓存。
+        var loaded = false
+        controller.requestThumbnailAsync(for: saved) { ok in
+            loaded = ok
+        }
+        await waitUntil { loaded }
+        #expect(loaded)
+        #expect(FileManager.default.fileExists(atPath: diskThumbURL.path), "首次加载后必须自动落盘 320px 轻量 JPEG 缩略图")
+        #expect(controller.cachedThumbnail(for: saved) != nil)
+
+        // 永久删除条目时必须同步清理磁盘缩略图，避免遗留孤儿缓存文件。
+        store.clearAllDataPermanently()
+        #expect(!FileManager.default.fileExists(atPath: diskThumbURL.path), "彻底清空数据后必须移除磁盘缩略图")
+    }
+
+    @Test("暂存坞性能红线：悬停与按压全程走 GPU CALayer 合成，0 次整卡 CPU 重光栅")
+    func hoverAndPressAnimateOnGPUWithoutCardRerasterization() {
+        _ = NSApplication.shared
+        let item = ShelfClipboardItem(kind: .text, title: "GPU 拆层测试", textContent: "悬停期间禁止重画 430KB 整卡位图")
+        let card = ShelfCardView(item: item, theme: .clothesline, rotationDegrees: 1.5, controller: nil)
+
+        // 首次光栅化静态底图（恰好 1 次）。
+        card.updateLayer()
+        #expect(card.cardRasterizeCountForTesting == 1)
+
+        // 模拟 60Hz 悬停抬升/回正与按压微缩：全程不得再触发任何整卡 CPU 光栅化。
+        for step in stride(from: CGFloat(0.1), through: 1.0, by: 0.1) {
+            card.simulateHoverAndPressForTesting(hover: step, press: step * 0.5)
+            card.updateLayer()
+        }
+        card.simulateHoverAndPressForTesting(hover: 0, press: 0)
+        card.updateLayer()
+
+        #expect(card.cardRasterizeCountForTesting == 1, "悬停与按压动画期间整卡 CPU 光栅次数必须维持 1 次（增量 0）")
+    }
 }

@@ -42,6 +42,7 @@ import AnShotCore
 import AppKit
 import CryptoKit
 import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - 条目类型
 
@@ -894,6 +895,7 @@ public final class ClipboardHistoryStore {
 
     private static let indexFileName = "index.json"
     private static let imagesDirectoryName = "images"
+    private static let thumbnailsDirectoryName = "thumbs"
     private static let undoSnapshotDirectoryName = ".undo-snapshot"
     private static let undoSnapshotLifetime: TimeInterval = 300
     private static let knownTagsDefaultsKey = "clipboardHistory.knownTags"
@@ -931,6 +933,16 @@ public final class ClipboardHistoryStore {
 
     private var imagesDirectory: URL {
         directory.appendingPathComponent(Self.imagesDirectoryName, isDirectory: true)
+    }
+
+    /// 暂存坞轻量磁盘缩略图目录（320px JPEG，每张约 15–25 KB；避免每次展开重新解码数 MB 原图）。
+    public var thumbnailsDirectory: URL {
+        directory.appendingPathComponent(Self.thumbnailsDirectoryName, isDirectory: true)
+    }
+
+    /// 返回指定条目对应的磁盘缩略图缓存路径。
+    public func diskThumbnailURL(for itemID: UUID) -> URL {
+        thumbnailsDirectory.appendingPathComponent("\(itemID.uuidString).jpg")
     }
 
     private var indexURL: URL {
@@ -2352,6 +2364,7 @@ public final class ClipboardHistoryStore {
         if let old = lastOrganizeUndoSnapshot {
             try? fileManager.removeItem(at: old.backupDirectory)
         }
+        try? fileManager.removeItem(at: thumbnailsDirectory)
         try? fileManager.removeItem(at: undoSnapshotRootURL)
         lastOrganizeUndoSnapshot = nil
         items.removeAll()
@@ -2449,10 +2462,20 @@ public final class ClipboardHistoryStore {
         return NSImage(contentsOf: url)
     }
 
-    /// 生成小尺寸缩略图（ImageIO 降采样并立即解码位图，不为长截图解码整图，避免绘制期主线程现场解压卡顿）。
+    /// 生成小尺寸缩略图（优先命中 320px 磁盘轻缩略图，缺失时降采样并原子落盘，避免重复解码数 MB 原图）。
     public func thumbnail(for item: ShelfClipboardItem, maxPixelSize: Int = 480) -> NSImage? {
         guard let url = item.imageURL else { return nil }
-        if let cgImage = Self.decodedThumbnailCGImage(at: url, maxPixelSize: maxPixelSize) {
+        let cgImage: CGImage?
+        if maxPixelSize <= 320 {
+            cgImage = Self.loadOrCreateDiskThumbnailCGImage(
+                sourceURL: url,
+                cacheURL: diskThumbnailURL(for: item.id),
+                maxPixelSize: maxPixelSize
+            )
+        } else {
+            cgImage = Self.decodedThumbnailCGImage(at: url, maxPixelSize: maxPixelSize)
+        }
+        if let cgImage {
             return NSImage(
                 cgImage: cgImage,
                 size: NSSize(width: cgImage.width, height: cgImage.height)
@@ -2461,23 +2484,109 @@ public final class ClipboardHistoryStore {
         return NSImage(contentsOf: url)
     }
 
-    /// 线程安全的后台降采样与预解码辅助：返回已立即解压完成的 `CGImage`，可在任意后台队列调用。
-    nonisolated public static func decodedThumbnailCGImage(at url: URL, maxPixelSize: Int = 320) -> CGImage? {
+    /// 线程安全的后台磁盘缩略图读取与懒生成：
+    /// - 命中有效磁盘小图（~15–25 KB JPEG）时直接解码，避免每次打开暂存坞重复解码数 MB PNG 原图造成堆膨胀；
+    /// - 未命中或原图已更新时降采样 320px 并原子落盘，全程在 `autoreleasepool` 内及时回收中间缓冲。
+    nonisolated public static func loadOrCreateDiskThumbnailCGImage(
+        sourceURL: URL,
+        cacheURL: URL,
+        maxPixelSize: Int = 320
+    ) -> CGImage? {
+        autoreleasepool {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: cacheURL.path) {
+                let sourceMod = (try? sourceURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                let cacheMod = (try? cacheURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                let isCacheFresh = (sourceMod == nil || cacheMod == nil || cacheMod! >= sourceMod!)
+                if isCacheFresh, let cached = decodeDirectCGImage(at: cacheURL) {
+                    return cached
+                }
+            }
+
+            guard let cgImage = decodedThumbnailCGImage(at: sourceURL, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            writeDiskThumbnailJPEG(cgImage, to: cacheURL)
+            return cgImage
+        }
+    }
+
+    /// 直接解码小尺寸图像文件（不走整套缩略图重采样管线，峰值内存与耗时最低）。
+    nonisolated private static func decodeDirectCGImage(at url: URL) -> CGImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
             return nil
         }
-        let downsampleOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize),
+        let decodeOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        return CGImageSourceCreateImageAtIndex(source, 0, decodeOptions)
+    }
+
+    /// 将降采样后的 `CGImage` 原子写入磁盘 JPEG 缩略图缓存（~15–25 KB）。
+    nonisolated private static func writeDiskThumbnailJPEG(_ image: CGImage, to cacheURL: URL) {
+        let fm = FileManager.default
+        let dir = cacheURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmpURL = dir.appendingPathComponent(".\(cacheURL.lastPathComponent).\(UUID().uuidString).tmp")
+        defer {
+            if fm.fileExists(atPath: tmpURL.path) {
+                try? fm.removeItem(at: tmpURL)
+            }
+        }
+        guard let dest = CGImageDestinationCreateWithURL(
+            tmpURL as CFURL,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.82,
         ]
-        return CGImageSourceCreateThumbnailAtIndex(
-            source,
-            0,
-            downsampleOptions as CFDictionary
-        )
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return }
+        if fm.fileExists(atPath: cacheURL.path) {
+            _ = try? fm.replaceItemAt(cacheURL, withItemAt: tmpURL)
+        } else {
+            try? fm.moveItem(at: tmpURL, to: cacheURL)
+        }
+    }
+
+    /// 线程安全的后台降采样与预解码辅助：返回已立即解压完成的 `CGImage`，可在任意后台队列调用。
+    nonisolated public static func decodedThumbnailCGImage(at url: URL, maxPixelSize: Int = 320) -> CGImage? {
+        autoreleasepool {
+            let clampedMax = max(32, maxPixelSize)
+            let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
+                return nil
+            }
+            // 小图且无方向旋转时直接解码，跳过重采样缩略图管线。
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let pixelW = props[kCGImagePropertyPixelWidth] as? Int,
+               let pixelH = props[kCGImagePropertyPixelHeight] as? Int,
+               pixelW > 0, pixelH > 0,
+               max(pixelW, pixelH) <= clampedMax
+            {
+                let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+                if orientation == 1 {
+                    let directOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+                    if let direct = CGImageSourceCreateImageAtIndex(source, 0, directOptions) {
+                        return direct
+                    }
+                }
+            }
+            let downsampleOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: clampedMax,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(
+                source,
+                0,
+                downsampleOptions as CFDictionary
+            )
+        }
     }
 
     // MARK: 持久化
@@ -3049,6 +3158,22 @@ public final class ClipboardHistoryStore {
                 deleteOwnedImageIfNeeded(removed)
             }
         }
+        // 同步清理不再被任何条目引用的孤儿磁盘缩略图。
+        pruneOrphanDiskThumbnails()
+    }
+
+    private func pruneOrphanDiskThumbnails() {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: thumbnailsDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ), !urls.isEmpty else {
+            return
+        }
+        let activeNames = Set((items + trash).map { "\($0.id.uuidString).jpg" })
+        for fileURL in urls where !activeNames.contains(fileURL.lastPathComponent) {
+            try? fileManager.removeItem(at: fileURL)
+        }
     }
 
     private func trimTrash() {
@@ -3120,8 +3245,9 @@ public final class ClipboardHistoryStore {
         }
     }
 
-    /// 只删除由本存储写入 `images/` 的图片副本，绝不碰用户自己的截图文件。
+    /// 只删除由本存储写入 `images/` 的图片副本与对应磁盘缩略图，绝不碰用户自己的截图文件。
     private func deleteOwnedImageIfNeeded(_ item: ShelfClipboardItem) {
+        try? fileManager.removeItem(at: diskThumbnailURL(for: item.id))
         guard let target = ownedImageURL(for: item) else { return }
         try? fileManager.removeItem(at: target)
     }

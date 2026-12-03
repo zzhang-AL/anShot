@@ -71,7 +71,7 @@ final class IdleMemoryReclaimer {
         schedule(after: nil)
     }
 
-    /// 安排一次空闲堆回收。
+    /// 安排一次空闲堆回收（在后台 `.utility` 线程扫全部 malloc zone，避免收起面板时阻塞主线程 10–40ms）。
     ///
     /// - Parameter delay: 覆盖本次防抖延迟；传 nil 使用实例默认值。
     ///   重复调用会取消上一次尚未执行的任务，保证连续释放只回收一次。
@@ -85,8 +85,13 @@ final class IdleMemoryReclaimer {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             }
             guard !Task.isCancelled, let self else { return }
+            // 在后台 .utility 线程执行线程安全的 malloc_zone_pressure_relief，不堵塞主线程 UI 帧率。
+            let reclaimed = await Task.detached(priority: .utility) {
+                Self.reliefAllMallocZones()
+            }.value
+            guard !Task.isCancelled else { return }
             self.pendingTask = nil
-            self.performReclaim()
+            self.recordReclaimResult(reclaimed)
         }
     }
 
@@ -96,7 +101,7 @@ final class IdleMemoryReclaimer {
         pendingTask = nil
     }
 
-    /// 立即执行一次回收，并取消等待中的任务。
+    /// 立即执行一次回收，并取消等待中的任务（同步入口，供测试与显式即时回收使用）。
     func performReclaimNow() {
         cancelPending()
         performReclaim()
@@ -108,6 +113,19 @@ final class IdleMemoryReclaimer {
     /// 记录它便于单测与诊断确认调用确实到达了 libmalloc。
     @discardableResult
     func performReclaim() -> Int {
+        let totalReclaimed = Self.reliefAllMallocZones()
+        recordReclaimResult(totalReclaimed)
+        return totalReclaimed
+    }
+
+    private func recordReclaimResult(_ totalReclaimed: Int) {
+        reclaimCount += 1
+        lastReclaimedBytes = totalReclaimed
+        lastReclaimAt = Date()
+    }
+
+    /// 线程安全的全区堆页压力释放实现（可安全运行于后台 `.utility` 线程）。
+    nonisolated static func reliefAllMallocZones() -> Int {
         var totalReclaimed = malloc_zone_pressure_relief(nil, 0)
         // 遍历本进程全部 malloc zone（含 QuartzCore 等高碎片子 zone）；
         // 注意：task == mach_task_self_ 且 reader == nil 时系统返回内部缓冲区，不得对其 vm_deallocate。
@@ -125,9 +143,6 @@ final class IdleMemoryReclaimer {
                 totalReclaimed += malloc_zone_pressure_relief(zone, 0)
             }
         }
-        reclaimCount += 1
-        lastReclaimedBytes = totalReclaimed
-        lastReclaimAt = Date()
         return totalReclaimed
     }
 }
