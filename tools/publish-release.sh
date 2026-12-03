@@ -200,7 +200,7 @@ if [[ "$SKIP_TESTS" != "true" ]]; then
         if [[ -x "${ROOT}/mobile/android/gradlew" ]]; then
             GRADLE_BIN="${ROOT}/mobile/android/gradlew"
         else
-            GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 4 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
+            GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 6 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
             [[ -z "$GRADLE_BIN" ]] && GRADLE_BIN="$(command -v gradle || true)"
         fi
         if [[ -z "$GRADLE_BIN" ]]; then
@@ -208,7 +208,7 @@ if [[ "$SKIP_TESTS" != "true" ]]; then
             exit 1
         fi
         ANDROID_HOME="${ANDROID_HOME:-${HOME}/Library/Android/sdk}"
-        (cd "${ROOT}/mobile/android" && ANDROID_HOME="$ANDROID_HOME" "$GRADLE_BIN" testDebugUnitTest)
+        (cd "${ROOT}/mobile/android" && ANDROID_HOME="$ANDROID_HOME" "$GRADLE_BIN" testDebugUnitTest --no-daemon)
     fi
     if [[ "$BUILD_SERVER" == "true" ]]; then
         echo "   [Sync Server] go test ./..."
@@ -237,15 +237,21 @@ if [[ "$BUILD_ANDROID" == "true" ]]; then
     if [[ -x "${ROOT}/mobile/android/gradlew" ]]; then
         GRADLE_BIN="${ROOT}/mobile/android/gradlew"
     else
-        GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 4 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
+        GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 6 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
         [[ -z "$GRADLE_BIN" ]] && GRADLE_BIN="$(command -v gradle || true)"
     fi
     ANDROID_HOME="${ANDROID_HOME:-${HOME}/Library/Android/sdk}"
     (
+        if [[ -f "${HOME}/.anshot/android-signing.env" ]]; then
+            set -a
+            # shellcheck disable=SC1091
+            source "${HOME}/.anshot/android-signing.env"
+            set +a
+        fi
         cd "${ROOT}/mobile/android"
         ANDROID_HOME="$ANDROID_HOME" \
         ANDROID_REQUIRE_RELEASE_SIGNING=true \
-        "$GRADLE_BIN" assembleRelease \
+        "$GRADLE_BIN" assembleRelease --no-daemon \
             "-PappVersionName=${VERSION}" \
             "-PappVersionCode=${BUILD_NUM}"
     )
