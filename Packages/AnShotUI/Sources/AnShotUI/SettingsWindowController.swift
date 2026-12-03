@@ -950,7 +950,7 @@ private final class SettingsViewController: NSViewController {
 
         // 侧边栏底部克制的版本微标识。
         let rawVersion = UpdateCoordinator.shared.currentVersionDescription
-        let footerText = rawVersion.contains("未知") ? "anShot · 1.1.3" : "anShot · \(rawVersion)"
+        let footerText = rawVersion.contains("未知") ? "anShot · 1.1.4" : "anShot · \(rawVersion)"
         let versionFooter = NSTextField(labelWithString: footerText)
         versionFooter.font = .systemFont(ofSize: 10.5, weight: .medium)
         versionFooter.textColor = .tertiaryLabelColor
@@ -6301,7 +6301,7 @@ private final class SettingsViewController: NSViewController {
         name.textColor = .labelColor
 
         let rawVersion = UpdateCoordinator.shared.currentVersionDescription
-        let displayVersion = rawVersion.contains("未知") ? "版本 1.1.3" : "版本 \(rawVersion)"
+        let displayVersion = rawVersion.contains("未知") ? "版本 1.1.4" : "版本 \(rawVersion)"
         let version = NSTextField(labelWithString: displayVersion)
         version.font = .systemFont(ofSize: 11.5)
         version.textColor = .secondaryLabelColor
