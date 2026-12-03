@@ -10,6 +10,7 @@ import androidx.core.content.FileProvider
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -34,15 +35,17 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object AppUpdateManager {
 
-    const val RELEASES_LATEST_API = "https://api.github.com/repos/zzhang-AL/anShot/releases/latest"
-    const val RELEASES_PAGE_URL = "https://github.com/zzhang-AL/anShot/releases/latest"
+    /** 分端发布后拉取 Releases 列表并按 Android 轨道筛选，互不干扰 macOS/服务端。 */
+    const val RELEASES_LIST_API = "https://api.github.com/repos/zzhang-AL/anShot/releases?per_page=30"
+    const val RELEASES_PAGE_URL = "https://github.com/zzhang-AL/anShot/releases"
     const val ANDROID_APK_ASSET_NAME = "anShot-Sync-Android.apk"
     const val SHA256SUMS_ASSET_NAME = "SHA256SUMS"
 
     private const val PREFS_NAME = "anshot_update_prefs"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
-    private const val KEY_ETAG = "last_etag"
-    private const val KEY_CACHED_JSON = "cached_release_json"
+    // 切换为列表端点后使用独立缓存键，避免复用旧版 `/releases/latest` 的 ETag。
+    private const val KEY_ETAG = "last_releases_etag"
+    private const val KEY_CACHED_JSON = "cached_releases_json"
     private const val KEY_SKIPPED_KEY = "skipped_release_key"
 
     private const val AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
@@ -248,14 +251,68 @@ object AppUpdateManager {
         return host in TRUSTED_DOWNLOAD_HOSTS || host.endsWith(".githubusercontent.com")
     }
 
-    /** 解析 GitHub `/releases/latest` JSON 响应，提取 Android APK 资产与可选 SHA256SUMS。 */
+    /**
+     * 解析 Android 发布轨道的 tag 版本号：
+     * - 接受独立分端标签 `android-v1.2.3`（剥离 `android-` 后解析）；
+     * - 自动忽略滚动直链标签 `android-latest` 以及 `macos-*`、`server-*`、`ios-*` 等其他端标签；
+     * - 向后兼容历史合并发布的 `v1.1.3` 标签。
+     */
+    internal fun parseAndroidTagVersion(tagName: String): SemVer? {
+        val trimmed = tagName.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("macos-") || lower.startsWith("server-") || lower.startsWith("ios-")) {
+            return null
+        }
+        val normalized = if (lower.startsWith("android-")) {
+            trimmed.substring("android-".length)
+        } else {
+            trimmed
+        }
+        return SemVer.parse(normalized)
+    }
+
+    /**
+     * 解析 GitHub Releases 列表（或兼容单条 Release 对象），挑选版本号最高的正式 Android 发布。
+     *
+     * 自动过滤 draft、prerelease、其他端 tag、滚动直链 `android-latest` 及无 `.apk` 资产的条目。
+     */
     internal fun parseGitHubRelease(jsonText: String): ReleaseInfo? {
-        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        val trimmed = jsonText.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("[")) {
+            val array = runCatching { JSONArray(trimmed) }.getOrNull() ?: return null
+            var best: ReleaseInfo? = null
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val candidate = parseSingleGitHubRelease(obj) ?: continue
+                val currentBest = best
+                if (currentBest == null) {
+                    best = candidate
+                } else {
+                    val cmp = candidate.version.compareTo(currentBest.version)
+                    val isBetter = cmp > 0 || (
+                        cmp == 0 &&
+                            (candidate.buildNumber ?: 0) > (currentBest.buildNumber ?: 0)
+                        )
+                    if (isBetter) {
+                        best = candidate
+                    }
+                }
+            }
+            return best
+        }
+        val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        return parseSingleGitHubRelease(root)
+    }
+
+    private fun parseSingleGitHubRelease(root: JSONObject): ReleaseInfo? {
         if (root.optBoolean("draft", false)) return null
+        if (root.optBoolean("prerelease", false)) return null
 
         val tagName = root.optString("tag_name", "").trim()
         val releaseName = root.optString("name", "").trim()
-        val version = SemVer.parse(tagName) ?: return null
+        val version = parseAndroidTagVersion(tagName) ?: return null
         val buildNum = extractBuildNumber(tagName, releaseName)
         val htmlUrl = root.optString("html_url", "").trim().ifEmpty { RELEASES_PAGE_URL }
         val body = root.optString("body", "").trim()
@@ -458,8 +515,9 @@ object AppUpdateManager {
         val cachedJson = sp.getString(KEY_CACHED_JSON, null)
 
         val reqBuilder = Request.Builder()
-            .url(RELEASES_LATEST_API)
+            .url(RELEASES_LIST_API)
             .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "anShot-Android/${BuildConfig.VERSION_NAME}")
         if (!cachedEtag.isNullOrBlank() && !cachedJson.isNullOrBlank()) {
             reqBuilder.header("If-None-Match", cachedEtag)
@@ -480,7 +538,11 @@ object AppUpdateManager {
                             .putLong(KEY_LAST_CHECK_MS, now)
                             .putString(KEY_CACHED_JSON, body)
                             .apply {
-                                if (!newEtag.isNullOrBlank()) putString(KEY_ETAG, newEtag)
+                                if (!newEtag.isNullOrBlank()) {
+                                    putString(KEY_ETAG, newEtag)
+                                } else {
+                                    remove(KEY_ETAG)
+                                }
                             }
                             .apply()
                         releaseJson = body
