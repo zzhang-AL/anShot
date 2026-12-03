@@ -4,19 +4,15 @@ plugins {
     id("com.android.application")
 }
 
-// 从 mobile/android/version.properties 读取 Android 端独立版本号与构建号，
-// 与 macOS project.yml 彻底解耦：仅 Android 改动时才独立升级与发版。
-fun readAndroidVersionProperty(key: String): String? {
-    val propFile = rootProject.projectDir.resolve("version.properties")
-    if (!propFile.isFile) return null
-    propFile.useLines { lines ->
+// 从仓库根目录 project.yml 读取统一版本号与构建号，保证全端单一事实源。
+fun readProjectYmlValue(key: String): String? {
+    val projectYml = rootProject.projectDir.parentFile?.parentFile?.resolve("project.yml") ?: return null
+    if (!projectYml.isFile) return null
+    val pattern = Regex("""^\s*${Regex.escape(key)}:\s*"([^"]+)"\s*$""")
+    projectYml.useLines { lines ->
         for (raw in lines) {
-            val line = raw.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            val idx = line.indexOf('=')
-            if (idx > 0 && line.substring(0, idx).trim() == key) {
-                return line.substring(idx + 1).trim()
-            }
+            val match = pattern.find(raw)
+            if (match != null) return match.groupValues[1].trim()
         }
     }
     return null
@@ -57,13 +53,13 @@ fun resolveReleaseSigningParams(): Map<String, String> {
 
 val resolvedVersionName: String =
     (project.findProperty("appVersionName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: readAndroidVersionProperty("versionName")
-        ?: "1.1.3"
+        ?: readProjectYmlValue("MARKETING_VERSION")
+        ?: "1.1.4"
 
 val resolvedVersionCode: Int =
     (project.findProperty("appVersionCode") as? String)?.trim()?.toIntOrNull()
-        ?: readAndroidVersionProperty("versionCode")?.toIntOrNull()
-        ?: 68
+        ?: readProjectYmlValue("CURRENT_PROJECT_VERSION")?.toIntOrNull()
+        ?: 69
 
 val releaseSigningParams = resolveReleaseSigningParams()
 val releaseKeystoreFile = releaseSigningParams["ANDROID_KEYSTORE_PATH"]?.let { File(it) }

@@ -136,7 +136,7 @@
 <summary>展开查看：多端同步一键部署 & MCP / CLI 配置</summary>
 
 #### 多端同步客户端与自部署服务
-- **Android / iPhone**：直接下载最新版 [`anShot-Sync-Android.apk`](https://github.com/zzhang-AL/anShot/releases/download/android-latest/anShot-Sync-Android.apk)（或前往 [GitHub Releases](https://github.com/zzhang-AL/anShot/releases) 查看各端独立发行版），或扫码导入 iPhone 快捷指令，同 Wi-Fi 下无需任何服务器即可直连。
+- **Android / iPhone**：直接下载最新版 [`anShot-Sync-Android.apk`](https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk)（或前往 [GitHub Releases](https://github.com/zzhang-AL/anShot/releases) 获取各端安装包），或扫码导入 iPhone 快捷指令，同 Wi-Fi 下无需任何服务器即可直连。
 - **公网 / 跨网自部署**（单二进制约 6 MB）：
   ```bash
   # 自动检测 Docker / Go 一键安装

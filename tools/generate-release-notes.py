@@ -215,7 +215,7 @@ def build_footer(platform: str, tag: str, version: str) -> str:
     return (
         "---\n"
         f"> **下载指引**：macOS 安装 `anShot-{version}.dmg`；Android 安装 `anShot-Sync-Android.apk`；"
-        f"服务端镜像 `ghcr.io/zzhang-al/anshot-sync-server:{tag}`。  \n"
+        "Linux 服务端下载 `anshot-sync-server-linux-amd64` / `arm64`。  \n"
         "> macOS 首次打开如遇未公证拦截，终端执行：`xattr -dr com.apple.quarantine /Applications/anShot.app`"
     )
 

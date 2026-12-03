@@ -3,8 +3,8 @@ import Foundation
 /// 多端客户端官方分发地址（Mac 应用包内绝不内嵌 Android APK，统一指向 GitHub Releases）。
 public enum ShelfSyncDistribution {
     public static let githubRepoURL = "https://github.com/zzhang-AL/anShot"
-    /// 指向分端发布流水线自动维护的 Android 固定滚动下载标签，避免被 macOS/服务端发版覆盖导致 404。
-    public static let androidAPKDownloadURL = "https://github.com/zzhang-AL/anShot/releases/download/android-latest/anShot-Sync-Android.apk"
+    /// 指向 GitHub 官方永久最新下载直链（统一单条 Latest Release 始终包含完整 Android APK）。
+    public static let androidAPKDownloadURL = "https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk"
     public static let androidReleasesPageURL = "https://github.com/zzhang-AL/anShot/releases"
 }
 
