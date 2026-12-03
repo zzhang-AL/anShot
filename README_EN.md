@@ -136,7 +136,7 @@ Two optional companions extend anShot beyond everyday screenshots:
 <summary>Expand: Self-Hosted Sync & MCP / CLI Setup</summary>
 
 #### Multi-Device Sync Clients & Self-Hosting
-- **Android / iOS**: Install `anShot-Sync-Android.apk` from [GitHub Releases](https://github.com/zzhang-AL/anShot/releases/latest) or scan the QR code to import the signed iOS Shortcut. Works directly over LAN with no server required.
+- **Android / iOS**: Download the latest [`anShot-Sync-Android.apk`](https://github.com/zzhang-AL/anShot/releases/download/android-latest/anShot-Sync-Android.apk) (or browse per-platform releases on [GitHub Releases](https://github.com/zzhang-AL/anShot/releases)), or scan the QR code to import the signed iOS Shortcut. Works directly over LAN with no server required.
 - **Self-Hosted Relay** (~6 MB Go binary for cross-network / 5G sync):
   ```bash
   # One-line setup (auto-detects Docker / Go)

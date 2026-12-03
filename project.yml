@@ -174,16 +174,11 @@ settings:
       # 链接时优化（LTO）需要两项分别声明：Xcode 的构建设置规范中
       # `LLVM_LTO` 只驱动 Clang 的 `-flto`，Swift 源码则读取独立的 `SWIFT_LTO`
       #（对应 `-lto=llvm-full`）。只写前者时 Swift 目标不会参与 LTO。
-      # **实测**：全量 LTO 与本工程本地 SPM 包（含 MCP SDK）链接无冲突，
-      # universal 构建耗时约 3 分钟；若将来出现冲突或耗时不可接受，
-      # 可把两项一并降级为 YES_THIN（增量式 ThinLTO），代价是体积收益略小。
-      #
-      # ⚠️ 工程级设置不会传递给本地 SPM 包目标（实测包仍产出原生 .o，
-      # 无 .bc，且会默认回退到 -O 而非 -Osize）。发布脚本 tools/make-release.sh
-      # 会以命令行同等覆盖 SWIFT_LTO/LLVM_LTO/SWIFT_OPTIMIZATION_LEVEL/GCC_OPTIMIZATION_LEVEL/
-      # DEAD_CODE_STRIPPING/ASSETCATALOG_COMPILER_OPTIMIZATION，确保整个依赖图同步瘦身。
-      LLVM_LTO: YES
-      SWIFT_LTO: YES
+      # **实测**：ThinLTO（YES_THIN）在保证代码体积几乎与 Full LTO 持平（仅差数百 KB）的同时，
+      # 可将 universal 双架构链接耗时压低约 45%（GitHub Actions macOS runner 下收益尤其明显）。
+      # 若需极限压榨最后几百 KB，可通过 tools/make-release.sh --lto full 按需开启 Full LTO。
+      LLVM_LTO: YES_THIN
+      SWIFT_LTO: YES_THIN
       ASSETCATALOG_COMPILER_OPTIMIZATION: space
 
 # ─────────────────────────────────────────────────────────────

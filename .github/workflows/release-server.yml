@@ -1,0 +1,193 @@
+name: Release Sync Server
+
+# 同步服务端独立发布流水线：
+# - 版本事实源：sync-server/VERSION；
+# - 推送 server-v* 标签（例如 git tag server-v1.1.4 && git push origin server-v1.1.4）自动触发；
+# - 也可在 GitHub Actions 页面通过 workflow_dispatch 手动一键发布服务端；
+# - 产出 Linux amd64/arm64 静态二进制与多架构 GHCR Docker 镜像，设置 make_latest=false 不覆盖桌面端 Latest。
+
+on:
+  push:
+    tags:
+      - 'server-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则自动读取 sync-server/VERSION 生成 server-v<version>）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布版（Pre-release，不覆盖 Docker :latest 标签）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-server-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 解析服务端发布元信息
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取 sync-server/VERSION 与目标标签
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION_FILE="sync-server/VERSION"
+          if [[ ! -f "${VERSION_FILE}" ]]; then
+            echo "::error::缺少服务端版本文件：${VERSION_FILE}"
+            exit 1
+          fi
+
+          VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::${VERSION_FILE} 为空"
+            exit 1
+          fi
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            INPUT_TAG="${{ inputs.tag }}"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+            else
+              TAG="server-v${VERSION}"
+            fi
+          fi
+
+          if [[ "${TAG}" != server-v* ]]; then
+            echo "::error::服务端发布标签必须以 server-v 开头，当前为：${TAG}"
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Sync Server 发布目标：tag=${TAG}, version=${VERSION}"
+
+  build-sync-server:
+    name: 测试并构建 Sync Server 二进制与 Docker 镜像
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: sync-server/go.mod
+
+      - name: 运行单元测试并交叉编译 Linux amd64/arm64 静态二进制
+        working-directory: sync-server
+        run: |
+          set -euo pipefail
+          go test -v ./...
+          mkdir -p ../server-dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../server-dist/anshot-sync-server-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../server-dist/anshot-sync-server-linux-arm64 .
+
+      - name: 上传 Sync Server 二进制产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-server-release-assets
+          path: server-dist/anshot-sync-server-linux-*
+          if-no-files-found: error
+
+      - name: 生成 Docker 镜像标签列表
+        id: docker_tags
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRE: ${{ inputs.prerelease == true }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/zzhang-al/anshot-sync-server:${TAG}"
+            echo "ghcr.io/zzhang-al/anshot-sync-server:${VERSION}"
+            if [[ "${IS_PRE}" != "true" ]]; then
+              echo "ghcr.io/zzhang-al/anshot-sync-server:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        continue-on-error: true
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        continue-on-error: true
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 推送多架构 Docker 镜像至 GHCR（原生交叉编译 + GHA 缓存）
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: ./sync-server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: ${{ steps.docker_tags.outputs.tags }}
+
+  publish-release:
+    name: 发布 Sync Server GitHub Release
+    needs: [prepare, build-sync-server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 下载 Sync Server 二进制产物
+        uses: actions/download-artifact@v4
+        with:
+          name: sync-server-release-assets
+          path: release-assets
+
+      - name: 生成校验清单与服务端专属更新说明
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum * > SHA256SUMS && ls -lh)
+
+          python3 tools/generate-release-notes.py \
+            --platform server \
+            --tag "${TAG}" \
+            --version "${VERSION}" \
+            --target-ref "HEAD" \
+            --out /tmp/RELEASE_BODY.md
+          cat /tmp/RELEASE_BODY.md
+
+      - name: 创建并发布 Sync Server GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: anShot Sync Server v${{ needs.prepare.outputs.version }}
+          body_path: /tmp/RELEASE_BODY.md
+          prerelease: ${{ inputs.prerelease == true }}
+          make_latest: false
+          files: release-assets/*

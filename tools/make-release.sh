@@ -53,6 +53,7 @@ ARCH="universal"
 RUN_TESTS=1
 SIGNING_MODE="identity"
 CUSTOM_SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+LTO_MODE="thin"
 
 usage() {
     cat <<'EOF'
@@ -63,9 +64,10 @@ usage() {
                                    universal：arm64 + x86_64 双架构，文件名 anShot-<版本>.dmg
                                    arm64：仅 Apple Silicon，文件名 anShot-<版本>-arm64.dmg
                                    x86_64：仅 Intel，文件名 anShot-<版本>-x86_64.dmg
+  --lto <thin|full|none>           链接时优化模式（默认 thin，兼顾包体积与并行构建速度；full 启用全量 LTO）
   --signing <identity|adhoc>       签名模式（默认 identity，使用证书签名；adhoc 适用于无证书 CI 构建）
   --sign-identity <身份名称>       指定代码签名证书名称（覆盖 project.yml 中的默认证书）
-  --skip-tests                     跳过单元测试门禁（仅限本地快速调试，正式发布禁用）
+  --skip-tests                     跳过单元测试门禁（仅限本地快速调试或 CI 已由独立并行 Job 执行测试时使用）
   -h, --help                       显示本帮助
 EOF
 }
@@ -82,6 +84,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --arch=*)
             ARCH="${1#*=}"
+            shift
+            ;;
+        --lto)
+            if [[ $# -lt 2 ]]; then
+                echo "--lto 缺少取值（thin|full|none）" >&2
+                exit 1
+            fi
+            LTO_MODE="$2"
+            shift 2
+            ;;
+        --lto=*)
+            LTO_MODE="${1#*=}"
             shift
             ;;
         --signing)
@@ -130,6 +144,22 @@ case "${SIGNING_MODE}" in
     identity|adhoc) ;;
     *)
         echo "不支持的签名模式：${SIGNING_MODE}（可选 identity|adhoc）" >&2
+        exit 1
+        ;;
+esac
+
+case "${LTO_MODE}" in
+    thin)
+        XCODE_LTO_FLAG="YES_THIN"
+        ;;
+    full)
+        XCODE_LTO_FLAG="YES"
+        ;;
+    none)
+        XCODE_LTO_FLAG="NO"
+        ;;
+    *)
+        echo "不支持的 LTO 模式：${LTO_MODE}（可选 thin|full|none）" >&2
         exit 1
         ;;
 esac
@@ -252,7 +282,7 @@ xcodegen generate >>"${LOG}" 2>&1
 # 实测仅靠 project.yml 时，全部 SPM 包仍会以 `-O`（速度激进内联）编译，
 # 导致主二进制 `__text` 膨胀 2–3 MB。通过命令行同等覆盖以下优化开关，
 # 让全部包统一以 `-Osize` + `-lto=llvm-full` + 死代码剥离 + 空间优先资源压缩构建。
-echo "── 2/7 Release 构建（${ARCH_LABEL}，签名模式：${SIGNING_MODE}）"
+echo "── 2/7 Release 构建（${ARCH_LABEL}，签名模式：${SIGNING_MODE}，LTO：${LTO_MODE}）"
 XCODE_SIGN_ARGS=()
 if [[ "${SIGNING_MODE}" == "adhoc" ]]; then
     XCODE_SIGN_ARGS+=(
@@ -267,6 +297,13 @@ elif [[ -n "${CUSTOM_SIGN_IDENTITY}" ]]; then
         CODE_SIGN_IDENTITY="${CUSTOM_SIGN_IDENTITY}"
     )
 fi
+XCODE_EXTRA_ARGS=()
+if [[ -n "${XCODE_CLONED_SOURCE_PACKAGES_DIR:-}" ]]; then
+    XCODE_EXTRA_ARGS+=(-clonedSourcePackagesDirPath "${XCODE_CLONED_SOURCE_PACKAGES_DIR}")
+fi
+# Full LTO 会生成普通文件 `*_lto.o`，而 ThinLTO 要求同名路径为目录；
+# 切换 LTO 模式前自动清掉旧的 `*_lto.o` 避免增量构建触发 ld Abort trap 6。
+rm -rf "${BUILD_DIR}/Build/Intermediates.noindex/anShot.build/Release/anShot.build/Objects-normal"/*/*_lto.o 2>/dev/null || true
 set +e
 xcodebuild \
     -project anShot.xcodeproj \
@@ -274,10 +311,11 @@ xcodebuild \
     -configuration Release \
     -destination 'generic/platform=macOS' \
     -derivedDataPath "${BUILD_DIR}" \
+    ${XCODE_EXTRA_ARGS[@]+"${XCODE_EXTRA_ARGS[@]}"} \
     ARCHS="${BUILD_ARCHS}" \
     ONLY_ACTIVE_ARCH=NO \
-    SWIFT_LTO=YES \
-    LLVM_LTO=YES \
+    SWIFT_LTO="${XCODE_LTO_FLAG}" \
+    LLVM_LTO="${XCODE_LTO_FLAG}" \
     SWIFT_OPTIMIZATION_LEVEL=-Osize \
     GCC_OPTIMIZATION_LEVEL=s \
     DEAD_CODE_STRIPPING=YES \
