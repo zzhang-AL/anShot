@@ -320,14 +320,12 @@ if gh release view "$TAG" >/dev/null 2>&1; then
     gh release delete "$TAG" --yes
 fi
 
-# 仅上传产物与校验和，跳过临时的 RELEASE_NOTES.md
-UPLOAD_FILES=()
+# 先创建 Release 再逐个 --clobber 上传，彻底免疫 GitHub 并发上传重试触发 HTTP 422 冲突。
+gh release create "${RELEASE_ARGS[@]}"
 for f in "${STAGE_DIR}"/*; do
     [[ "$(basename "$f")" == "RELEASE_NOTES.md" ]] && continue
-    UPLOAD_FILES+=("$f")
+    gh release upload "$TAG" "$f" --clobber
 done
-
-gh release create "${RELEASE_ARGS[@]}" "${UPLOAD_FILES[@]}"
 
 echo "── 5/5 发布完成！"
 echo "   Release：https://github.com/zzhang-AL/anShot/releases/tag/${TAG}"
