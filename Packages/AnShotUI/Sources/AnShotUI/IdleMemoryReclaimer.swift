@@ -102,17 +102,32 @@ final class IdleMemoryReclaimer {
         performReclaim()
     }
 
-    /// 真正执行 `malloc_zone_pressure_relief`。
+    /// 真正执行 `malloc_zone_pressure_relief`（覆盖默认 zone 与全部可回收子 zone，如 QuartzCore）。
     ///
-    /// 传 `nil` zone 表示作用于进程默认 zone 及其所有子 zone；
-    /// `goal = 0` 表示「能归还多少归还多少」。返回值是实际归还给系统的字节数，
+    /// `goal = 0` 表示「能归还多少归还多少」。返回值是累计归还给系统的字节数，
     /// 记录它便于单测与诊断确认调用确实到达了 libmalloc。
     @discardableResult
     func performReclaim() -> Int {
-        let reclaimed = malloc_zone_pressure_relief(nil, 0)
+        var totalReclaimed = malloc_zone_pressure_relief(nil, 0)
+        // 遍历本进程全部 malloc zone（含 QuartzCore 等高碎片子 zone）；
+        // 注意：task == mach_task_self_ 且 reader == nil 时系统返回内部缓冲区，不得对其 vm_deallocate。
+        var zonesPtr: UnsafeMutablePointer<vm_address_t>?
+        var zoneCount: UInt32 = 0
+        if malloc_get_all_zones(mach_task_self_, nil, &zonesPtr, &zoneCount) == KERN_SUCCESS,
+           let zonesPtr,
+           zoneCount > 0
+        {
+            for idx in 0..<Int(zoneCount) {
+                let rawAddress = zonesPtr[idx]
+                guard rawAddress != 0,
+                      let zone = UnsafeMutablePointer<malloc_zone_t>(bitPattern: UInt(rawAddress))
+                else { continue }
+                totalReclaimed += malloc_zone_pressure_relief(zone, 0)
+            }
+        }
         reclaimCount += 1
-        lastReclaimedBytes = reclaimed
+        lastReclaimedBytes = totalReclaimed
         lastReclaimAt = Date()
-        return reclaimed
+        return totalReclaimed
     }
 }

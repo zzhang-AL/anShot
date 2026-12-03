@@ -488,6 +488,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // 收紧进程默认 URLCache：菜单栏常驻应用无需 CFNetwork 磁盘 SQLite 缓存页与大内存响应缓存。
+        URLCache.shared = URLCache(memoryCapacity: 1 * 1024 * 1024, diskCapacity: 0, directory: nil)
+
         // 启动即应用用户持久化的全域外观（浅/深/跟随）、界面双语与统一通知偏好。
         AnShotTheme.apply(appearanceMode: settings.appearanceMode)
         AnShotLocalization.apply(settings.appLanguage)
@@ -671,12 +674,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     ownedCachedPaths: ownedCachedPaths
                 )
             }.value
-            guard hasOrphans, !Task.isCancelled else { return }
-            let removed = self.historyStore.pruneOrphanedFiles()
-            if removed > 0 {
-                logger.notice("启动后台历史孤儿文件清理完成：移除 \(removed, privacy: .public) 个文件")
-                self.refreshHistoryPanel()
+            if hasOrphans, !Task.isCancelled {
+                let removed = self.historyStore.pruneOrphanedFiles()
+                if removed > 0 {
+                    logger.notice("启动后台历史孤儿文件清理完成：移除 \(removed, privacy: .public) 个文件")
+                    self.refreshHistoryPanel()
+                }
             }
+            // 启动阶段解码历史/剪贴板索引、构建图标会产生一次性堆碎片，在后台维护后统一归还系统。
+            guard !Task.isCancelled else { return }
+            IdleMemoryReclaimer.shared.schedule(after: 1.5)
         }
     }
 
@@ -875,9 +882,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func statusItemButtonClicked(_ sender: NSStatusBarButton) {
-        if let existing = statusPopoverController, existing.isShown {
-            existing.dismiss(animated: true)
-            return
+        if let existing = statusPopoverController {
+            if existing.isShown {
+                existing.dismiss(animated: true)
+                return
+            }
+            if existing.hasPanel {
+                // 若正在 105ms 退场中途再次点击状态栏图标，立刻同步拆净旧窗口，绝不覆写导致僵尸窗残留。
+                existing.dismiss(animated: false)
+                statusPopoverController = nil
+                return
+            }
         }
         let popover = StatusBarMenuPopoverController()
         popover.onDismiss = { [weak self, weak popover] in

@@ -1894,7 +1894,7 @@ final class ShelfCollectionBarView: NSView {
         }
     }
 
-    private let scrollView = NSScrollView()
+    private let scrollView = ShelfHorizontalScrollView()
     private let stackView = NSStackView()
     private var chipViews: [ScopeChipView] = []
 
@@ -1902,6 +1902,7 @@ final class ShelfCollectionBarView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        scrollView.wantsLayer = true
         scrollView.drawsBackground = false
         scrollView.contentView.drawsBackground = false
         scrollView.hasHorizontalScroller = false
@@ -2654,89 +2655,1097 @@ final class ShelfDecorationView: NSView {
 
 // MARK: - 横向滚动区
 
-/// 只允许横向滚动的卡片滚动视图：把鼠标纵向滚轮映射成横向滚动。
+/// 弱引用桥接 `CADisplayLink`，用于 `ShelfHorizontalScrollView` 的 120Hz 物理惯性驱动。
+@MainActor
+private final class ShelfScrollDisplayLinkProxy: NSObject {
+    weak var owner: ShelfHorizontalScrollView?
+
+    init(owner: ShelfHorizontalScrollView) {
+        self.owner = owner
+    }
+
+    @available(macOS 14.0, *)
+    @objc func onDisplayLink(_ link: CADisplayLink) {
+        owner?.handleScrollDisplayLink(link)
+    }
+}
+
+/// 横向卡片/胶囊滚动视图：统一接管触控板双指滑动、120Hz 物理惯性滑行与鼠标滚轮平滑阻尼滚动。
+///
+/// 设计要点：
+/// 1. 不将横向事件回退给 `super.scrollWheel`，避免非激活 `NSPanel` 与纵向滚轮混用时撕裂 AppKit 手势状态机；
+/// 2. 采用横向优先智能主轴解析：已锁横轴防斜滑抽搐，且绝不因起手微小斜偏锁死纵轴吞掉横滑，无 phase 平滑鼠标永不锁轴；
+/// 3. 触控板离手后支持双保险惯性接力：系统原生 `momentumPhase` 正常时无缝透传，若缺失、提前 `.cancelled` 或高速断流，
+///    自动由 120Hz 指数惯性物理引擎无缝接棒滑完剩余距离；
+/// 4. 外接离散/高精度鼠标统一驱动 120Hz 柔顺追赶与动量滑行，空闲时彻底释放 `CADisplayLink` 与全部 Timer，保证 0 唤醒 0 CPU。
 final class ShelfHorizontalScrollView: NSScrollView {
+
+    private enum GestureAxis {
+        case horizontal
+        case vertical
+    }
+
+    private enum PhysicsMode {
+        case idle
+        /// 外接鼠标滚轮平滑目标追赶（丝滑插值 + 动量连滚）。
+        case smoothTarget(targetX: CGFloat)
+        /// 120Hz 指数阻尼惯性滑行（`pt/s`）。
+        case momentum(velocityX: CGFloat)
+    }
+
+    /// 普通外接鼠标离散滚轮（非精确像素事件）的单行像素步长。
+    static let discreteLineStep: CGFloat = 32
+
+    /// 指数惯性阻尼系数（略低于原生高摩擦，带来丝绸般悠长自然的滑行手感）。
+    private static let momentumDecayRate: CGFloat = 2.45
+    /// 外接鼠标目标追赶刚度（兼顾首帧跟手与柔润收尾，无生硬急停感）。
+    private static let smoothTargetStiffness: CGFloat = 9.2
+    /// 惯性最大初速度上限（`pt/s`），避免猛甩飞过头。
+    private static let maxMomentumVelocity: CGFloat = 5600
+    /// 判定系统原生惯性在高速中被异常掐断/断流的速度阈值（`pt/s`）。
+    private static let interruptedMomentumHandoffSpeed: CGFloat = 140
+    /// 高速离手后过早收到 `.ended` 的时间窗（小于 140ms 绝不可能是自然减速停稳，必为系统过早截断）。
+    private static let prematureMomentumEndWindow: CFTimeInterval = 0.14
+
+    /// 成功滚动偏移变化后的轻量回调。
+    var onDidScroll: (() -> Void)?
+    /// 滚动/惯性活跃状态变化回调（true = 正在滑动或惯性滑行，应冻结卡片 hover 避免抢镜与重绘）。
+    var onScrollActivityChanged: ((Bool) -> Void)?
+
+    /// 当前是否正在由代码内部推进滚动偏移（供外部跳过重复的 boundsDidChange 回调）。
+    private(set) var isApplyingInternalScroll = false
+
+    /// 当前是否处于活跃滚动或惯性滑行期（含停稳前短暂冷静期）。
+    private(set) var isActivelyScrolling = false {
+        didSet {
+            if oldValue != isActivelyScrolling {
+                onScrollActivityChanged?(isActivelyScrolling)
+            }
+        }
+    }
+
+    /// 测试开关：允许在 `window == nil` 的无头单测中强制启用物理惯性引擎进行逐帧断言。
+    var forcePhysicsInHeadlessForTesting = false
+
+    /// 测试观测：当前 120Hz 物理滚动驱动是否处于活跃态。
+    var isPhysicsAnimatingForTesting: Bool {
+        if case .idle = physicsMode { return false }
+        return true
+    }
+
+    private var lockedGestureAxis: GestureAxis?
+    private var gestureAccumulatedX: CGFloat = 0
+    private var gestureAccumulatedY: CGFloat = 0
+    private var lastScrollerFlashTimestamp: CFTimeInterval = 0
+
+    // 触控板离手速度追踪与系统惯性断流接力
+    private var velocitySamples: [(timestamp: CFTimeInterval, offsetDelta: CGFloat)] = []
+    private var systemMomentumSamples: [(timestamp: CFTimeInterval, offsetDelta: CGFloat)] = []
+    private var pendingReleaseVelocity: CGFloat = 0
+    private var lastReleaseTimestamp: CFTimeInterval = 0
+    private var lastMomentumDirection: CGFloat = 0
+    private var lastMomentumEndTimestamp: CFTimeInterval = 0
+    private var fallbackMomentumTimer: Timer?
+    private var momentumWatchdogTimer: Timer?
+    private var preciseWheelCoastTimer: Timer?
+    private var hoverResumeCooldownTimer: Timer?
+    private var receivingSystemMomentum = false
+
+    // 外接鼠标连滚加速与高精度无 phase 滚轮速度追踪
+    private var lastWheelTimestamp: CFTimeInterval = 0
+    private var lastWheelSign: CGFloat = 0
+    private var consecutiveWheelCount: Int = 0
+    private var preciseWheelSamples: [(timestamp: CFTimeInterval, offsetDelta: CGFloat)] = []
+
+    // 120Hz 物理驱动状态
+    private var physicsMode: PhysicsMode = .idle
+    private var physicsDisplayLinkObj: AnyObject?
+    private var physicsFallbackTimer: Timer?
+    private var lastPhysicsTimestamp: CFTimeInterval = 0
+
+    private var shouldRunAsyncPhysics: Bool {
+        window != nil || forcePhysicsInHeadlessForTesting
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopAllMomentumAndPhysics()
+        }
+    }
+
+    isolated deinit {
+        fallbackMomentumTimer?.invalidate()
+        momentumWatchdogTimer?.invalidate()
+        preciseWheelCoastTimer?.invalidate()
+        hoverResumeCooldownTimer?.invalidate()
+        physicsFallbackTimer?.invalidate()
+        if #available(macOS 14.0, *), let link = physicsDisplayLinkObj as? CADisplayLink {
+            link.invalidate()
+        }
+    }
+
+    /// 停止全部进行中的惯性与 120Hz 定时器（面板收起或重置内容时调用）。
+    func stopAllMomentumAndPhysics() {
+        fallbackMomentumTimer?.invalidate()
+        fallbackMomentumTimer = nil
+        momentumWatchdogTimer?.invalidate()
+        momentumWatchdogTimer = nil
+        preciseWheelCoastTimer?.invalidate()
+        preciseWheelCoastTimer = nil
+        hoverResumeCooldownTimer?.invalidate()
+        hoverResumeCooldownTimer = nil
+        receivingSystemMomentum = false
+        pendingReleaseVelocity = 0
+        lastReleaseTimestamp = 0
+        velocitySamples.removeAll(keepingCapacity: true)
+        systemMomentumSamples.removeAll(keepingCapacity: true)
+        preciseWheelSamples.removeAll(keepingCapacity: true)
+        lockedGestureAxis = nil
+        gestureAccumulatedX = 0
+        gestureAccumulatedY = 0
+        stopPhysicsDriver()
+        isActivelyScrolling = false
+    }
+
+    private func markScrollActivityPulse() {
+        isActivelyScrolling = true
+        hoverResumeCooldownTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.14, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hoverResumeCooldownTimer = nil
+                // 仅当系统原生惯性、看门狗、兜底定时器和自研 120Hz 物理引擎全部静止时，才恢复卡片 hover。
+                if !self.receivingSystemMomentum
+                    && self.fallbackMomentumTimer == nil
+                    && self.momentumWatchdogTimer == nil
+                    && self.preciseWheelCoastTimer == nil
+                    && !self.isPhysicsAnimatingForTesting
+                {
+                    self.isActivelyScrolling = false
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverResumeCooldownTimer = timer
+    }
+
     override func scrollWheel(with event: NSEvent) {
-        guard abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX),
-            let documentView
-        else {
-            super.scrollWheel(with: event)
+        guard let documentView else { return }
+        let maxX = max(0, documentView.frame.width - contentView.bounds.width)
+        guard maxX > 0 else { return }
+
+        let phase = event.phase
+        let momentum = event.momentumPhase
+        let isTrackpadGesture = !phase.isEmpty || !momentum.isEmpty
+
+        // 1. 外接鼠标滚轮（含普通离散滚轮，以及不带 phase/momentumPhase 的高刷/罗技平滑鼠标）：
+        //    统一进入 120Hz 平滑追赶 + 高精流惯性滑行，彻底消除生硬跳动与一滑就停感。
+        if !isTrackpadGesture {
+            let delta = resolvedHorizontalDelta(for: event)
+            guard abs(delta) > 0.001 else { return }
+            markScrollActivityPulse()
+            handleMouseWheelOffset(-delta, precise: event.hasPreciseScrollingDeltas, maxX: maxX)
             return
         }
-        let clip = contentView
-        let maxX = max(0, documentView.frame.width - clip.bounds.width)
+
+        // 2. 系统原生触控板惯性帧（momentumPhase）：
+        //    收到有效惯性位移时实时透传并追踪速度；若在非激活面板/卡片区被系统提前 .cancelled 或突然断流，
+        //    立即由 120Hz 物理惯性引擎无缝接棒滑完剩余惯性，彻底告别「一滑动就停止」！
+        if !momentum.isEmpty {
+            let delta = resolvedHorizontalDelta(for: event)
+            let now = CACurrentMediaTime()
+            if abs(delta) >= 0.4 {
+                fallbackMomentumTimer?.invalidate()
+                fallbackMomentumTimer = nil
+                receivingSystemMomentum = true
+                stopPhysicsDriver()
+                markScrollActivityPulse()
+
+                let offsetDelta = -delta
+                recordSample(offsetDelta: offsetDelta, now: now, into: &systemMomentumSamples)
+                let moved = applyScrollOffsetDelta(offsetDelta, revealScroller: true)
+                if moved && shouldRunAsyncPhysics && !momentum.contains(.ended) && !momentum.contains(.cancelled) {
+                    scheduleSystemMomentumWatchdog()
+                }
+            }
+
+            if momentum.contains(.ended) || momentum.contains(.cancelled) {
+                momentumWatchdogTimer?.invalidate()
+                momentumWatchdogTimer = nil
+                let wasCancelled = momentum.contains(.cancelled)
+                let wasReceiving = receivingSystemMomentum
+                receivingSystemMomentum = false
+
+                let handoffVelocity = resolveInterruptedMomentumVelocity(
+                    now: now,
+                    wasCancelled: wasCancelled,
+                    wasReceivingSystemFrames: wasReceiving,
+                    maxX: maxX
+                )
+                velocitySamples.removeAll(keepingCapacity: true)
+                systemMomentumSamples.removeAll(keepingCapacity: true)
+                pendingReleaseVelocity = 0
+
+                if shouldRunAsyncPhysics, let handoffVelocity {
+                    fallbackMomentumTimer?.invalidate()
+                    fallbackMomentumTimer = nil
+                    markScrollActivityPulse()
+                    startMomentumPhysics(initialVelocity: handoffVelocity)
+                } else {
+                    markScrollActivityPulse()
+                }
+            }
+            return
+        }
+
+        // 3. 触控板手指直接接触阶段（phase）：
+        //    注意：绝不在 .mayBegin（手指虚搭触控板边缘）时刹停上一段惯性；仅真正开始新一轮滚动 (.began) 或产生真实位移时才打断。
+        if phase.contains(.began) {
+            fallbackMomentumTimer?.invalidate()
+            fallbackMomentumTimer = nil
+            momentumWatchdogTimer?.invalidate()
+            momentumWatchdogTimer = nil
+            preciseWheelCoastTimer?.invalidate()
+            preciseWheelCoastTimer = nil
+            receivingSystemMomentum = false
+            pendingReleaseVelocity = 0
+            velocitySamples.removeAll(keepingCapacity: true)
+            systemMomentumSamples.removeAll(keepingCapacity: true)
+            stopPhysicsDriver()
+        }
+
+        let delta = resolvedHorizontalDelta(for: event)
+        let now = CACurrentMediaTime()
+
+        if abs(delta) > 0.001 {
+            if isPhysicsAnimatingForTesting || fallbackMomentumTimer != nil || momentumWatchdogTimer != nil {
+                fallbackMomentumTimer?.invalidate()
+                fallbackMomentumTimer = nil
+                momentumWatchdogTimer?.invalidate()
+                momentumWatchdogTimer = nil
+                stopPhysicsDriver()
+            }
+            markScrollActivityPulse()
+            let offsetDelta = -delta
+            recordSample(offsetDelta: offsetDelta, now: now, into: &velocitySamples)
+            _ = applyScrollOffsetDelta(offsetDelta, revealScroller: true)
+        }
+
+        if phase.contains(.cancelled) {
+            velocitySamples.removeAll(keepingCapacity: true)
+            pendingReleaseVelocity = 0
+            return
+        }
+
+        if phase.contains(.ended) {
+            var releaseVelocity = computeVelocity(from: velocitySamples, now: now, maxIdleGap: 0.115)
+            velocitySamples.removeAll(keepingCapacity: true)
+            guard abs(releaseVelocity) >= 24 else {
+                pendingReleaseVelocity = 0
+                return
+            }
+
+            // 连续快速同向扫动平滑增益（轻松翻越几十张卡片），单次轻滑保持 1:1 精准手感。
+            let direction: CGFloat = releaseVelocity >= 0 ? 1 : -1
+            if direction == lastMomentumDirection, now - lastMomentumEndTimestamp < 0.35 {
+                releaseVelocity = min(
+                    max(releaseVelocity * 1.28, -Self.maxMomentumVelocity),
+                    Self.maxMomentumVelocity
+                )
+            }
+            lastMomentumDirection = direction
+            lastMomentumEndTimestamp = now
+            lastReleaseTimestamp = now
+            pendingReleaseVelocity = releaseVelocity
+
+            markScrollActivityPulse()
+            // 若 16ms 内系统下发真实有效位移的 momentumPhase，则先由系统透传并配断流看门狗；
+            // 若系统未下发则自动启动 120Hz 苹果同款指数惯性滑行！
+            if window == nil && forcePhysicsInHeadlessForTesting {
+                startMomentumPhysics(initialVelocity: releaseVelocity)
+            } else if shouldRunAsyncPhysics {
+                scheduleFallbackMomentum(velocity: releaseVelocity)
+            }
+        }
+    }
+
+    /// 供键盘翻页或测试直接驱动横向偏移（`offsetDelta > 0` 向右查看后续内容）。
+    @discardableResult
+    func scrollHorizontally(by offsetDelta: CGFloat, revealScroller: Bool = false) -> Bool {
+        stopAllMomentumAndPhysics()
+        return applyScrollOffsetDelta(offsetDelta, revealScroller: revealScroller)
+    }
+
+    /// 供单元测试确定性推进 120Hz 物理步长。
+    func stepScrollPhysicsForTesting(dt: CGFloat) {
+        advancePhysics(dt: dt)
+    }
+
+    /// 将触控板连续像素事件与外接鼠标离散滚轮事件统一解析为横向滚动增量（正值向左回滚，负值向右前进）。
+    func resolvedHorizontalDelta(for event: NSEvent) -> CGFloat {
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+
+        // 1. 离散外接鼠标滚轮（hasPreciseScrollingDeltas == false）：单位为「行」，需乘以步长避免每格只动 1~3px。
+        guard event.hasPreciseScrollingDeltas else {
+            lockedGestureAxis = nil
+            gestureAccumulatedX = 0
+            gestureAccumulatedY = 0
+            let primary = abs(dx) >= abs(dy) ? dx : dy
+            return primary * Self.discreteLineStep
+        }
+
+        let phase = event.phase
+        let momentum = event.momentumPhase
+
+        // 2. 无 phase/momentumPhase 的高精度鼠标或第三方平滑驱动（如罗技 MX 横滚轮 / Mos）：
+        //    绝不持久化锁轴（否则历史纵滑会永久锁死后续横滑！），每帧横向优先取主分量。
+        if phase.isEmpty && momentum.isEmpty {
+            lockedGestureAxis = nil
+            gestureAccumulatedX = 0
+            gestureAccumulatedY = 0
+            if abs(dx) >= abs(dy) * 0.45 && abs(dx) > 0.001 {
+                return dx
+            }
+            return dy
+        }
+
+        // 3. 触控板 / Magic Mouse 精确手势流：横向优先锁轴，斜滑不抽搐，且绝不因起手微小斜偏锁死纵轴吞掉横向滑动！
+        if phase.contains(.mayBegin) || phase.contains(.began) {
+            lockedGestureAxis = nil
+            gestureAccumulatedX = 0
+            gestureAccumulatedY = 0
+        }
+
+        defer {
+            if phase.contains(.cancelled)
+                || momentum.contains(.ended)
+                || momentum.contains(.cancelled)
+            {
+                lockedGestureAxis = nil
+                gestureAccumulatedX = 0
+                gestureAccumulatedY = 0
+            }
+        }
+
+        if lockedGestureAxis == nil {
+            gestureAccumulatedX += abs(dx)
+            gestureAccumulatedY += abs(dy)
+            if max(gestureAccumulatedX, gestureAccumulatedY) >= 4.0 {
+                // 横向优先倾斜保护：只要横向分量达到纵向的 75% 即判定为横向滚动，避免斜滑起手误锁纵轴。
+                lockedGestureAxis = (gestureAccumulatedX >= gestureAccumulatedY * 0.75) ? .horizontal : .vertical
+            }
+        } else if lockedGestureAxis == .vertical && abs(dx) > max(3.5, abs(dy) * 1.5) {
+            // 若起手误锁了纵轴，但用户随后明确转向左右横滑，立刻切回横轴消费 dx，杜绝「滑不动/一滑就停」。
+            lockedGestureAxis = .horizontal
+        }
+
+        switch lockedGestureAxis {
+        case .horizontal:
+            return dx
+        case .vertical:
+            return dy
+        case nil:
+            return (abs(dx) >= abs(dy) * 0.65 && abs(dx) > 0.001) ? dx : dy
+        }
+    }
+
+    // MARK: - 120Hz 物理惯性与平滑滚动引擎
+
+    private func handleMouseWheelOffset(_ rawOffsetDelta: CGFloat, precise: Bool, maxX: CGFloat) {
+        // 无窗口单元测试（未开启物理测试模式）保持同步立即到位，保证确定性断言。
+        if !shouldRunAsyncPhysics {
+            _ = applyScrollOffsetDelta(rawOffsetDelta, revealScroller: true)
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let sign: CGFloat = rawOffsetDelta >= 0 ? 1 : -1
+        if now - lastWheelTimestamp < 0.24, sign == lastWheelSign {
+            consecutiveWheelCount = min(consecutiveWheelCount + 1, 8)
+        } else {
+            consecutiveWheelCount = 0
+            preciseWheelSamples.removeAll(keepingCapacity: true)
+        }
+        lastWheelTimestamp = now
+        lastWheelSign = sign
+
+        // 连续快速同向滚轮平滑增益（最高 2.6x），轻松横跨几十张卡片；单格滚动保持精准步幅。
+        let accel: CGFloat = precise ? 1.45 : (1.0 + CGFloat(consecutiveWheelCount) * 0.20)
+        let scaledDelta = rawOffsetDelta * accel
+
+        let baseX: CGFloat
+        if case .smoothTarget(let existingTarget) = physicsMode {
+            // 若反向滚动，以当前实际位置为基准立刻掉头，手感干脆不拖尾。
+            let currentX = contentView.bounds.origin.x
+            let existingDir = existingTarget - currentX
+            if existingDir * scaledDelta < 0 {
+                baseX = currentX
+            } else {
+                baseX = existingTarget
+            }
+        } else {
+            baseX = contentView.bounds.origin.x
+        }
+
+        let nextTarget = min(max(0, baseX + scaledDelta), maxX)
+        if abs(nextTarget - contentView.bounds.origin.x) < 0.25 {
+            preciseWheelCoastTimer?.invalidate()
+            preciseWheelCoastTimer = nil
+            stopPhysicsDriver()
+            return
+        }
+
+        physicsMode = .smoothTarget(targetX: nextTarget)
+        if hasHorizontalScroller {
+            flashOverlayScrollerIfIdle()
+        }
+        startPhysicsDriver()
+
+        // 高精度无 phase 鼠标（如罗技横滚轮 / 平滑滚轮驱动）：追踪速度，停拨后丝滑续出自然惯性尾韵。
+        if precise {
+            recordSample(offsetDelta: scaledDelta, now: now, into: &preciseWheelSamples)
+            schedulePreciseWheelCoastHandoff()
+        }
+    }
+
+    private func schedulePreciseWheelCoastHandoff() {
+        preciseWheelCoastTimer?.invalidate()
+        guard window != nil else { return }
+        let timer = Timer(timeInterval: 0.036, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.preciseWheelCoastTimer = nil
+                let now = CACurrentMediaTime()
+                let velocity = self.computeVelocity(from: self.preciseWheelSamples, now: now, maxIdleGap: 0.09)
+                self.preciseWheelSamples.removeAll(keepingCapacity: true)
+                guard abs(velocity) >= 180 else { return }
+                self.markScrollActivityPulse()
+                self.startMomentumPhysics(initialVelocity: velocity * 0.85)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        preciseWheelCoastTimer = timer
+    }
+
+    private func recordSample(
+        offsetDelta: CGFloat,
+        now: CFTimeInterval,
+        into buffer: inout [(timestamp: CFTimeInterval, offsetDelta: CGFloat)]
+    ) {
+        buffer.append((timestamp: now, offsetDelta: offsetDelta))
+        let cutoff = now - 0.12
+        if buffer.count > 18 {
+            buffer.removeAll { $0.timestamp < cutoff }
+        }
+    }
+
+    private func computeVelocity(
+        from samples: [(timestamp: CFTimeInterval, offsetDelta: CGFloat)],
+        now: CFTimeInterval,
+        maxIdleGap: CFTimeInterval
+    ) -> CGFloat {
+        let cutoff = now - 0.12
+        let recent = samples.filter { $0.timestamp >= cutoff }
+        guard !recent.isEmpty else { return 0 }
+        // 若离手前最后一次有效移动已停顿超过阈值，视为用户刻意刹停，不再触发惯性。
+        if let last = recent.last, now - last.timestamp > maxIdleGap {
+            return 0
+        }
+        let totalDelta = recent.reduce(CGFloat(0)) { $0 + $1.offsetDelta }
+        let span: CFTimeInterval
+        if recent.count >= 2, let first = recent.first, let last = recent.last {
+            span = max(0.012, last.timestamp - first.timestamp)
+        } else {
+            span = 0.016
+        }
+        let avgVelocity = totalDelta / CGFloat(span)
+        // 兼容离手最后一帧手指轻微减速导致的瞬时衰减：取窗口均速与近三帧尾速中更具代表性的方向速度。
+        let tail = recent.suffix(3)
+        let tailDelta = tail.reduce(CGFloat(0)) { $0 + $1.offsetDelta }
+        let tailSpan: CFTimeInterval =
+            tail.count >= 2
+            ? max(0.010, (tail.last!.timestamp - tail.first!.timestamp))
+            : 0.016
+        let tailVelocity = tailDelta / CGFloat(tailSpan)
+        let chosen: CGFloat = (avgVelocity * tailVelocity > 0 && abs(tailVelocity) > abs(avgVelocity))
+            ? (avgVelocity * 0.45 + tailVelocity * 0.55)
+            : avgVelocity
+        return min(max(chosen, -Self.maxMomentumVelocity), Self.maxMomentumVelocity)
+    }
+
+    /// 判定系统 `momentumPhase` 是否在高速滑行中被异常取消或过早截断，并返回接力初速度。
+    private func resolveInterruptedMomentumVelocity(
+        now: CFTimeInterval,
+        wasCancelled: Bool,
+        wasReceivingSystemFrames: Bool,
+        maxX: CGFloat
+    ) -> CGFloat? {
+        let currentX = contentView.bounds.origin.x
+        let measuredSystemVel = computeVelocity(from: systemMomentumSamples, now: now, maxIdleGap: 0.09)
+        let isPrematureEnd = lastReleaseTimestamp > 0 && (now - lastReleaseTimestamp) < Self.prematureMomentumEndWindow
+
+        let candidate: CGFloat
+        if abs(measuredSystemVel) >= Self.interruptedMomentumHandoffSpeed {
+            candidate = measuredSystemVel
+        } else if (wasCancelled || isPrematureEnd),
+                  abs(pendingReleaseVelocity) >= Self.interruptedMomentumHandoffSpeed
+        {
+            // 系统只发了 0~1 帧便提前结束/取消：沿用离手速度接力（微幅衰减模拟已走过的首帧）。
+            candidate = pendingReleaseVelocity * (wasReceivingSystemFrames ? 0.85 : 1.0)
+        } else {
+            return nil
+        }
+
+        // 已抵左右边界时自然停泊，不再多余续滑。
+        if (currentX <= 0.5 && candidate < 0) || (currentX >= maxX - 0.5 && candidate > 0) {
+            return nil
+        }
+        return candidate
+    }
+
+    /// 系统原生 `momentumPhase` 断流看门狗：若 32ms 内未再收到后续惯性帧而瞬时速度仍高，由 120Hz 引擎无缝接棒。
+    private func scheduleSystemMomentumWatchdog() {
+        momentumWatchdogTimer?.invalidate()
+        guard window != nil else { return }
+        let timer = Timer(timeInterval: 0.032, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.momentumWatchdogTimer = nil
+                guard self.receivingSystemMomentum, let documentView = self.documentView else { return }
+                let maxX = max(0, documentView.frame.width - self.contentView.bounds.width)
+                let now = CACurrentMediaTime()
+                let handoff = self.resolveInterruptedMomentumVelocity(
+                    now: now,
+                    wasCancelled: true,
+                    wasReceivingSystemFrames: true,
+                    maxX: maxX
+                )
+                self.receivingSystemMomentum = false
+                self.systemMomentumSamples.removeAll(keepingCapacity: true)
+                self.pendingReleaseVelocity = 0
+                if let handoff {
+                    self.markScrollActivityPulse()
+                    self.startMomentumPhysics(initialVelocity: handoff)
+                } else {
+                    self.markScrollActivityPulse()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        momentumWatchdogTimer = timer
+    }
+
+    private func scheduleFallbackMomentum(velocity: CGFloat) {
+        fallbackMomentumTimer?.invalidate()
+        let clamped = min(max(velocity, -Self.maxMomentumVelocity), Self.maxMomentumVelocity)
+        let timer = Timer(timeInterval: 0.016, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.fallbackMomentumTimer = nil
+                guard !self.receivingSystemMomentum else { return }
+                self.pendingReleaseVelocity = 0
+                self.startMomentumPhysics(initialVelocity: clamped)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackMomentumTimer = timer
+    }
+
+    private func startMomentumPhysics(initialVelocity: CGFloat) {
+        let clamped = min(max(initialVelocity, -Self.maxMomentumVelocity), Self.maxMomentumVelocity)
+        guard abs(clamped) >= 24 else {
+            stopPhysicsDriver()
+            return
+        }
+        physicsMode = .momentum(velocityX: clamped)
+        startPhysicsDriver()
+    }
+
+    private func startPhysicsDriver() {
+        lastPhysicsTimestamp = CACurrentMediaTime()
+        if window == nil {
+            // 无窗口单测由 `stepScrollPhysicsForTesting(dt:)` 同步推进，不创建常驻定时器。
+            return
+        }
+
+        if #available(macOS 14.0, *) {
+            if physicsDisplayLinkObj == nil {
+                let proxy = ShelfScrollDisplayLinkProxy(owner: self)
+                let link = displayLink(
+                    target: proxy,
+                    selector: #selector(ShelfScrollDisplayLinkProxy.onDisplayLink(_:))
+                )
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+                link.add(to: .main, forMode: .common)
+                physicsDisplayLinkObj = link
+            }
+            return
+        }
+
+        if physicsFallbackTimer == nil {
+            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stepPhysicsFrame(timestamp: CACurrentMediaTime())
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            physicsFallbackTimer = timer
+        }
+    }
+
+    private func stopPhysicsDriver() {
+        physicsMode = .idle
+        if #available(macOS 14.0, *), let link = physicsDisplayLinkObj as? CADisplayLink {
+            link.invalidate()
+        }
+        physicsDisplayLinkObj = nil
+        physicsFallbackTimer?.invalidate()
+        physicsFallbackTimer = nil
+        if isActivelyScrolling
+            && !receivingSystemMomentum
+            && fallbackMomentumTimer == nil
+            && momentumWatchdogTimer == nil
+            && preciseWheelCoastTimer == nil
+        {
+            markScrollActivityPulse()
+        }
+    }
+
+    @available(macOS 14.0, *)
+    fileprivate func handleScrollDisplayLink(_ link: CADisplayLink) {
+        stepPhysicsFrame(timestamp: link.timestamp)
+    }
+
+    private func stepPhysicsFrame(timestamp: CFTimeInterval) {
+        if case .idle = physicsMode {
+            stopPhysicsDriver()
+            return
+        }
+        let rawDt: CGFloat
+        if lastPhysicsTimestamp > 0, timestamp > lastPhysicsTimestamp {
+            rawDt = CGFloat(timestamp - lastPhysicsTimestamp)
+        } else {
+            rawDt = 1.0 / 120.0
+        }
+        lastPhysicsTimestamp = timestamp
+        let dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 30.0)
+        advancePhysics(dt: dt)
+    }
+
+    private func advancePhysics(dt: CGFloat) {
+        guard let documentView else {
+            stopPhysicsDriver()
+            return
+        }
+        let maxX = max(0, documentView.frame.width - contentView.bounds.width)
         guard maxX > 0 else {
-            super.scrollWheel(with: event)
+            stopPhysicsDriver()
             return
         }
-        var origin = clip.bounds.origin
-        origin.x = min(max(0, origin.x - event.scrollingDeltaY), maxX)
-        clip.scroll(to: origin)
+
+        switch physicsMode {
+        case .idle:
+            stopPhysicsDriver()
+
+        case .smoothTarget(let targetX):
+            let clampedTarget = min(max(0, targetX), maxX)
+            let currentX = contentView.bounds.origin.x
+            let remaining = clampedTarget - currentX
+            if abs(remaining) <= 0.35 {
+                _ = applyScrollToAbsoluteX(clampedTarget, maxX: maxX, revealScroller: false)
+                stopPhysicsDriver()
+                return
+            }
+            let factor = 1 - exp(-Self.smoothTargetStiffness * dt)
+            let nextX = currentX + remaining * factor
+            _ = applyScrollToAbsoluteX(nextX, maxX: maxX, revealScroller: false)
+
+        case .momentum(let velocityX):
+            let decay = exp(-Self.momentumDecayRate * dt)
+            // 指数衰减速度的精确积分位移，比离散欧拉法在任意帧率（60/120Hz）下都保持恒定滑行距离。
+            let deltaX = velocityX * (1 - decay) / Self.momentumDecayRate
+            let nextVelocity = velocityX * decay
+
+            let currentX = contentView.bounds.origin.x
+            let unclampedNextX = currentX + deltaX
+            let clampedNextX = min(max(0, unclampedNextX), maxX)
+            let hitBoundary = (clampedNextX <= 0.001 && velocityX < 0)
+                || (clampedNextX >= maxX - 0.001 && velocityX > 0)
+
+            _ = applyScrollToAbsoluteX(clampedNextX, maxX: maxX, revealScroller: false)
+
+            if hitBoundary || abs(nextVelocity) < 14 {
+                stopPhysicsDriver()
+            } else {
+                physicsMode = .momentum(velocityX: nextVelocity)
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyScrollOffsetDelta(_ offsetDelta: CGFloat, revealScroller: Bool) -> Bool {
+        guard let documentView else { return false }
+        let maxX = max(0, documentView.frame.width - contentView.bounds.width)
+        guard maxX > 0 else { return false }
+        let targetX = min(max(0, contentView.bounds.origin.x + offsetDelta), maxX)
+        return applyScrollToAbsoluteX(targetX, maxX: maxX, revealScroller: revealScroller)
+    }
+
+    @discardableResult
+    private func applyScrollToAbsoluteX(_ targetX: CGFloat, maxX: CGFloat, revealScroller: Bool) -> Bool {
+        let clip = contentView
+        let clamped = min(max(0, targetX), maxX)
+        guard abs(clamped - clip.bounds.origin.x) > 0.001 else { return false }
+
+        isApplyingInternalScroll = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clip.setBoundsOrigin(NSPoint(x: clamped, y: 0))
         reflectScrolledClipView(clip)
+        CATransaction.commit()
+        isApplyingInternalScroll = false
+
+        if revealScroller && hasHorizontalScroller {
+            flashOverlayScrollerIfIdle()
+        }
+        onDidScroll?()
+        return true
+    }
+
+    /// 仅在静止超过 1.2 秒后的新一次滚动起手时轻闪一次 overlay 滚动条，避免 120Hz 滚动帧内反复重排抢帧。
+    private func flashOverlayScrollerIfIdle() {
+        let now = CACurrentMediaTime()
+        guard now - lastScrollerFlashTimestamp >= 1.2 else { return }
+        lastScrollerFlashTimestamp = now
+        flashScrollers()
     }
 }
 
 // MARK: - 卡片容器
 
-/// 横向卡片容器（帧布局；卡片尺寸固定，不需要 Auto Layout 的开销）。
+/// 横向虚拟化卡片容器：支持按需懒建卡片视图，仅在内存与视图树中保留可见视口及左右缓冲区的少量卡片（<= 10 张），
+/// 彻底消除百卡滚动全量重绘与数百张离屏 NSView/CALayer 内存驻留。
 final class ShelfCardsContainerView: NSView {
 
+    /// 预建卡片列表（仅测试直接注入 `setCards(_:)` 时使用；生产数据驱动路径保持为空以实现 O(可见数) 内存）。
     private(set) var cardViews: [ShelfCardView] = []
+    private(set) var mountedIndexRange: Range<Int> = 0..<0
+
+    // 生产数据驱动虚拟化数据源与按需挂载表
+    private var virtualItems: [ShelfClipboardItem] = []
+    private var virtualTheme: TopDockShelfTheme = .liquidGlass
+    private weak var virtualController: TopDockShelfController?
+    private var virtualRotationProvider: ((Int) -> CGFloat)?
+    private var mountedVirtualCards: [Int: ShelfCardView] = [:]
+
+    /// 当前数据总数（兼容预建模式与按需虚拟化模式）。
+    var totalCardCount: Int {
+        cardViews.isEmpty ? virtualItems.count : cardViews.count
+    }
+
+    /// 测试/诊断观测：当前内存与视图树中实际存活的卡片视图数量。
+    var liveCardViewCountForTesting: Int {
+        cardViews.isEmpty ? mountedVirtualCards.count : cardViews.count
+    }
 
     var topInset: CGFloat = 6 {
-        didSet { needsLayout = true }
+        didSet {
+            guard oldValue != topInset else { return }
+            for index in mountedIndexRange {
+                mountedCard(at: index)?.frame = frameForCard(at: index)
+            }
+        }
     }
     var sideInset: CGFloat = 14
     var spacing: CGFloat = 10
 
     override var isFlipped: Bool { true }
 
-    func setCards(_ cards: [ShelfCardView]) {
-        for card in cardViews {
-            card.removeFromSuperview()
-        }
-        cardViews = cards
-        for card in cards {
-            addSubview(card)
-        }
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("不支持从 nib 构造")
+    }
+
+    /// 生产入口：仅保存轻量数据数组，按需在 `syncVisibleCards` 中懒建可见缓冲区卡片，滑出即销毁释放。
+    func setItems(
+        _ items: [ShelfClipboardItem],
+        theme: TopDockShelfTheme,
+        controller: TopDockShelfController?,
+        rotationProvider: @escaping (Int) -> CGFloat
+    ) {
+        unmountAllMountedCards()
+        cardViews.removeAll(keepingCapacity: false)
+        virtualItems = items
+        virtualTheme = theme
+        virtualController = controller
+        virtualRotationProvider = rotationProvider
+        mountedIndexRange = 0..<0
         needsLayout = true
+    }
+
+    /// 测试兼容入口：直接注入预建卡片数组并沿用相同视口虚拟化挂载逻辑。
+    func setCards(_ cards: [ShelfCardView]) {
+        unmountAllMountedCards()
+        virtualItems.removeAll(keepingCapacity: false)
+        virtualRotationProvider = nil
+        virtualController = nil
+        mountedIndexRange = 0..<0
+        cardViews = cards
+        needsLayout = true
+    }
+
+    /// 彻底卸载全部已挂载卡片并释放离屏纹理与视图引用。
+    func releaseAllMountedCards() {
+        unmountAllMountedCards()
+        mountedIndexRange = 0..<0
+    }
+
+    private func unmountAllMountedCards() {
+        activeHoveredCard = nil
+        if !mountedVirtualCards.isEmpty {
+            for card in mountedVirtualCards.values {
+                card.layer?.transform = CATransform3DIdentity
+                card.layer?.opacity = 1
+                card.removeFromSuperview()
+                card.releaseCachedSurface()
+            }
+            mountedVirtualCards.removeAll(keepingCapacity: false)
+        }
+        for index in mountedIndexRange where index < cardViews.count {
+            let card = cardViews[index]
+            card.layer?.transform = CATransform3DIdentity
+            card.layer?.opacity = 1
+            card.removeFromSuperview()
+            card.releaseCachedSurface()
+        }
+    }
+
+    private func mountedCard(at index: Int) -> ShelfCardView? {
+        if !cardViews.isEmpty {
+            return index < cardViews.count ? cardViews[index] : nil
+        }
+        return mountedVirtualCards[index]
+    }
+
+    private func ensureCard(at index: Int) -> ShelfCardView? {
+        if !cardViews.isEmpty {
+            return index < cardViews.count ? cardViews[index] : nil
+        }
+        if let existing = mountedVirtualCards[index] {
+            return existing
+        }
+        guard index >= 0 && index < virtualItems.count else { return nil }
+        let card = ShelfCardView(
+            item: virtualItems[index],
+            theme: virtualTheme,
+            rotationDegrees: virtualRotationProvider?(index) ?? 0,
+            controller: virtualController
+        )
+        mountedVirtualCards[index] = card
+        return card
     }
 
     private weak var activeHoveredCard: ShelfCardView?
 
-    /// 互斥悬停协调：保证同一时刻最多只有一张卡片处于悬停态，彻底杜绝非激活浮层下漏发 mouseExited 导致多卡同时高亮。
+    /// 滚动或惯性滑行期间冻结卡片悬停高亮，防止指针下方呼啸而过的卡片反复触发 hover 动画抢帧与刹停错觉。
+    var isHoverSuspendedForScrolling = false {
+        didSet {
+            if isHoverSuspendedForScrolling {
+                clearActiveHoverIfNeeded()
+            }
+        }
+    }
+
+    /// 互斥悬停协调：仅在已挂载的可见卡片中重置旧悬停态，保证 O(1) 级别开销。
     func setActiveHoveredCard(_ active: ShelfCardView?) {
+        guard !isHoverSuspendedForScrolling else {
+            clearActiveHoverIfNeeded()
+            return
+        }
+        if let previous = activeHoveredCard, previous !== active {
+            previous.resetHoverState()
+        }
         activeHoveredCard = active
-        for card in cardViews where card !== active {
+        for index in mountedIndexRange {
+            guard let card = mountedCard(at: index), card !== active else { continue }
             card.resetHoverState()
         }
     }
 
-    /// 清空全部卡片悬停态（鼠标离开面板或面板收起时调用）。
+    /// 滚动过程中 O(1) 瞬时清除当前悬停高亮（跳过 60Hz 过渡光栅化，避免滚动起手期与 120Hz 动画抢帧）。
+    func clearActiveHoverIfNeeded() {
+        guard let active = activeHoveredCard else { return }
+        activeHoveredCard = nil
+        active.resetHoverState(animated: false)
+    }
+
+    /// 清空全部已挂载卡片悬停态（鼠标离开面板或面板收起时调用）。
     func clearAllHoverStates() {
         activeHoveredCard = nil
-        for card in cardViews {
-            card.resetHoverState()
+        for index in mountedIndexRange {
+            mountedCard(at: index)?.resetHoverState()
+        }
+    }
+
+    /// 刷新已挂载卡片外观缓存（深浅色切换时调用）。
+    func invalidateAllCardVisuals() {
+        if !cardViews.isEmpty {
+            for card in cardViews {
+                card.invalidateCardVisual()
+            }
+        } else {
+            for card in mountedVirtualCards.values {
+                card.invalidateCardVisual()
+            }
+        }
+    }
+
+    /// 展开/收起期间对当前可见卡片施加纯 GPU 中心向外微涟漪编排（零 CPU 重绘，落定后自动复原）。
+    func applyRevealChoreography(progress: CGFloat, isExpanding: Bool, viewportCenterX: CGFloat) {
+        let clampedProgress = max(0, min(1, progress))
+        let stride = ShelfCardView.viewSize.width + spacing
+
+        for index in mountedIndexRange {
+            guard let card = mountedCard(at: index), let cardLayer = card.layer else { continue }
+
+            // 按与物理刘海中轴的距离做对称微错峰（中心卡先行，向外每格仅错开 0.042 进度，总延迟 < 70ms）。
+            let distanceInCards = abs(card.frame.midX - viewportCenterX) / max(1, stride)
+            let stagger = min(0.18, distanceInCards * 0.042)
+
+            let localT: CGFloat
+            if isExpanding {
+                let span = max(0.18, 1.0 - stagger)
+                localT = max(0, min(1, (clampedProgress - stagger) / span))
+            } else {
+                // 收起时外侧卡片略微先向内收束，再由中心归入刘海，形成自然的回吸聚合感。
+                let reverseDelay = min(0.10, max(0, 0.10 - distanceInCards * 0.025))
+                let span = max(0.20, 1.0 - reverseDelay)
+                localT = max(0, min(1, (clampedProgress - reverseDelay) / span))
+            }
+
+            // 苹果原生级三次缓出曲线：起手柔和、落定丝绸般停泊，绝无生硬跳变。
+            let inv = 1 - localT
+            let eased = 1 - inv * inv * inv
+            let scale: CGFloat = isExpanding
+                ? (0.955 + 0.045 * eased)
+                : (0.968 + 0.032 * eased)
+            let translateY: CGFloat = isExpanding
+                ? (-12.0 * (1 - eased))
+                : (-9.0 * (1 - eased))
+
+            // 围绕卡片自身几何中心缩放（保留 AppKit 默认 anchorPoint=(0,0) 不影响 frame 命中与布局）。
+            let cx = card.bounds.midX
+            let cy = card.bounds.midY
+            var transform = CATransform3DIdentity
+            transform = CATransform3DTranslate(transform, cx * (1 - scale), cy * (1 - scale) + translateY, 0)
+            transform = CATransform3DScale(transform, scale, scale, 1)
+
+            cardLayer.transform = transform
+            cardLayer.opacity = Float(eased)
+        }
+    }
+
+    /// 动画落定或中断复位时彻底清零全部卡片的 GPU 临时变换，确保滚动、悬停与拖拽零残留。
+    func resetRevealChoreography() {
+        for index in mountedIndexRange {
+            guard let card = mountedCard(at: index) else { continue }
+            card.layer?.transform = CATransform3DIdentity
+            card.layer?.opacity = 1
         }
     }
 
     func requiredWidth() -> CGFloat {
-        guard !cardViews.isEmpty else { return 0 }
-        let count = CGFloat(cardViews.count)
+        let total = totalCardCount
+        guard total > 0 else { return 0 }
+        let count = CGFloat(total)
         return sideInset * 2 + count * ShelfCardView.viewSize.width + (count - 1) * spacing
+    }
+
+    func frameForCard(at index: Int) -> NSRect {
+        let stride = ShelfCardView.viewSize.width + spacing
+        return NSRect(
+            x: sideInset + CGFloat(index) * stride,
+            y: topInset,
+            width: ShelfCardView.viewSize.width,
+            height: ShelfCardView.viewSize.height
+        )
+    }
+
+    /// 按当前可见区域做 O(可见数) 虚拟化挂载与卸载，并对缓冲卡片预热异步缩略图解码。
+    func syncVisibleCards(for visibleRect: NSRect, bufferCount: Int = 2) {
+        let total = totalCardCount
+        guard total > 0 else {
+            unmountAllMountedCards()
+            mountedIndexRange = 0..<0
+            return
+        }
+
+        let targetRange: Range<Int>
+        if visibleRect.width <= 1 {
+            targetRange = 0..<min(total, 8)
+        } else {
+            let stride = ShelfCardView.viewSize.width + spacing
+            let minX = max(0, visibleRect.minX - sideInset)
+            let maxX = max(0, visibleRect.maxX - sideInset)
+            let rawStart = Int(floor(minX / stride)) - bufferCount
+            let rawEnd = Int(ceil(maxX / stride)) + bufferCount
+            let lower = max(0, min(total, rawStart))
+            let upper = max(lower, min(total, rawEnd))
+            targetRange = lower..<upper
+        }
+
+        if targetRange == mountedIndexRange && (!cardViews.isEmpty || mountedVirtualCards.count == targetRange.count) {
+            return
+        }
+
+        // 卸载滑出视口缓冲区的卡片并回收离屏纹理（数据驱动模式下直接释放整张卡片视图），保持内存恒定在 ~9 张卡片。
+        for index in mountedIndexRange where !targetRange.contains(index) && index < total {
+            guard let card = mountedCard(at: index) else { continue }
+            if activeHoveredCard === card {
+                activeHoveredCard = nil
+            }
+            card.layer?.transform = CATransform3DIdentity
+            card.layer?.opacity = 1
+            card.removeFromSuperview()
+            card.releaseCachedSurface()
+            if cardViews.isEmpty {
+                mountedVirtualCards.removeValue(forKey: index)
+            }
+        }
+
+        // 挂载新进入视口缓冲区的卡片（数据驱动模式下按需懒建），并提前派发后台缩略图解码。
+        for index in targetRange {
+            guard let card = ensureCard(at: index) else { continue }
+            let expectedFrame = frameForCard(at: index)
+            if card.frame != expectedFrame {
+                card.frame = expectedFrame
+            }
+            if card.superview !== self {
+                addSubview(card)
+            }
+            card.preloadThumbnailIfNeeded()
+        }
+
+        mountedIndexRange = targetRange
     }
 
     override func layout() {
         super.layout()
-        var x = sideInset
-        for card in cardViews {
-            card.frame = NSRect(
-                x: x,
-                y: topInset,
-                width: ShelfCardView.viewSize.width,
-                height: ShelfCardView.viewSize.height
-            )
-            x += ShelfCardView.viewSize.width + spacing
+        let vis = visibleRect.width > 1 ? visibleRect : NSRect(x: 0, y: 0, width: 820, height: bounds.height)
+        syncVisibleCards(for: vis)
+        for index in mountedIndexRange {
+            guard let card = mountedCard(at: index) else { continue }
+            let expectedFrame = frameForCard(at: index)
+            if card.frame != expectedFrame {
+                card.frame = expectedFrame
+            }
         }
     }
 }
@@ -2840,7 +3849,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
     }
     private var hoveredQuickAction: QuickActionHover? {
         didSet {
-            if oldValue != hoveredQuickAction { needsDisplay = true }
+            if oldValue != hoveredQuickAction { invalidateCardVisual() }
         }
     }
 
@@ -2848,7 +3857,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
     private var hoverProgress: CGFloat = 0 {
         didSet {
             guard oldValue != hoverProgress else { return }
-            needsDisplay = true
+            invalidateCardVisual()
         }
     }
 
@@ -2856,9 +3865,15 @@ final class ShelfCardView: NSView, NSDraggingSource {
     private var pressProgress: CGFloat = 0 {
         didSet {
             guard oldValue != pressProgress else { return }
-            needsDisplay = true
+            invalidateCardVisual()
         }
     }
+
+    /// 图层纹理脏标记：滚动平移时保持 false，直接复用 GPU 缓存位图，0 次 CPU 重绘。
+    private var needsCardRender = true
+    private var lastRenderedScale: CGFloat = 0
+    private var lastRenderedAppearanceName: NSAppearance.Name?
+    private var didRequestAsyncThumbnail = false
 
     private lazy var hoverDriver = ShelfTransitionDriver(
         duration: 0.16,
@@ -2878,6 +3893,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
     private nonisolated(unsafe) var badgeDismissTimer: Timer?
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
 
     deinit {
         badgeDismissTimer?.invalidate()
@@ -2895,6 +3911,9 @@ final class ShelfCardView: NSView, NSDraggingSource {
         self.controller = controller
         super.init(frame: NSRect(origin: .zero, size: Self.viewSize))
 
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+
         toolTip = item.displayTitle
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
@@ -2907,10 +3926,94 @@ final class ShelfCardView: NSView, NSDraggingSource {
         fatalError("不支持从 nib 构造")
     }
 
-    // MARK: 绘制
+    /// 标记卡片离屏纹理失效，下个显示周期重建单张 GPU 位图。
+    func invalidateCardVisual() {
+        needsCardRender = true
+        needsDisplay = true
+    }
+
+    /// 卡片滑出视口缓冲区时释放离屏纹理内存，下次滑入自动按需重建。
+    func releaseCachedSurface() {
+        layer?.contents = nil
+        needsCardRender = true
+        didRequestAsyncThumbnail = false
+    }
+
+    /// 预加载图片缩略图（仅在后台线程解码，不阻塞滚动帧率）。
+    func preloadThumbnailIfNeeded() {
+        guard item.kind == .image,
+              let controller,
+              controller.cachedThumbnail(for: item) == nil,
+              !didRequestAsyncThumbnail
+        else { return }
+        didRequestAsyncThumbnail = true
+        controller.requestThumbnailAsync(for: item) { [weak self] in
+            self?.invalidateCardVisual()
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        invalidateCardVisual()
+    }
+
+    // MARK: 绘制（CALayer 纹理缓存）
+
+    override func updateLayer() {
+        guard let layer else { return }
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        let appearanceName = effectiveAppearance.name
+        if !needsCardRender,
+           layer.contents != nil,
+           abs(lastRenderedScale - scale) < 0.01,
+           lastRenderedAppearanceName == appearanceName
+        {
+            return
+        }
+        guard let image = rasterizeCardImage(scale: scale) else { return }
+        needsCardRender = false
+        lastRenderedScale = scale
+        lastRenderedAppearanceName = appearanceName
+        layer.contentsScale = scale
+        layer.contents = image
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        renderCard(in: context)
+    }
+
+    private func rasterizeCardImage(scale: CGFloat) -> CGImage? {
+        let width = max(1, Int(ceil(bounds.width * scale)))
+        let height = max(1, Int(ceil(bounds.height * scale)))
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        // 翻转坐标系使 CoreGraphics 与 AppKit 现有自绘逻辑完全一致。
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: scale, y: -scale)
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            renderCard(in: ctx)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        return ctx.makeImage()
+    }
+
+    private func renderCard(in context: CGContext) {
         let rect = Self.cardRect
         // 晾衣绳主题悬停时从 ±1.5° 微斜态平滑回正并多抬 1pt；
         // 其余主题只做 2pt 轻柔抬升。按压时再叠一个极轻微的缩放脉冲。
@@ -3028,10 +4131,23 @@ final class ShelfCardView: NSView, NSDraggingSource {
         let clipPath = NSBezierPath(roundedRect: imageRect, xRadius: 8, yRadius: 8)
         NSGraphicsContext.saveGraphicsState()
         clipPath.addClip()
-        if let image = controller?.thumbnail(for: item) {
+        // 真窗口实时滚动时绝不在主线程同步解码磁盘 PNG：命中缓存立刻绘制，未命中则先画占位并后台异步解码后平滑刷新。
+        let thumbnailImage: NSImage?
+        if window != nil {
+            if let cached = controller?.cachedThumbnail(for: item) {
+                thumbnailImage = cached
+            } else {
+                thumbnailImage = nil
+                preloadThumbnailIfNeeded()
+            }
+        } else {
+            thumbnailImage = controller?.thumbnail(for: item)
+        }
+
+        if let image = thumbnailImage {
             drawAspectFill(image, in: imageRect)
         } else {
-            palette.tertiaryInk.withAlphaComponent(0.18).setFill()
+            palette.tertiaryInk.withAlphaComponent(0.14).setFill()
             imageRect.fill()
             drawSymbol(kind: .image, in: imageRect, pointSize: 20, color: palette.tertiaryInk)
         }
@@ -3638,16 +4754,16 @@ final class ShelfCardView: NSView, NSDraggingSource {
         tracking = area
     }
 
-    /// 供容器互斥调用：立刻取消刚启动的进入动画并平滑退回 0，保证全屏至多 1 张卡片处于悬停态。
-    func resetHoverState() {
+    /// 供容器互斥调用：立刻取消刚启动的进入动画并退回 0，保证全屏至多 1 张卡片处于悬停态。
+    func resetHoverState(animated: Bool = true) {
         hoveredQuickAction = nil
-        if hoverProgress > 0.001 {
+        if animated && hoverProgress > 0.001 {
             hoverDriver.animate(from: hoverProgress, to: 0)
         } else {
             hoverDriver.cancel()
             hoverProgress = 0
         }
-        if pressProgress > 0.001 {
+        if animated && pressProgress > 0.001 {
             pressDriver.animate(from: pressProgress, to: 0)
         } else {
             pressDriver.cancel()
@@ -3656,13 +4772,17 @@ final class ShelfCardView: NSView, NSDraggingSource {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        (superview as? ShelfCardsContainerView)?.setActiveHoveredCard(self)
+        if let container = superview as? ShelfCardsContainerView {
+            guard !container.isHoverSuspendedForScrolling else { return }
+            container.setActiveHoveredCard(self)
+        }
         hoverDriver.animate(from: hoverProgress, to: 1)
         updateQuickActionHover(with: event)
     }
 
     override func mouseMoved(with event: NSEvent) {
         if let container = superview as? ShelfCardsContainerView {
+            guard !container.isHoverSuspendedForScrolling else { return }
             container.setActiveHoveredCard(self)
         }
         if hoverProgress < 0.99 {
@@ -3672,6 +4792,9 @@ final class ShelfCardView: NSView, NSDraggingSource {
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard hoverProgress > 0.001 || pressProgress > 0.001 || hoveredQuickAction != nil else {
+            return
+        }
         hoveredQuickAction = nil
         hoverDriver.animate(from: hoverProgress, to: 0)
         pressDriver.animate(from: pressProgress, to: 0)
@@ -3695,6 +4818,12 @@ final class ShelfCardView: NSView, NSDraggingSource {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        // 若正处于惯性滑行途中用户主动按下卡片，立刻稳住列表避免抬手点偏。
+        if let horizontalScroll = enclosingScrollView as? ShelfHorizontalScrollView,
+           horizontalScroll.isPhysicsAnimatingForTesting
+        {
+            horizontalScroll.stopAllMomentumAndPhysics()
+        }
         let point = convert(event.locationInWindow, from: nil)
         mouseDownPoint = point
         didStartDrag = false
@@ -3848,11 +4977,17 @@ final class ShelfCardView: NSView, NSDraggingSource {
     }
 
     private func dragSnapshot() -> NSImage? {
-        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        cacheDisplay(in: bounds, to: rep)
-        let image = NSImage(size: bounds.size)
-        image.addRepresentation(rep)
-        return image
+        if let raw = layer?.contents,
+           CFGetTypeID(raw as CFTypeRef) == CGImage.typeID
+        {
+            let cg = raw as! CGImage
+            return NSImage(cgImage: cg, size: bounds.size)
+        }
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        if let cg = rasterizeCardImage(scale: scale) {
+            return NSImage(cgImage: cg, size: bounds.size)
+        }
+        return nil
     }
 
     func draggingSession(
@@ -4073,6 +5208,10 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     private var morphCompletion: (@MainActor () -> Void)?
     private var morphDisplayLinkObj: AnyObject?
     private var morphFallbackTimer: Timer?
+    /// 当前外观下的阴影基准参数（动画中随形变平滑呼吸缩放）。
+    private var baseShadowOpacity: Float = 0.18
+    private var baseShadowRadius: CGFloat = 14
+    private var baseShadowOffsetY: CGFloat = -5
 
     private let effectView = NSVisualEffectView()
     private let fillView = ShelfFillView()
@@ -4107,6 +5246,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     private var tracking: NSTrackingArea?
     private var lastTrackedStageFrame: NSRect = .zero
     private var lastRenderedSnapshotKey: String?
+    private nonisolated(unsafe) var clipBoundsObserver: NSObjectProtocol?
 
     /// 可见刘海壳体在本视图坐标系下的真实矩形（不含外圈透明阴影边距）。
     var visibleStageFrame: NSRect {
@@ -4138,6 +5278,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         stageClipView.addSubview(effectView)
 
         stageClipView.addSubview(fillView)
+        decorationView.wantsLayer = true
         stageClipView.addSubview(decorationView)
 
         contentOverlayView.wantsLayer = true
@@ -4179,13 +5320,37 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         }
         contentOverlayView.addSubview(composer)
 
+        scrollView.wantsLayer = true
+        scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
+        scrollView.contentView.wantsLayer = true
         scrollView.contentView.drawsBackground = false
-        scrollView.hasHorizontalScroller = false
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.hasHorizontalScroller = true
         scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
         scrollView.horizontalScrollElasticity = .none
         scrollView.verticalScrollElasticity = .none
         scrollView.documentView = cardsContainer
+        scrollView.onDidScroll = { [weak self] in
+            guard let self else { return }
+            self.cardsContainer.clearActiveHoverIfNeeded()
+            self.cardsContainer.syncVisibleCards(for: self.scrollView.contentView.bounds)
+        }
+        scrollView.onScrollActivityChanged = { [weak self] scrolling in
+            self?.cardsContainer.isHoverSuspendedForScrolling = scrolling
+        }
+        clipBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.scrollView.isApplyingInternalScroll else { return }
+                self.cardsContainer.syncVisibleCards(for: self.scrollView.contentView.bounds)
+            }
+        }
         contentOverlayView.addSubview(scrollView)
 
         emptyStateView.theme = theme
@@ -4206,6 +5371,12 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("不支持从 nib 构造")
+    }
+
+    deinit {
+        if let observer = clipBoundsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     /// 同步顶部刘海预留高度，确保顶栏与卡片永远避开 MacBook 物理摄像头刘海。
@@ -4280,9 +5451,9 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         // 若此前未处于运动状态（全新展开），从与物理黑刘海 100% 重合的 (0, 0) 精确起步；
         // 若正在收回中途被打断，保留当前瞬时位置与物理速度无缝反转生长！
         if !isMorphAnimating {
-            // 赋予轻盈初动速度，使第 1 个 VSync 帧即顺畅破出物理黑刘海，手感零滞涩。
-            morphWidthSpring = ShelfSpring1D(value: 0, velocity: 2.2)
-            morphHeightSpring = ShelfSpring1D(value: 0, velocity: 1.6)
+            // 柔和而笃定的初动（宽翼先行、高度略滞），呈现液态舒展的优雅呼吸感，绝不生硬猛撞。
+            morphWidthSpring = ShelfSpring1D(value: 0, velocity: 0.9)
+            morphHeightSpring = ShelfSpring1D(value: 0, velocity: 0.25)
         }
         morphTarget = 1
         applyCurrentMorphGeometry(isExpanding: true)
@@ -4296,6 +5467,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         completion: @escaping @MainActor () -> Void
     ) {
         layoutSubtreeIfNeeded()
+        scrollView.stopAllMomentumAndPhysics()
         morphNotchSize = notchSize
 
         if reducesMotion {
@@ -4319,7 +5491,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = stageLayer.presentation()?.opacity ?? 1
             fade.toValue = 0
-            fade.duration = 0.12
+            fade.duration = 0.14
             fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
             stageLayer.opacity = 0
             stageLayer.add(fade, forKey: "notch-collapse-fade")
@@ -4328,9 +5500,9 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         }
 
         if !isMorphAnimating {
-            // 赋予干脆的回吸初速度，移开鼠标瞬间即看到利落回缩反馈。
-            morphWidthSpring = ShelfSpring1D(value: 1, velocity: -1.6)
-            morphHeightSpring = ShelfSpring1D(value: 1, velocity: -2.4)
+            // 下巴先温柔提收，双翼紧随优雅归位；收起比展开快约 28%，干脆却毫不仓促。
+            morphWidthSpring = ShelfSpring1D(value: 1, velocity: -0.35)
+            morphHeightSpring = ShelfSpring1D(value: 1, velocity: -0.85)
         }
         morphTarget = 0
         morphCompletion = completion
@@ -4399,13 +5571,13 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     private func advanceMorphPhysics(dt: CGFloat) {
         let isExpanding = morphTarget > 0.5
         if isExpanding {
-            // 疾速跟手的 Apple Dynamic Island 张力（ζ≈0.86）：前 30ms 即破出刘海，~180ms 饱满落定无拖尾。
-            morphWidthSpring.step(target: 1, stiffness: 680, damping: 45, dt: dt)
-            morphHeightSpring.step(target: 1, stiffness: 540, damping: 40, dt: dt)
+            // 优雅灵动的临界阻尼偏柔张力（ζ≈0.94，零廉价回弹）：双翼先舒展、下巴液态跟进，~290ms 丝滑停泊。
+            morphWidthSpring.step(target: 1, stiffness: 380, damping: 37.0, dt: dt)
+            morphHeightSpring.step(target: 1, stiffness: 305, damping: 33.5, dt: dt)
         } else {
-            // 脆爽利落吸回刘海：下巴瞬时提收，双翼紧随精准归位，~150ms 干净隐身。
-            morphHeightSpring.step(target: 0, stiffness: 820, damping: 49, dt: dt)
-            morphWidthSpring.step(target: 0, stiffness: 680, damping: 45, dt: dt)
+            // 退出比进入更快 ~28%（Impeccable 动效铁律）：下巴率先优雅收束，双翼顺势融回物理刘海，~200ms 干净隐身。
+            morphHeightSpring.step(target: 0, stiffness: 560, damping: 45.5, dt: dt)
+            morphWidthSpring.step(target: 0, stiffness: 450, damping: 40.5, dt: dt)
         }
 
         applyCurrentMorphGeometry(isExpanding: isExpanding)
@@ -4423,7 +5595,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         }
     }
 
-    /// 把当前双轴弹簧进度实时映射到 GPU 形状裁剪、边框、阴影与内容揭幕层（零 `NSWindow.setFrame`、零内容压扁）。
+    /// 四层同频 GPU 编排：壳体轮廓 + 动态投影光晕 + 顶栏与装饰 + 可见卡片中心向外微涟漪（零 Layout 触发、零卡片重绘）。
     private func applyCurrentMorphGeometry(isExpanding: Bool) {
         let stageBounds = stageShadowView.bounds
         guard stageBounds.width > 1, stageBounds.height > 1 else { return }
@@ -4439,28 +5611,60 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             expandedBottomRadius: 20
         )
 
-        // 壳体透明度：展开一出刘海即饱满显形，收回真正钻进物理黑刘海后（< 0.16）才平滑隐去。
-        let progress = max(wp, hp)
-        let shellOpacity: Float
-        if isExpanding {
-            shellOpacity = Float(min(1, progress / 0.12))
-        } else {
-            shellOpacity = Float(min(1, progress / 0.18))
+        func smoothstep(_ x: CGFloat) -> CGFloat {
+            let t = max(0, min(1, x))
+            return t * t * (3 - 2 * t)
         }
 
-        // 前景内容（顶栏 + 卡片）随双翼破出刘海后迅速清晰浮现，收回起手前段立即退净避免边缘切半。
-        let contentOpacity: Float
-        let contentOffsetY: CGFloat
-        if isExpanding {
-            let t = max(0, min(1, (min(wp, hp) - 0.22) / 0.50))
-            let smooth = t * t * (3 - 2 * t)
-            contentOpacity = Float(smooth)
-            contentOffsetY = -6 * (1 - smooth)
-        } else {
-            let t = max(0, min(1, (hp - 0.70) / 0.30))
-            contentOpacity = Float(t * t)
-            contentOffsetY = -5 * (1 - t)
+        func easeOutCubic(_ x: CGFloat) -> CGFloat {
+            let t = max(0, min(1, x))
+            let inv = 1 - t
+            return 1 - inv * inv * inv
         }
+
+        // Layer 1：壳体透明度与动态环境阴影（随浮出高度自然呼吸铺开，收起时先收薄归零再无痕融回刘海）。
+        let maxAxis = max(wp, hp)
+        let minAxis = min(wp, hp)
+        let shellOpacity: Float = isExpanding
+            ? Float(smoothstep(maxAxis / 0.16))
+            : Float(smoothstep(maxAxis / 0.22))
+        let depthEase = easeOutCubic(minAxis)
+        let dynamicShadowOpacity = baseShadowOpacity * Float(depthEase)
+        let dynamicShadowRadius = 3.5 + (baseShadowRadius - 3.5) * depthEase
+        let dynamicShadowOffsetY = -1.5 + (baseShadowOffsetY + 1.5) * depthEase
+        let borderOpacity = Float(smoothstep((maxAxis - 0.08) / 0.35))
+
+        // Layer 2：顶部折射光带与晾衣绳装饰随高度舒展柔润浮现。
+        let decorationOpacity: Float = isExpanding
+            ? Float(smoothstep((hp - 0.22) / 0.48))
+            : Float(smoothstep((hp - 0.42) / 0.50))
+
+        // Layer 3：前景顶栏与导航层先于卡片优雅就位，关闭时顺势微提收束（不生硬熄灯）。
+        let chromeProgress: CGFloat = isExpanding
+            ? easeOutCubic((minAxis - 0.14) / 0.50)
+            : smoothstep((hp - 0.46) / 0.54)
+        let contentScale: CGFloat = isExpanding
+            ? (0.986 + 0.014 * chromeProgress)
+            : (0.982 + 0.018 * chromeProgress)
+        let contentOffsetY: CGFloat = isExpanding
+            ? (-7.0 * (1 - chromeProgress))
+            : (-6.0 * (1 - chromeProgress))
+        // 以顶缘中点 `(midX, 0)` 为锚点做极克制的微缩，使前景永远严格对齐物理刘海中轴。
+        let anchorX = stageBounds.midX
+        var contentTransform = CATransform3DIdentity
+        contentTransform = CATransform3DTranslate(
+            contentTransform,
+            anchorX * (1 - contentScale),
+            contentOffsetY,
+            0
+        )
+        contentTransform = CATransform3DScale(contentTransform, contentScale, contentScale, 1)
+
+        // Layer 4：可见卡片中心向外对称微涟漪揭幕 / 反向柔润聚合。
+        let cardsRevealProgress: CGFloat = isExpanding
+            ? max(0, min(1, (hp - 0.24) / 0.68))
+            : max(0, min(1, (hp - 0.52) / 0.48))
+        let isRestingExpanded = wp >= 0.999 && hp >= 0.999
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -4468,11 +5672,27 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         stageMaskLayer.path = morphed.path
         stageBorderLayer.frame = stageBounds
         stageBorderLayer.path = morphed.path
+        stageBorderLayer.opacity = borderOpacity
         stageShadowView.layer?.shadowPath = morphed.path
+        stageShadowView.layer?.shadowOpacity = dynamicShadowOpacity
+        stageShadowView.layer?.shadowRadius = dynamicShadowRadius
+        stageShadowView.layer?.shadowOffset = CGSize(width: 0, height: dynamicShadowOffsetY)
         stageShadowView.layer?.transform = CATransform3DIdentity
         stageShadowView.layer?.opacity = shellOpacity
-        contentOverlayView.layer?.opacity = contentOpacity
-        contentOverlayView.layer?.transform = CATransform3DMakeTranslation(0, contentOffsetY, 0)
+        decorationView.layer?.opacity = decorationOpacity
+        contentOverlayView.layer?.opacity = Float(chromeProgress)
+        contentOverlayView.layer?.transform = isRestingExpanded ? CATransform3DIdentity : contentTransform
+
+        if isRestingExpanded {
+            cardsContainer.resetRevealChoreography()
+        } else {
+            let viewportCenterX = scrollView.contentView.bounds.midX
+            cardsContainer.applyRevealChoreography(
+                progress: cardsRevealProgress,
+                isExpanding: isExpanding,
+                viewportCenterX: viewportCenterX
+            )
+        }
         CATransaction.commit()
     }
 
@@ -4523,10 +5743,13 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         divider.theme = theme
         actionDivider.theme = theme
         stageBorderLayer.strokeColor = palette.panelBorder.cgColor
+        baseShadowOpacity = dark ? 0.48 : 0.18
+        baseShadowRadius = dark ? 18 : 15
+        baseShadowOffsetY = -6
         stageShadowView.layer?.shadowColor = NSColor.black.cgColor
-        stageShadowView.layer?.shadowOpacity = dark ? 0.48 : 0.18
-        stageShadowView.layer?.shadowRadius = dark ? 16 : 14
-        stageShadowView.layer?.shadowOffset = CGSize(width: 0, height: -5)
+        stageShadowView.layer?.shadowOpacity = baseShadowOpacity
+        stageShadowView.layer?.shadowRadius = baseShadowRadius
+        stageShadowView.layer?.shadowOffset = CGSize(width: 0, height: baseShadowOffsetY)
         searchCapsule.appearance = theme == .obsidian ? NSAppearance(named: .darkAqua) : nil
         searchCapsule.refreshColors()
         emptyStateView.needsDisplay = true
@@ -4834,6 +6057,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             width: max(0, stageBounds.width - (Self.earRadius + 6) * 2),
             height: max(0, stageBounds.height - contentTop - 8)
         )
+        scrollView.layoutSubtreeIfNeeded()
         decorationView.ropeY = contentTop + 12
 
         emptyStateView.frame = NSRect(
@@ -4855,23 +6079,35 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     }
 
     private func layoutDocument() {
-        let contentWidth = max(cardsContainer.requiredWidth(), scrollView.contentSize.width)
-        let contentHeight = scrollView.contentSize.height
-        cardsContainer.frame = NSRect(
+        let clipSize = scrollView.contentSize
+        let contentWidth = max(cardsContainer.requiredWidth(), clipSize.width)
+        let contentHeight = clipSize.height
+        let targetFrame = NSRect(
             x: 0,
             y: 0,
             width: contentWidth,
             height: contentHeight
         )
-        cardsContainer.needsLayout = true
-        cardsContainer.layoutSubtreeIfNeeded()
+        if cardsContainer.frame != targetFrame {
+            cardsContainer.frame = targetFrame
+            cardsContainer.needsLayout = true
+        }
+        if cardsContainer.needsLayout {
+            cardsContainer.layoutSubtreeIfNeeded()
+        }
+        let maxX = max(0, contentWidth - scrollView.contentView.bounds.width)
+        if scrollView.contentView.bounds.origin.x > maxX {
+            scrollView.contentView.scroll(to: NSPoint(x: maxX, y: 0))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+        cardsContainer.syncVisibleCards(for: scrollView.contentView.bounds)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateChromeInk()
         needsDisplay = true
-        cardsContainer.cardViews.forEach { $0.needsDisplay = true }
+        cardsContainer.invalidateAllCardVisuals()
     }
 
     // MARK: 内容刷新
@@ -4921,21 +6157,16 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
                 scrollView.reflectScrolledClipView(scrollView.contentView)
             }
+            cardsContainer.syncVisibleCards(for: scrollView.contentView.bounds)
             cardsContainer.alphaValue = 1
             return
         }
         lastRenderedSnapshotKey = snapshotKey
 
         cardsContainer.topInset = theme == .clothesline ? 10 : 6
-        let cards = items.enumerated().map { index, item in
-            ShelfCardView(
-                item: item,
-                theme: theme,
-                rotationDegrees: rotationDegrees(for: index),
-                controller: controller
-            )
+        cardsContainer.setItems(items, theme: theme, controller: controller) { [weak self] index in
+            self?.rotationDegrees(for: index) ?? 0
         }
-        cardsContainer.setCards(cards)
         emptyStateView.isHidden = !items.isEmpty
         titleLabel.stringValue = totalCount > 0 ? "暂存坞 · \(totalCount)" : "暂存坞"
         if controller.preferences.antiAccidentalTouch {
@@ -4962,8 +6193,10 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
 
         let maxX = max(0, cardsContainer.frame.width - scrollView.contentView.bounds.width)
         let targetX = preserveScroll ? min(previousX, maxX) : 0
+        scrollView.stopAllMomentumAndPhysics()
         scrollView.contentView.scroll(to: NSPoint(x: targetX, y: 0))
         scrollView.reflectScrolledClipView(scrollView.contentView)
+        cardsContainer.syncVisibleCards(for: scrollView.contentView.bounds)
 
         // 切换分类时卡片区从极淡状态交叉浮现，避免整排卡片瞬间闪跳。
         if animateFilterChange, !ShelfMotion.reducesMotion, window != nil {
@@ -5044,6 +6277,11 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         return super.hitTest(point)
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        // 光标位于面板壳体空白边距处滚动时同样转发到卡片横向滚动区，消除滑动死角。
+        scrollView.scrollWheel(with: event)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -5067,7 +6305,19 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         onHoverChanged?(false)
     }
 
-    /// 清空卡片区全部悬停态（面板收起或鼠标滑离时调用）。
+    /// 供测试观测：当前面板卡片容器中实际在内存里创建的卡片视图数。
+    var liveCardViewCountForTesting: Int {
+        cardsContainer.liveCardViewCountForTesting
+    }
+
+    /// 休眠释放前卸载全部可见卡片纹理与视图，防止离屏位图延迟回收。
+    func releaseCardSurfacesForIdle() {
+        scrollView.stopAllMomentumAndPhysics()
+        cardsContainer.releaseAllMountedCards()
+        lastRenderedSnapshotKey = nil
+    }
+
+    /// 清空卡片区全部悬停态（面板收起或鼠标滑离时调用；绝不在此处强杀进行中的滚动惯性）。
     func clearCardHoverStates() {
         cardsContainer.clearAllHoverStates()
     }
@@ -5202,6 +6452,8 @@ public final class TopDockShelfController {
 
     /// 缩略图缓存（面板收起 15s 后整体清空）。
     let thumbnailCache = NSCache<NSString, NSImage>()
+    /// 后台解码去重回调表：同一图片多次触发加载只解码一次，完成后刷新所有等待卡片。
+    private var inFlightThumbnailCallbacks: [UUID: [@MainActor () -> Void]] = [:]
 
     private(set) var thumbnailCacheCount = 0
     private(set) var purgeCount = 0
@@ -5235,6 +6487,8 @@ public final class TopDockShelfController {
     private var interactionLockCount = 0
     private var isMouseInsidePanel = false
     private var isMouseInsideTrigger = false
+    /// 缓存顶边触发热区最低 Y 阈值（含 10pt 缓冲）：面板未展开时 95% 屏幕下方鼠标移动可 1 次浮点比较直接早退。
+    private var cachedTriggerHotMinY: CGFloat = -.greatestFiniteMagnitude
 
     /// 动画代数令牌：展开/收起中途打断时让旧完成回调自动失效，彻底消除闪烁和迟到 orderOut。
     private var animationGeneration: UInt64 = 0
@@ -5289,7 +6543,8 @@ public final class TopDockShelfController {
         self.thumbnailPurgeDelay = max(0, thumbnailPurgeDelay)
 
         thumbnailCache.countLimit = 48
-        thumbnailCache.totalCostLimit = 40 * 1024 * 1024
+        // 缩略图已降采样至 320px，18 MB 上限足够容纳全部 48 张缓存并严格封顶峰值内存。
+        thumbnailCache.totalCostLimit = 18 * 1024 * 1024
 
         store.blacklistMatcher = ClipboardBlacklistMatcher(
             customKeywords: preferences.blacklistKeywords
@@ -5919,13 +7174,59 @@ public final class TopDockShelfController {
         }
     }
 
-    /// 缩略图（按条目 id 缓存；收起 15s 后整体清空）。
+    /// O(1) 读取已命中内存缓存的缩略图（绝不触发磁盘 I/O 或解码，供滚动主线程零阻塞使用）。
+    func cachedThumbnail(for item: ShelfClipboardItem) -> NSImage? {
+        let key = "thumb-\(item.id.uuidString)" as NSString
+        return thumbnailCache.object(forKey: key)
+    }
+
+    /// 异步在后台线程降采样并预解码缩略图，完成后回到主线程写入缓存并刷新目标卡片。
+    func requestThumbnailAsync(
+        for item: ShelfClipboardItem,
+        onLoaded: @escaping @MainActor () -> Void
+    ) {
+        let keyString = "thumb-\(item.id.uuidString)"
+        if thumbnailCache.object(forKey: keyString as NSString) != nil {
+            onLoaded()
+            return
+        }
+        guard let url = item.imageURL else { return }
+        if inFlightThumbnailCallbacks[item.id] != nil {
+            inFlightThumbnailCallbacks[item.id]?.append(onLoaded)
+            return
+        }
+        inFlightThumbnailCallbacks[item.id] = [onLoaded]
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // 卡片预览区 136pt × 2x ≈ 272px，320px 既保证 Retina 锐利又比原 520px 减少 62% 像素解码量。
+            let cgImage = ClipboardHistoryStore.decodedThumbnailCGImage(at: url, maxPixelSize: 320)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let callbacks = self.inFlightThumbnailCallbacks.removeValue(forKey: itemID) ?? []
+                guard !self.isDiscarded else { return }
+                if let cgImage {
+                    let image = NSImage(
+                        cgImage: cgImage,
+                        size: NSSize(width: cgImage.width, height: cgImage.height)
+                    )
+                    let cost = Self.estimatedCost(of: image)
+                    self.thumbnailCache.setObject(image, forKey: keyString as NSString, cost: cost)
+                    self.thumbnailCacheCount += 1
+                    for callback in callbacks {
+                        callback()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 同步缩略图（供离屏快照、测试或兜底路径使用；按条目 id 缓存，收起 15s 后整体清空）。
     func thumbnail(for item: ShelfClipboardItem) -> NSImage? {
         let key = "thumb-\(item.id.uuidString)" as NSString
         if let cached = thumbnailCache.object(forKey: key) {
             return cached
         }
-        guard let image = store.thumbnail(for: item, maxPixelSize: 520) else { return nil }
+        guard let image = store.thumbnail(for: item, maxPixelSize: 320) else { return nil }
         let cost = Self.estimatedCost(of: image)
         thumbnailCache.setObject(image, forKey: key, cost: cost)
         thumbnailCacheCount += 1
@@ -6148,13 +7449,30 @@ public final class TopDockShelfController {
         globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
             let location = NSEvent.mouseLocation
             MainActor.assumeIsolated {
-                self?.handlePointerMoved(to: location)
+                guard let self else { return }
+                // 极速早退：未展开、不在触发区且不在收起形变中途时，鼠标位于屏幕下方 95% 办公区直接跳过命中计算。
+                if !self.isShelfVisible
+                    && !self.isMouseInsideTrigger
+                    && !(self.allowsMorphHoverReopen && self.rootView?.isMorphAnimatingForTesting == true)
+                    && location.y < self.cachedTriggerHotMinY
+                {
+                    return
+                }
+                self.handlePointerMoved(to: location)
             }
         }
         localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
             let location = NSEvent.mouseLocation
             MainActor.assumeIsolated {
-                self?.handlePointerMoved(to: location)
+                guard let self else { return }
+                if !self.isShelfVisible
+                    && !self.isMouseInsideTrigger
+                    && !(self.allowsMorphHoverReopen && self.rootView?.isMorphAnimatingForTesting == true)
+                    && location.y < self.cachedTriggerHotMinY
+                {
+                    return
+                }
+                self.handlePointerMoved(to: location)
             }
             return event
         }
@@ -6333,7 +7651,7 @@ public final class TopDockShelfController {
 
     // MARK: 收尾与内存
 
-    /// 面板收起后启动 15s 防抖清理：到期清空缩略图并调度空闲堆回收。
+    /// 面板收起后启动 15s 防抖深度休眠：清空缩略图缓存、销毁空闲面板窗口释放毛玻璃 IOSurface 与离屏光栅层，并归还堆页。
     private func scheduleThumbnailPurge() {
         guard !isDiscarded else { return }
         purgeTimer?.invalidate()
@@ -6342,12 +7660,32 @@ public final class TopDockShelfController {
                 guard let self else { return }
                 self.purgeTimer = nil
                 self.thumbnailCache.removeAllObjects()
+                self.inFlightThumbnailCallbacks.removeAll()
                 self.thumbnailCacheCount = 0
                 self.purgeCount += 1
-                IdleMemoryReclaimer.shared.schedule()
+
+                // 若面板已彻底收起且未处于锁定/交互/动画期，销毁空闲面板窗口彻底释放 IOSurface、CoreAnimation 与卡片视图树。
+                if !self.isShelfVisible,
+                   !self.isPinnedOpen,
+                   self.interactionLockCount == 0,
+                   self.rootView?.isMorphAnimatingForTesting != true,
+                   let panel = self.panelWindow
+                {
+                    self.closeCollectionEditorPopover()
+                    self.rootView?.stopMorphDriver()
+                    self.rootView?.releaseCardSurfacesForIdle()
+                    panel.orderOut(nil)
+                    panel.contentView = nil
+                    panel.close()
+                    self.panelWindow = nil
+                    self.rootView = nil
+                }
+
+                IdleMemoryReclaimer.shared.schedule(after: 0.4)
                 self.didRequestIdleReclaim = true
             }
         }
+        timer.tolerance = min(1.0, thumbnailPurgeDelay * 0.15)
         RunLoop.main.add(timer, forMode: .common)
         purgeTimer = timer
     }
@@ -6373,6 +7711,7 @@ public final class TopDockShelfController {
         }
 
         thumbnailCache.removeAllObjects()
+        inFlightThumbnailCallbacks.removeAll()
         thumbnailCacheCount = 0
 
         isShelfVisible = false
@@ -6460,6 +7799,7 @@ public final class TopDockShelfController {
         window.contentView = view
 
         triggerWindow = window
+        cachedTriggerHotMinY = frame.minY - 10
         window.orderFrontRegardless()
     }
 
@@ -6467,6 +7807,7 @@ public final class TopDockShelfController {
         stopModifierMonitors()
         stopMouseMoveMonitors()
         isMouseInsideTrigger = false
+        cachedTriggerHotMinY = -.greatestFiniteMagnitude
         triggerWindow?.orderOut(nil)
         triggerWindow?.contentView = nil
         triggerWindow?.close()
@@ -6474,7 +7815,9 @@ public final class TopDockShelfController {
     }
 
     private func positionTriggerWindow() {
-        triggerWindow?.setFrame(triggerFrame(), display: false)
+        let frame = triggerFrame()
+        cachedTriggerHotMinY = frame.minY - 10
+        triggerWindow?.setFrame(frame, display: false)
     }
 
     /// 触发热区精准覆盖 MacBook 物理刘海（外扩 14pt 轻容错耳翼）；无刘海屏紧贴屏幕最顶缘中央。

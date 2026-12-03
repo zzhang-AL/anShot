@@ -1573,4 +1573,364 @@ struct TopDockShelfAndClipboardTests {
         #expect(store.items.first?.isFavorite == true, "合并重复项时不得丢失旧条目的收藏状态")
         #expect(store.items.first?.tags.contains("旧标签") == true, "合并重复项时不得丢失旧条目的标签")
     }
+
+    @Test("暂存坞横向滚动支持触控板双指左右滑、惯性滑行、斜向防抽搐与鼠标离散滚轮")
+    func shelfHorizontalScrollSupportsTrackpadMomentumAndDiscreteWheel() throws {
+        _ = NSApplication.shared
+
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        func makeScrollEvent(
+            dx: Int32,
+            dy: Int32,
+            precise: Bool,
+            phase: Int64 = 0,
+            momentumPhase: Int64 = 0
+        ) throws -> NSEvent {
+            guard let cg = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: precise ? .pixel : .line,
+                wheelCount: 2,
+                wheel1: dy,
+                wheel2: dx,
+                wheel3: 0
+            ) else {
+                struct EventCreationError: Error {}
+                throw EventCreationError()
+            }
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
+            guard let event = NSEvent(cgEvent: cg) else {
+                struct EventConversionError: Error {}
+                throw EventConversionError()
+            }
+            return event
+        }
+
+        let scrollView = ShelfHorizontalScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 170))
+        scrollView.hasHorizontalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.scrollerStyle = .overlay
+        let doc = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 3200, height: 170))
+        scrollView.documentView = doc
+        scrollView.layoutSubtreeIfNeeded()
+
+        var scrollCallbackCount = 0
+        scrollView.onDidScroll = { scrollCallbackCount += 1 }
+
+        // 1. 触控板双指横向滑动（began -> changed -> 斜向抖动帧 -> ended -> momentum 惯性）
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 1))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -45, dy: 4, precise: true, phase: 2))
+        #expect(abs(scrollView.contentView.bounds.origin.x - 45) < 0.5, "触控板双指左滑必须直接驱动横向滚动")
+
+        // 手势中途出现轻微反向纵向抖动（|dy| > |dx|），已锁定横轴绝不能反向抽搐或卡死
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -12, dy: 20, precise: true, phase: 2))
+        #expect(abs(scrollView.contentView.bounds.origin.x - 57) < 0.5, "已锁定横轴手势必须继续按 dx 滑动而非跳去读 dy")
+
+        // 松手后的系统原生惯性滑行（momentumPhase = changed -> ended）
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 4))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -30, dy: 0, precise: true, phase: 0, momentumPhase: 2))
+        #expect(abs(scrollView.contentView.bounds.origin.x - 87) < 0.5, "系统惯性滑行帧必须无缝续滑")
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 0, momentumPhase: 3))
+
+        // 2. 外接鼠标机械滚轮（纵向离散滚轮按行放大为舒适横向步长）
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: -3, precise: false))
+        let expectedAfterVerticalWheel = 87 + 3 * ShelfHorizontalScrollView.discreteLineStep
+        #expect(abs(scrollView.contentView.bounds.origin.x - expectedAfterVerticalWheel) < 0.5, "普通鼠标纵向滚轮必须按步长映射横向滚动")
+
+        // 3. 外接鼠标横向滚轮 / Shift+滚轮回滚
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 2, dy: 0, precise: false))
+        let expectedAfterHorizontalWheel = expectedAfterVerticalWheel - 2 * ShelfHorizontalScrollView.discreteLineStep
+        #expect(abs(scrollView.contentView.bounds.origin.x - expectedAfterHorizontalWheel) < 0.5, "鼠标横向滚轮必须反向流畅回滚")
+
+        // 4. 左右边界严格夹紧，不越界
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 500, dy: 0, precise: false))
+        #expect(scrollView.contentView.bounds.origin.x == 0, "左边界必须夹紧在 0")
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -500, dy: 0, precise: false))
+        #expect(abs(scrollView.contentView.bounds.origin.x - 2400) < 0.5, "右边界必须夹紧在 maxX")
+        #expect(scrollCallbackCount >= 5)
+    }
+
+    @Test("暂存坞百卡视口虚拟化：仅挂载可见缓冲区卡片并随滚动动态回收离屏视图")
+    func shelfCardsContainerVirtualizesVisibleWindow() throws {
+        _ = NSApplication.shared
+        let container = ShelfCardsContainerView(frame: NSRect(x: 0, y: 0, width: 17000, height: 170))
+        let now = Date()
+        let cards = (0..<100).map { index in
+            ShelfCardView(
+                item: ShelfClipboardItem(
+                    kind: .text,
+                    createdAt: now.addingTimeInterval(TimeInterval(-index)),
+                    title: "文本条目 \(index)",
+                    textContent: "内容 \(index)"
+                ),
+                theme: .liquidGlass,
+                rotationDegrees: 0,
+                controller: nil
+            )
+        }
+        container.setCards(cards)
+
+        container.syncVisibleCards(for: NSRect(x: 0, y: 0, width: 812, height: 170))
+        #expect(container.cardViews.count == 100)
+        #expect(container.subviews.count <= 10, "首屏仅应挂载可见与缓冲区的少量卡片，实际为 \(container.subviews.count)")
+        #expect(container.mountedIndexRange.lowerBound == 0)
+
+        container.syncVisibleCards(for: NSRect(x: 5040, y: 0, width: 812, height: 170))
+        #expect(container.subviews.count <= 12, "滚动到中部时挂载卡片数应保持恒定，实际为 \(container.subviews.count)")
+        #expect(container.mountedIndexRange.lowerBound >= 25)
+        #expect(cards[0].superview == nil, "滑出视口缓冲区的卡片必须被卸载")
+        #expect(cards[0].layer?.contents == nil, "卸载后的屏外卡片必须释放离屏纹理内存")
+    }
+
+    @Test("暂存坞 120Hz 物理惯性滚动：鼠标滚轮平滑追赶 + 触控板离手无系统惯性时自动指数减速滑行")
+    func shelfHorizontalScrollPhysicsMomentumAndSmoothWheel() throws {
+        _ = NSApplication.shared
+
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        func makeScrollEvent(
+            dx: Int32,
+            dy: Int32,
+            precise: Bool,
+            phase: Int64 = 0,
+            momentumPhase: Int64 = 0
+        ) throws -> NSEvent {
+            guard let cg = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: precise ? .pixel : .line,
+                wheelCount: 2,
+                wheel1: dy,
+                wheel2: dx,
+                wheel3: 0
+            ) else {
+                struct EventCreationError: Error {}
+                throw EventCreationError()
+            }
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
+            guard let event = NSEvent(cgEvent: cg) else {
+                struct EventConversionError: Error {}
+                throw EventConversionError()
+            }
+            return event
+        }
+
+        let scrollView = ShelfHorizontalScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 170))
+        scrollView.forcePhysicsInHeadlessForTesting = true
+        let doc = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 6000, height: 170))
+        scrollView.documentView = doc
+        scrollView.layoutSubtreeIfNeeded()
+
+        // 1. 外接鼠标离散滚轮：不瞬移，经由 120Hz 平滑目标追赶丝滑滑到目标位并停稳
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: -4, precise: false))
+        #expect(scrollView.isPhysicsAnimatingForTesting, "鼠标滚轮应启动 120Hz 平滑目标滚动")
+        let afterZeroFrames = scrollView.contentView.bounds.origin.x
+        #expect(afterZeroFrames == 0, "首帧应交由平滑引擎逐帧插值而非生硬瞬移")
+
+        scrollView.stepScrollPhysicsForTesting(dt: 1.0 / 120.0)
+        let afterOneFrame = scrollView.contentView.bounds.origin.x
+        #expect(afterOneFrame > 5 && afterOneFrame < 128, "单帧应平滑前进一小步，实际为 \(afterOneFrame)")
+
+        for _ in 0..<180 where scrollView.isPhysicsAnimatingForTesting {
+            scrollView.stepScrollPhysicsForTesting(dt: 1.0 / 120.0)
+        }
+        #expect(!scrollView.isPhysicsAnimatingForTesting, "到达目标后必须停止驱动器，保持空闲 0 唤醒")
+        #expect(abs(scrollView.contentView.bounds.origin.x - 128) < 1.0)
+
+        // 2. 触控板快速扫动离手（系统未发 momentumPhase）：自动以离手速度启动指数惯性滑行并自然减速停稳
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 1))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -40, dy: 0, precise: true, phase: 2))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -45, dy: 0, precise: true, phase: 2))
+        let releaseX = scrollView.contentView.bounds.origin.x
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 4))
+        #expect(scrollView.isPhysicsAnimatingForTesting, "快扫离手后应自动启动 120Hz 物理惯性滑行")
+        #expect(scrollView.isActivelyScrolling, "惯性滑行期间应标记活跃滚动态以冻结卡片悬停抢镜")
+
+        // 惯性途中遇到空位移的 momentumPhase (.began/.ended) 或 .mayBegin，绝不能误杀正在进行的惯性！
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 0, momentumPhase: 1))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 32, momentumPhase: 0))
+        #expect(scrollView.isPhysicsAnimatingForTesting, "空位移 momentumPhase 与 mayBegin 不得误杀惯性滑行")
+
+        for _ in 0..<300 where scrollView.isPhysicsAnimatingForTesting {
+            scrollView.stepScrollPhysicsForTesting(dt: 1.0 / 120.0)
+        }
+        let settledX = scrollView.contentView.bounds.origin.x
+        #expect(settledX > releaseX + 150, "离手惯性应继续向前自然滑行显著距离（从 \(releaseX) 滑至 \(settledX)）")
+        #expect(!scrollView.isPhysicsAnimatingForTesting, "惯性衰减完成后必须自动停止驱动器")
+    }
+
+    @Test("暂存坞横向滚动防中断：起手斜偏不锁死纵轴、无 phase 平滑鼠标不锁轴、系统惯性提前取消时 120Hz 引擎无缝接力")
+    func shelfHorizontalScrollRecoversFromDiagonalStartAndCancelledSystemMomentum() throws {
+        _ = NSApplication.shared
+
+        final class FlippedDocView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        func makeScrollEvent(
+            dx: Int32,
+            dy: Int32,
+            precise: Bool,
+            phase: Int64 = 0,
+            momentumPhase: Int64 = 0
+        ) throws -> NSEvent {
+            guard let cg = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: precise ? .pixel : .line,
+                wheelCount: 2,
+                wheel1: dy,
+                wheel2: dx,
+                wheel3: 0
+            ) else {
+                struct EventCreationError: Error {}
+                throw EventCreationError()
+            }
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase)
+            guard let event = NSEvent(cgEvent: cg) else {
+                struct EventConversionError: Error {}
+                throw EventConversionError()
+            }
+            return event
+        }
+
+        let scrollView = ShelfHorizontalScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 170))
+        scrollView.forcePhysicsInHeadlessForTesting = true
+        let doc = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 6000, height: 170))
+        scrollView.documentView = doc
+        scrollView.layoutSubtreeIfNeeded()
+
+        // 1. 起手前 2.5pt 轻微斜偏（|dy| > |dx|），紧接着明确横向滑动：绝不能被旧的 2pt 纵轴锁死导致吞掉 dx！
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 1))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -2, dy: -5, precise: true, phase: 2))
+        let beforeHorizontal = scrollView.contentView.bounds.origin.x
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -42, dy: 0, precise: true, phase: 2))
+        let afterHorizontal = scrollView.contentView.bounds.origin.x
+        #expect(afterHorizontal >= beforeHorizontal + 40, "起手轻微斜偏后明确左右滑动必须立刻响应 dx，实际增量 \(afterHorizontal - beforeHorizontal)")
+
+        // 2. 快扫离手后，系统只发 1 帧 momentumPhase(.began=1) 便立刻发 .ended(=3) 提前截断（模拟卡片区/非激活面板系统惯性被掐断）：
+        //    自研 120Hz 物理惯性引擎必须无缝接力继续滑行，绝不「一滑动就停止」！
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -48, dy: 0, precise: true, phase: 2))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 4))
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: -16, dy: 0, precise: true, phase: 0, momentumPhase: 1))
+        let xBeforePrematureEnd = scrollView.contentView.bounds.origin.x
+        // CoreGraphics kCGMomentumScrollPhaseEnd = 3
+        scrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: 0, precise: true, phase: 0, momentumPhase: 3))
+        #expect(scrollView.isPhysicsAnimatingForTesting, "系统惯性在高速中被提前 .ended 截断时，120Hz 物理引擎必须无缝接力")
+
+        for _ in 0..<320 where scrollView.isPhysicsAnimatingForTesting {
+            scrollView.stepScrollPhysicsForTesting(dt: 1.0 / 120.0)
+        }
+        let xAfterHandoff = scrollView.contentView.bounds.origin.x
+        #expect(xAfterHandoff > xBeforePrematureEnd + 150, "接力惯性必须继续流畅滑行显著距离（从 \(xBeforePrematureEnd) 滑至 \(xAfterHandoff)）")
+        #expect(!scrollView.isPhysicsAnimatingForTesting, "接力惯性停稳后必须释放驱动器")
+
+        // 3. 无 phase 的高精度平滑鼠标（如罗技横滚轮 / 平滑滚动工具）：先纵滑再横滑绝不能永久锁死纵轴！
+        let mouseScrollView = ShelfHorizontalScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 170))
+        mouseScrollView.documentView = FlippedDocView(frame: NSRect(x: 0, y: 0, width: 6000, height: 170))
+        mouseScrollView.layoutSubtreeIfNeeded()
+        mouseScrollView.scrollWheel(with: try makeScrollEvent(dx: 0, dy: -12, precise: true, phase: 0, momentumPhase: 0))
+        let afterVerticalMouse = mouseScrollView.contentView.bounds.origin.x
+        #expect(abs(afterVerticalMouse - 12) < 0.5)
+        mouseScrollView.scrollWheel(with: try makeScrollEvent(dx: -36, dy: 0, precise: true, phase: 0, momentumPhase: 0))
+        let afterHorizontalMouse = mouseScrollView.contentView.bounds.origin.x
+        #expect(abs(afterHorizontalMouse - 48) < 0.5, "高精度无 phase 鼠标先纵滑后横滑不得锁死纵轴，实际为 \(afterHorizontalMouse)")
+    }
+
+    @Test("暂存坞四层出现与关闭编排：卡片中心向外错峰揭幕、落定零残留、收起干脆归位")
+    func shelfExpandAndCollapseChoreographyResetsCleanly() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (store, _) = makeStore(root: root, defaults: defaults)
+        for idx in 0..<8 {
+            store.addText("编排测试卡片 \(idx)")
+        }
+        let preferences = TopDockShelfPreferences(userDefaults: defaults)
+        preferences.isEnabled = true
+        preferences.autoHoverExpand = false
+
+        let controller = TopDockShelfController(store: store, preferences: preferences)
+        controller.suppressesToast = true
+        controller.shelfAnimationDuration = 0.28
+        defer { controller.discard() }
+
+        controller.syncWithPreferences()
+        controller.toggleShelf()
+        let shelfRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+        #expect(shelfRoot.isMorphAnimatingForTesting, "开启展开动画后应进入 120Hz 形变编排态")
+
+        // 推进展开至自然停泊（约 400ms 预算内必须平稳落定）
+        for _ in 0..<80 where shelfRoot.isMorphAnimatingForTesting {
+            shelfRoot.stepMorphForTesting(dt: 1.0 / 120.0)
+        }
+        #expect(!shelfRoot.isMorphAnimatingForTesting, "展开动画应在合理时长内平滑落定并释放驱动器")
+
+        // 触发关闭并验证收起比展开更干脆，且完成后触发回收回调
+        controller.toggleShelf()
+        #expect(!controller.isShelfVisible)
+        var collapseSteps = 0
+        for _ in 0..<80 where shelfRoot.isMorphAnimatingForTesting {
+            shelfRoot.stepMorphForTesting(dt: 1.0 / 120.0)
+            collapseSteps += 1
+        }
+        #expect(!shelfRoot.isMorphAnimatingForTesting, "关闭动画必须平滑归回刘海并释放驱动器")
+        #expect(collapseSteps < 60, "关闭动画应干脆利落（<500ms），实际步数：\(collapseSteps)")
+    }
+
+    @Test("暂存坞性能红线：百条数据按需懒建 <= 12 张卡片视图，收起空闲休眠彻底销毁面板窗口并可秒速重建")
+    func shelfLazyCardVirtualizationAndIdlePanelRelease() async throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, store, _) = makeController(
+            root: root,
+            defaults: defaults,
+            isEnabled: true,
+            autoHoverExpand: false,
+            thumbnailPurgeDelay: 0.10
+        )
+        defer { controller.discard() }
+
+        for idx in 0..<60 {
+            store.addText("性能虚拟化测试条目 \(idx)")
+        }
+
+        controller.syncWithPreferences()
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+        let firstRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+        #expect(
+            firstRoot.liveCardViewCountForTesting > 0 && firstRoot.liveCardViewCountForTesting <= 12,
+            "60 条数据展开时内存仅应按需实例化可见缓冲区卡片，实际为 \(firstRoot.liveCardViewCountForTesting)"
+        )
+
+        // 收起并等待空闲休眠到期：面板窗口必须彻底销毁归还显存与视图树（0 常驻窗口）。
+        controller.toggleShelf()
+        #expect(!controller.isShelfVisible)
+        await waitUntil { controller.purgeCountForTesting >= 1 && controller.panelWindowForTesting == nil }
+        #expect(controller.panelWindowForTesting == nil, "空闲休眠到期后必须销毁隐藏的 ShelfPanelWindow")
+        #expect(controller.windowCountForTesting == 0, "未开顶边悬停且休眠后窗口总数必须归零")
+
+        // 再次展开：按需重建面板并恢复正常展示，依旧保持 O(可见数) 卡片实例。
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+        let reopenedRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+        #expect(controller.panelWindowForTesting?.isVisible == true)
+        #expect(reopenedRoot.liveCardViewCountForTesting > 0 && reopenedRoot.liveCardViewCountForTesting <= 12)
+    }
 }

@@ -1714,9 +1714,8 @@ public final class ShelfSyncService {
         store?.onLocalItemDeleted = { [weak self] id in
             self?.pushLocalDelete(id: id)
         }
-        // 多端同步开启期间将剪贴板变更检测提速至 0.25s（未变化仅比较整数 changeCount，0 分配 0 CPU），
-        // 做到 Mac 复制后极低延迟同步至手机并直接可粘贴。
-        store?.setPollInterval(0.25)
+        // 多端同步开启期间将剪贴板变更检测提速至 0.35s（配合 Timer Coalescing 容差，兼顾低延迟同步与更低空闲唤醒）。
+        store?.setPollInterval(0.35)
     }
 
     private func observeSystemWake() {

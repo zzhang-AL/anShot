@@ -1095,6 +1095,8 @@ public final class ClipboardHistoryStore {
                 self.pollNow()
             }
         }
+        // 开启 macOS Timer Coalescing 容差，允许内核与系统其它后台中断合并唤醒以显著省电。
+        timer.tolerance = min(0.25, pollInterval * 0.25)
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
         if pasteboard === NSPasteboard.general, silentPasteboardObserver == nil {
@@ -2447,31 +2449,34 @@ public final class ClipboardHistoryStore {
         return NSImage(contentsOf: url)
     }
 
-    /// 生成小尺寸缩略图（ImageIO 降采样，不为长截图解码整图）。
+    /// 生成小尺寸缩略图（ImageIO 降采样并立即解码位图，不为长截图解码整图，避免绘制期主线程现场解压卡顿）。
     public func thumbnail(for item: ShelfClipboardItem, maxPixelSize: Int = 480) -> NSImage? {
         guard let url = item.imageURL else { return nil }
+        if let cgImage = Self.decodedThumbnailCGImage(at: url, maxPixelSize: maxPixelSize) {
+            return NSImage(
+                cgImage: cgImage,
+                size: NSSize(width: cgImage.width, height: cgImage.height)
+            )
+        }
+        return NSImage(contentsOf: url)
+    }
+
+    /// 线程安全的后台降采样与预解码辅助：返回已立即解压完成的 `CGImage`，可在任意后台队列调用。
+    nonisolated public static func decodedThumbnailCGImage(at url: URL, maxPixelSize: Int = 320) -> CGImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
-            return NSImage(contentsOf: url)
+            return nil
         }
         let downsampleOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize),
         ]
-        guard
-            let cgImage = CGImageSourceCreateThumbnailAtIndex(
-                source,
-                0,
-                downsampleOptions as CFDictionary
-            )
-        else {
-            return NSImage(contentsOf: url)
-        }
-        return NSImage(
-            cgImage: cgImage,
-            size: NSSize(width: cgImage.width, height: cgImage.height)
+        return CGImageSourceCreateThumbnailAtIndex(
+            source,
+            0,
+            downsampleOptions as CFDictionary
         )
     }
 

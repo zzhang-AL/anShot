@@ -35,15 +35,19 @@ final class SelectionTranslationController {
     private let onRequestAccessibilityPermission: () -> Void
 
     nonisolated(unsafe) private var globalMonitor: Any?
+    /// 仅在悬浮「翻译」胶囊真正显示的那几秒内挂载，用于监听按键/滚轮即时收起，平时严格 0 监听 0 唤醒。
+    nonisolated(unsafe) private var visibleDismissMonitor: Any?
     private var mouseDownLocation: CGPoint?
     private var probeTask: Task<Void, Never>?
     private var hideButtonTask: Task<Void, Never>?
+    private var releasePanelTask: Task<Void, Never>?
 
     /// 划词读取代次。AX 查询改到后台后，多次探测可能乱序返回；
     /// 只有代次仍是最新的结果才允许弹胶囊或翻译浮窗。
     private var readGeneration = 0
 
-    private lazy var floatingButtonPanel = SelectionTranslateBubblePanel()
+    /// 按需创建的划词悬浮胶囊：隐藏空闲 5 秒后彻底销毁，杜绝毛玻璃窗口与 IOSurface 永久常驻。
+    private var floatingButtonPanelStorage: SelectionTranslateBubblePanel?
     private var pendingFloatingText: String?
     private var pendingAnchorRect: CGRect = .zero
 
@@ -60,6 +64,7 @@ final class SelectionTranslationController {
 
     deinit {
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let visibleDismissMonitor { NSEvent.removeMonitor(visibleDismissMonitor) }
     }
 
     /// 响应全局热键 `⌥D` 或菜单项：异步读取选中文本并弹出独立翻译浮窗。
@@ -137,20 +142,19 @@ final class SelectionTranslationController {
 
     private func installMonitorsIfNeeded() {
         guard globalMonitor == nil else { return }
-        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .keyDown, .scrollWheel]
+        // 平时仅监听鼠标按下/抬起，绝不常驻监听全系统 .keyDown 与 120Hz .scrollWheel，彻底消除后台无效唤醒。
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp]
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             let eventType = event.type
             let location = NSEvent.mouseLocation
             let clickCount = (eventType == .leftMouseUp) ? event.clickCount : 0
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 switch eventType {
                 case .leftMouseDown:
                     self.handleGlobalMouseDown(at: location)
                 case .leftMouseUp:
                     self.handleGlobalMouseUp(at: location, clickCount: clickCount)
-                case .keyDown, .scrollWheel:
-                    self.hideFloatingButton()
                 default:
                     break
                 }
@@ -159,11 +163,28 @@ final class SelectionTranslationController {
         logger.notice("划词悬浮翻译胶囊监听已启用")
     }
 
+    private func installVisibleDismissMonitorIfNeeded() {
+        guard visibleDismissMonitor == nil else { return }
+        visibleDismissMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.hideFloatingButton()
+            }
+        }
+    }
+
+    private func removeVisibleDismissMonitor() {
+        if let visibleDismissMonitor {
+            NSEvent.removeMonitor(visibleDismissMonitor)
+            self.visibleDismissMonitor = nil
+        }
+    }
+
     private func removeMonitors() {
         // 监听卸载后不再需要任何在途探测结果，代次推进让它们全部失效。
         advanceReadGeneration()
         probeTask?.cancel()
         probeTask = nil
+        removeVisibleDismissMonitor()
         if let globalMonitor {
             NSEvent.removeMonitor(globalMonitor)
             self.globalMonitor = nil
@@ -172,7 +193,7 @@ final class SelectionTranslationController {
 
     private func handleGlobalMouseDown(at location: CGPoint) {
         mouseDownLocation = location
-        if floatingButtonPanel.isVisible && !floatingButtonPanel.frame.contains(location) {
+        if let panel = floatingButtonPanelStorage, panel.isVisible, !panel.frame.contains(location) {
             hideFloatingButton()
         }
     }
@@ -203,16 +224,29 @@ final class SelectionTranslationController {
         }
     }
 
+    private func ensureFloatingButtonPanel() -> SelectionTranslateBubblePanel {
+        if let existing = floatingButtonPanelStorage {
+            return existing
+        }
+        let panel = SelectionTranslateBubblePanel()
+        floatingButtonPanelStorage = panel
+        return panel
+    }
+
     private func showFloatingButton(for text: String, near mouseLocation: CGPoint) {
+        releasePanelTask?.cancel()
+        releasePanelTask = nil
         pendingFloatingText = text
         pendingAnchorRect = CGRect(x: mouseLocation.x - 16, y: mouseLocation.y - 16, width: 32, height: 32)
-        floatingButtonPanel.onClick = { [weak self] in
+        let panel = ensureFloatingButtonPanel()
+        panel.onClick = { [weak self] in
             guard let self, let text = self.pendingFloatingText else { return }
             let anchor = self.pendingAnchorRect
             self.hideFloatingButton()
             self.onTranslateText(text, anchor)
         }
-        floatingButtonPanel.show(near: mouseLocation)
+        panel.show(near: mouseLocation)
+        installVisibleDismissMonitorIfNeeded()
 
         hideButtonTask?.cancel()
         hideButtonTask = Task { @MainActor [weak self] in
@@ -225,8 +259,28 @@ final class SelectionTranslationController {
     private func hideFloatingButton() {
         hideButtonTask?.cancel()
         hideButtonTask = nil
+        removeVisibleDismissMonitor()
         pendingFloatingText = nil
-        floatingButtonPanel.hide()
+        guard let panel = floatingButtonPanelStorage else { return }
+        panel.hide()
+        scheduleIdlePanelRelease()
+    }
+
+    /// 悬浮胶囊收起 5 秒未再弹出时彻底销毁毛玻璃窗口并归还堆内存。
+    private func scheduleIdlePanelRelease() {
+        releasePanelTask?.cancel()
+        releasePanelTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled else { return }
+            self.releasePanelTask = nil
+            guard let panel = self.floatingButtonPanelStorage, !panel.isVisible else { return }
+            panel.onClick = nil
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+            self.floatingButtonPanelStorage = nil
+            IdleMemoryReclaimer.shared.schedule()
+        }
     }
 }
 
@@ -272,6 +326,8 @@ final class SelectionTranslateBubblePanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    private var visibilityGeneration: UInt64 = 0
+
     func show(near mouseLocation: CGPoint) {
         let screen = NSScreen.screens.first { $0.frame.contains(mouseLocation) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -287,13 +343,38 @@ final class SelectionTranslateBubblePanel: NSPanel {
         x = max(visible.minX + 8, min(x, visible.maxX - Self.bubbleSize.width - 8))
         y = max(visible.minY + 8, min(y, visible.maxY - Self.bubbleSize.height - 8))
 
+        visibilityGeneration &+= 1
         pillView.resetInteractionState()
         setFrameOrigin(CGPoint(x: x, y: y))
         orderFrontRegardless()
+        AnShotMotion.animateSurfacePresent(
+            self,
+            fromScale: 0.92,
+            offsetY: 4,
+            anchorRatioX: 0.5,
+            anchorRatioY: 0.0,
+            duration: 0.135
+        )
     }
 
-    func hide() {
-        orderOut(nil)
+    func hide(animated: Bool = true) {
+        visibilityGeneration &+= 1
+        let expectedGen = visibilityGeneration
+        guard animated, isVisible, !AnShotMotion.prefersReducedMotion else {
+            orderOut(nil)
+            return
+        }
+        AnShotMotion.animateSurfaceDismiss(
+            self,
+            toScale: 0.94,
+            offsetY: 3,
+            anchorRatioX: 0.5,
+            anchorRatioY: 0.0,
+            duration: 0.095
+        ) { [weak self] in
+            guard let self, self.visibilityGeneration == expectedGen else { return }
+            self.orderOut(nil)
+        }
     }
 }
 
