@@ -189,6 +189,13 @@ object AppUpdateManager {
     val currentState: UpdateState
         get() = currentStateRef.get()
 
+    /** 当前是否正处于下载或完整性校验期（用于防止后台静置清理误杀 UI 进程导致更新中断）。 */
+    val isBusy: Boolean
+        get() = when (currentStateRef.get()) {
+            is UpdateState.Downloading, is UpdateState.Verifying -> true
+            else -> false
+        }
+
     val currentVersionLabel: String
         get() = "v${BuildConfig.VERSION_NAME}"
 
@@ -499,6 +506,14 @@ object AppUpdateManager {
 
         worker.execute {
             val nextState = performCheckSync(appCtx, manual)
+            // 并发守卫：检查回包期间若用户已启动下载或校验，绝不覆写活跃更新态。
+            val latest = currentStateRef.get()
+            if (latest is UpdateState.Downloading || latest is UpdateState.Verifying) {
+                if (onFinished != null) {
+                    mainHandler.post { onFinished(latest) }
+                }
+                return@execute
+            }
             // 静默检查出错或已是最新时，不覆写用户已有的可用态/下载态
             if (manual || nextState is UpdateState.Available || nextState is UpdateState.ReadyToInstall) {
                 publishState(nextState)

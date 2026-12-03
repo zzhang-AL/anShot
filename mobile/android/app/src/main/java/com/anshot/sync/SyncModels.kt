@@ -1,7 +1,13 @@
 package com.anshot.sync
 
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 data class SyncedItem(
     val id: String,
@@ -30,18 +36,181 @@ data class SyncStatus(
 )
 
 /**
- * 极轻量内存有界同步历史仓库（最多保留 50 条最新条目，淘汰时自动删旧缓存图片，严控内存占用）。
+ * 极轻量有界同步历史仓库（最多保留 50 条最新条目，原子持久化至本机私有 filesDir，
+ * 覆盖更新/重启进程秒级恢复；淘汰时自动删旧缓存图片，严控内存与磁盘占用）。
  */
 object SyncRepository {
 
     private const val MAX_ITEMS = 50
+    private const val STORAGE_SCHEMA_VERSION = 1
     private val lock = Any()
     private val itemsMap = LinkedHashMap<String, SyncedItem>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
     @Volatile
+    private var storageFile: File? = null
+    private var persistFuture: ScheduledFuture<*>? = null
+    private val persistScheduler = ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "anshot-history-persist").apply { isDaemon = true }
+    }.apply {
+        setKeepAliveTime(15L, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+        removeOnCancelPolicy = true
+    }
+
+    @Volatile
     var status: SyncStatus = SyncStatus(false, "未连接")
         private set
+
+    /**
+     * 挂载本地持久化文件（仅限 `:sync` 进程调用）；挂载后立即从磁盘恢复历史，
+     * 避免覆盖升级或后台进程重启后剪贴板记录清空。
+     */
+    fun attachStorage(file: File, forceReload: Boolean = false) {
+        val changed: Boolean
+        synchronized(lock) {
+            val sameFile = storageFile?.absolutePath == file.absolutePath
+            if (sameFile && !forceReload) return
+            storageFile = file
+            changed = loadFromDiskLocked(file)
+        }
+        if (changed) {
+            notifyAllListeners()
+        }
+    }
+
+    fun isEmpty(): Boolean = synchronized(lock) { itemsMap.isEmpty() }
+
+    /** 仅用于单元测试模拟进程重启：清空内存与挂载指针，但保留磁盘持久化文件以便重读验证。 */
+    internal fun resetMemoryOnlyForTesting() {
+        synchronized(lock) {
+            persistFuture?.cancel(false)
+            persistFuture = null
+            itemsMap.clear()
+            storageFile = null
+        }
+    }
+
+    /** 立即同步落盘当前快照（主要用于测试或退出前确保数据不丢）。 */
+    fun flushPersistenceNow() {
+        val file: File
+        val payload: String
+        synchronized(lock) {
+            persistFuture?.cancel(false)
+            persistFuture = null
+            file = storageFile ?: return
+            payload = serializeLocked()
+        }
+        writeAtomically(file, payload)
+    }
+
+    private fun schedulePersistLocked() {
+        val file = storageFile ?: return
+        persistFuture?.cancel(false)
+        persistFuture = persistScheduler.schedule({
+            val payload = synchronized(lock) {
+                if (storageFile?.absolutePath != file.absolutePath) return@schedule
+                persistFuture = null
+                serializeLocked()
+            }
+            writeAtomically(file, payload)
+        }, 250L, TimeUnit.MILLISECONDS)
+    }
+
+    private fun serializeLocked(): String {
+        val sorted = itemsMap.values.sortedWith(
+            compareByDescending<SyncedItem> { it.isPinned }
+                .thenByDescending { it.lastUsedAtMs }
+                .thenByDescending { it.seq }
+        )
+        val arr = JSONArray()
+        for (item in sorted) {
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("seq", item.seq)
+                    .put("kind", item.kind)
+                    .put("title", item.title)
+                    .put("textContent", item.textContent)
+                    .put("sourceAppName", item.sourceAppName)
+                    .put("colorHex", item.colorHex)
+                    .put("blobId", item.blobId)
+                    .put("imageMime", item.imageMime)
+                    .put("localImagePath", item.localImagePath ?: "")
+                    .put("isPinned", item.isPinned)
+                    .put("isFavorite", item.isFavorite)
+                    .put("createdAtMs", item.createdAtMs)
+                    .put("lastUsedAtMs", item.lastUsedAtMs)
+                    .put("contentDigest", item.contentDigest)
+                    .put("secondaryDigest", item.secondaryDigest)
+            )
+        }
+        return JSONObject()
+            .put("v", STORAGE_SCHEMA_VERSION)
+            .put("items", arr)
+            .toString()
+    }
+
+    private fun loadFromDiskLocked(file: File): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        val loaded = runCatching {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val arr = root.optJSONArray("items") ?: return@runCatching emptyList<SyncedItem>()
+            val out = ArrayList<SyncedItem>(minOf(arr.length(), MAX_ITEMS))
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                val rawPath = obj.optString("localImagePath", "").takeIf { it.isNotEmpty() }
+                val validPath = rawPath?.takeIf { File(it).isFile }
+                out.add(
+                    SyncedItem(
+                        id = id,
+                        seq = obj.optLong("seq", 0L),
+                        kind = obj.optString("kind", "text"),
+                        title = obj.optString("title", ""),
+                        textContent = obj.optString("textContent", ""),
+                        sourceAppName = obj.optString("sourceAppName", ""),
+                        colorHex = obj.optString("colorHex", ""),
+                        blobId = obj.optString("blobId", ""),
+                        imageMime = obj.optString("imageMime", ""),
+                        localImagePath = validPath,
+                        isPinned = obj.optBoolean("isPinned", false),
+                        isFavorite = obj.optBoolean("isFavorite", false),
+                        createdAtMs = obj.optLong("createdAtMs", 0L),
+                        lastUsedAtMs = obj.optLong("lastUsedAtMs", 0L),
+                        contentDigest = obj.optString("contentDigest", ""),
+                        secondaryDigest = obj.optString("secondaryDigest", "")
+                    )
+                )
+            }
+            out
+        }.getOrDefault(emptyList())
+        if (loaded.isEmpty()) return false
+        var added = false
+        for (item in loaded.take(MAX_ITEMS)) {
+            if (!itemsMap.containsKey(item.id)) {
+                itemsMap[item.id] = item
+                added = true
+            }
+        }
+        return added
+    }
+
+    private fun writeAtomically(target: File, jsonText: String) {
+        runCatching {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(jsonText.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
 
     fun addListener(listener: () -> Unit) {
         listeners.addIfAbsent(listener)
@@ -132,6 +301,7 @@ object SyncRepository {
                     }
                 }
             }
+            schedulePersistLocked()
         }
         notifyAllListeners()
     }
@@ -164,6 +334,7 @@ object SyncRepository {
                 }
             }
             itemsMap[itemId] = updated
+            schedulePersistLocked()
         }
         notifyAllListeners()
     }
@@ -172,6 +343,9 @@ object SyncRepository {
         synchronized(lock) {
             val removed = itemsMap.remove(id)
             removed?.localImagePath?.let { runCatching { File(it).delete() } }
+            if (removed != null) {
+                schedulePersistLocked()
+            }
         }
         notifyAllListeners()
     }
@@ -181,9 +355,17 @@ object SyncRepository {
     }
 
     fun clear() {
+        val fileToDelete: File?
         synchronized(lock) {
+            persistFuture?.cancel(false)
+            persistFuture = null
             itemsMap.values.forEach { it.localImagePath?.let { p -> runCatching { File(p).delete() } } }
             itemsMap.clear()
+            fileToDelete = storageFile
+        }
+        fileToDelete?.let { f ->
+            runCatching { f.delete() }
+            runCatching { File(f.parentFile, "${f.name}.tmp").delete() }
         }
         SyncDeduplicator.reset()
         notifyAllListeners()

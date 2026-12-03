@@ -53,9 +53,13 @@ class SyncBridgeProvider : ContentProvider() {
     }
 
     override fun onCreate(): Boolean {
+        val appCtx = context?.applicationContext
+        if (appCtx != null) {
+            // 进程冷启动第一时间从本机私有 filesDir 恢复持久化同步历史，避免覆盖更新/重启后记录丢失
+            SyncRepository.attachStorage(File(appCtx.filesDir, "sync_history.json"))
+        }
         SyncRepository.addListener(repoBridgeListener)
         // :sync 进程冷启动时自动检查持久化配对配置并静默恢复 WebSocket 长连接
-        val appCtx = context?.applicationContext
         if (appCtx != null) {
             Handler(Looper.getMainLooper()).post {
                 val prefs = SyncPrefs(appCtx)

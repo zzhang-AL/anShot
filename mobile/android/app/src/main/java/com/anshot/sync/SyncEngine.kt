@@ -38,9 +38,11 @@ import java.util.concurrent.TimeUnit
 class SyncEngine(private val appContext: Context) {
 
     private val prefs = SyncPrefs(appContext)
-    private val imageCacheDir = File(appContext.cacheDir, "sync_images").apply { mkdirs() }
+    // 图片持久化至私有 filesDir/sync_images，避免覆盖升级或系统清理 cacheDir 导致历史图片丢失（仍受 50 条上限淘汰控制）
+    private val imageCacheDir = File(appContext.filesDir, "sync_images").apply { mkdirs() }
 
     init {
+        SyncRepository.attachStorage(File(appContext.filesDir, "sync_history.json"))
         SyncDeduplicator.attachPersistence(object : SyncDeduplicator.StatePersistence {
             override fun load(): SyncDeduplicator.PersistedState = prefs.loadDeduplicatorState()
             override fun save(state: SyncDeduplicator.PersistedState) = prefs.saveDeduplicatorState(state)
@@ -194,7 +196,9 @@ class SyncEngine(private val appContext: Context) {
         val currentWs = ws
         if (currentWs != null && running) {
             val useFb = usingFallback && hasFallbackConfigured()
-            sendJson(JSONObject().put("type", "sync").put("since", prefs.lastSeqFor(useFb)))
+            // 若本地仓库为空（如从旧版无持久化版本升级而来），以 since=0 自动拉取房间全量最新历史
+            val effectiveSince = if (SyncRepository.isEmpty()) 0L else prefs.lastSeqFor(useFb)
+            sendJson(JSONObject().put("type", "sync").put("since", effectiveSince))
             sendJson(JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
             if (useFb && LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl) && LanDiscoveryHelper.isWifiTransportActive(appContext)) {
                 probeLanFailbackIfNeeded(force = true)
@@ -560,7 +564,8 @@ class SyncEngine(private val appContext: Context) {
         val useFb = usingFallback && hasFallbackConfigured()
         val base = activeBaseUrl(useFb)
         val key = activeAccessKey(useFb)
-        val sinceSeq = prefs.lastSeqFor(useFb)
+        // 若本地历史为空（如从无本地缓存的旧版升级或首次入房），强制 since=0 全量追平避免旧游标吞掉历史
+        val sinceSeq = if (SyncRepository.isEmpty()) 0L else prefs.lastSeqFor(useFb)
         val routeLabel = activeRouteLabel(useFb)
         val wsBase = when {
             base.startsWith("https://", true) -> "wss://" + base.substring(8)
@@ -819,8 +824,10 @@ class SyncEngine(private val appContext: Context) {
         val seq = env.optLong("seq", 0L)
         prefs.updateLastSeqFor(fromFallback, seq)
 
-        // 严防自回环：跳过本机发出的事件
-        if (env.optString("originDeviceId", "") == prefs.deviceId) return
+        // 严防自回环：实时推送跳过本机发出的事件；
+        // 但历史追平阶段（hello/snapshot，allowAutoWriteClipboard=false）若本地尚未收录该条目，允许恢复展示手机曾发出的旧记录。
+        val isFromSelf = env.optString("originDeviceId", "") == prefs.deviceId
+        if (isFromSelf && (allowAutoWriteClipboard || SyncRepository.findById(id) != null)) return
 
         val op = env.optString("op", "upsert")
         if (op == "delete") {

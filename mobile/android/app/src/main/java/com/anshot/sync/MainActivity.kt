@@ -271,12 +271,12 @@ class MainActivity : AppCompatActivity() {
             }
             SyncBridgeClient.trimRemoteMemory(this)
 
-            // 开启「在后台隐藏」且非跳转相册/扫码/设置等临时离开时，静置 4 秒后销毁前台 Activity 并退出空载 UI 进程，
+            // 开启「在后台隐藏」且非跳转相册/扫码/设置/正在下载更新等临时离开时，静置 4 秒后销毁前台 Activity 并退出空载 UI 进程，
             // 让手机后台真正只保留零界面极轻的 :sync 同步进程（0 View / 0 GL mtrack）
-            if (snap.hideFromRecents && !suppressNextResumeClipboardSync && !isFinishing) {
+            if (snap.hideFromRecents && !suppressNextResumeClipboardSync && !isFinishing && !AppUpdateManager.isBusy && pendingInstallApk == null) {
                 releaseUiInBackgroundRunnable?.let { toastHandler.removeCallbacks(it) }
                 val task = Runnable {
-                    if (!isFinishing && !isDestroyed && !hasWindowFocus()) {
+                    if (!isFinishing && !isDestroyed && !hasWindowFocus() && !AppUpdateManager.isBusy && pendingInstallApk == null) {
                         val fresh = SyncBridgeClient.fetchSnapshot(this)
                         if (fresh.hideFromRecents) {
                             killUiProcessAfterDestroy = true
