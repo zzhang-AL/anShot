@@ -172,14 +172,13 @@ settings:
       SWIFT_OPTIMIZATION_LEVEL: "-Osize"
       # 仅作用于 C/ObjC 源码（本工程主体为 Swift，此项为 MCP SDK 等 C 代码兜底）。
       GCC_OPTIMIZATION_LEVEL: "s"
-      # 链接时优化（LTO）需要两项分别声明：Xcode 的构建设置规范中
-      # `LLVM_LTO` 只驱动 Clang 的 `-flto`，Swift 源码则读取独立的 `SWIFT_LTO`
-      #（对应 `-lto=llvm-full`）。只写前者时 Swift 目标不会参与 LTO。
-      # **实测**：ThinLTO（YES_THIN）在保证代码体积几乎与 Full LTO 持平（仅差数百 KB）的同时，
-      # 可将 universal 双架构链接耗时压低约 45%（GitHub Actions macOS runner 下收益尤其明显）。
-      # 若需极限压榨最后几百 KB，可通过 tools/make-release.sh --lto full 按需开启 Full LTO。
-      LLVM_LTO: YES_THIN
-      SWIFT_LTO: YES_THIN
+      # 链接时优化（LTO）：Swift 6 在 universal 的 x86_64 切片下开启 YES_THIN 会触发
+      # Mach-O 后端重定位缺陷（unsupported relocation with subtraction expression, _symbolic SS），
+      # 且本工程已启用 wholemodule + -Osize + DEAD_CODE_STRIPPING，关闭跨模块 LTO 即可在保证极小体积的
+      # 同时彻底规避 x86_64 链接报错并将 universal 构建进一步提速至 ~2 分钟。
+      # 如仅构建 arm64 且需极限压榨体积，仍可通过 tools/make-release.sh --lto thin|full 按需开启。
+      LLVM_LTO: NO
+      SWIFT_LTO: NO
       ASSETCATALOG_COMPILER_OPTIMIZATION: space
 
 # ─────────────────────────────────────────────────────────────

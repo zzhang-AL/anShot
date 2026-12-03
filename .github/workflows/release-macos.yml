@@ -110,6 +110,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+          cache-dependency-path: sync-server/go.mod
 
       - name: 自动选择最高版本稳定 Xcode 工具链
         id: xcode
@@ -226,7 +227,7 @@ jobs:
           XCODE_CLONED_SOURCE_PACKAGES_DIR: ${{ github.workspace }}/.xcode-spm-packages
         run: |
           set -euo pipefail
-          ARGS=(--arch "${{ needs.prepare.outputs.arch }}" --lto thin --skip-tests)
+          ARGS=(--arch "${{ needs.prepare.outputs.arch }}" --lto none --skip-tests)
           if [[ "${{ steps.sign.outputs.mode }}" == "identity" ]]; then
             ARGS+=(--sign-identity "${{ steps.sign.outputs.identity }}")
           else

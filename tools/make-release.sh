@@ -53,7 +53,7 @@ ARCH="universal"
 RUN_TESTS=1
 SIGNING_MODE="identity"
 CUSTOM_SIGN_IDENTITY="${SIGN_IDENTITY:-}"
-LTO_MODE="thin"
+LTO_MODE="none"
 
 usage() {
     cat <<'EOF'

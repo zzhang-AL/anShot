@@ -1848,6 +1848,9 @@ struct TopDockShelfAndClipboardTests {
     @Test("暂存坞四层出现与关闭编排：卡片中心向外错峰揭幕、落定零残留、收起干脆归位")
     func shelfExpandAndCollapseChoreographyResetsCleanly() throws {
         _ = NSApplication.shared
+        // CI 无头 runner 可能默认开启系统「减弱动态效果」，显式锁定常规动效分支以确定性验证 120Hz 形变编排。
+        AnShotMotion.reduceMotionOverride = false
+        defer { AnShotMotion.reduceMotionOverride = nil }
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let (defaults, suiteName) = try makeDefaults()

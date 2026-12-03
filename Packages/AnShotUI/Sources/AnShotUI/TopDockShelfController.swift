@@ -45,9 +45,10 @@ import QuartzCore
 /// 这里只实现暂存坞真正用到的最小集合。
 private enum ShelfMotion {
 
-    /// 系统「减弱动态效果」。开启时所有位移 / 弹簧动画退化为瞬时切换。
+    /// 系统「减弱动态效果」（统一收口至 `AnShotMotion.prefersReducedMotion`，支持单测隔离注入）。
+    @MainActor
     static var reducesMotion: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        AnShotMotion.prefersReducedMotion
     }
 
     /// 展开与悬停：Apple snappy 缓出 `(0.22, 1.0, 0.36, 1.0)`。
