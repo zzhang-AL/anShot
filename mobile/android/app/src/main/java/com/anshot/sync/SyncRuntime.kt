@@ -37,7 +37,8 @@ object SyncRuntime {
         if (!prefs.isEnabled || !prefs.isConfigured) return@OnPrimaryClipChangedListener
         when (val payload = ClipboardBridge.readLocalClipboardForPush(ctx, forceIgnoreDedup = false)) {
             is ClipboardBridge.LocalClipboardPayload.Text -> ensureEngine(ctx).pushLocalText(payload.value)
-            is ClipboardBridge.LocalClipboardPayload.ImageUri -> ensureEngine(ctx).pushLocalImageUri(payload.uri)
+            is ClipboardBridge.LocalClipboardPayload.ImageUri ->
+                ensureEngine(ctx).pushLocalImageUri(payload.uri, rawClipboardDigest = payload.digest)
             null -> Unit
         }
     }
@@ -138,9 +139,15 @@ object SyncRuntime {
         context: Context,
         uri: Uri,
         isManual: Boolean = false,
+        rawClipboardDigest: String = "",
         onResult: ((SyncEngine.PushStatus) -> Unit)? = null
     ) {
-        ensureEngine(context.applicationContext).pushLocalImageUri(uri, isManual = isManual, onResult = onResult)
+        ensureEngine(context.applicationContext).pushLocalImageUri(
+            uri = uri,
+            isManual = isManual,
+            rawClipboardDigest = rawClipboardDigest,
+            onResult = onResult
+        )
     }
 
     fun deleteItem(context: Context, itemId: String) {

@@ -40,6 +40,13 @@ class SyncEngine(private val appContext: Context) {
     private val prefs = SyncPrefs(appContext)
     private val imageCacheDir = File(appContext.cacheDir, "sync_images").apply { mkdirs() }
 
+    init {
+        SyncDeduplicator.attachPersistence(object : SyncDeduplicator.StatePersistence {
+            override fun load(): SyncDeduplicator.PersistedState = prefs.loadDeduplicatorState()
+            override fun save(state: SyncDeduplicator.PersistedState) = prefs.saveDeduplicatorState(state)
+        })
+    }
+
     // 极精简 OkHttp 配置：单条短保活空闲连接 + 可自动归零的瘦身线程池，最大化压低常驻内存与线程栈
     private val okHttpExecutor = ThreadPoolExecutor(
         0,
@@ -275,13 +282,16 @@ class SyncEngine(private val appContext: Context) {
                 val id = SyncRepository.findIdByContentDigest(digest) ?: UUID.randomUUID().toString()
                 val now = System.currentTimeMillis()
                 val isLink = Regex("""^https?://\S+$""", RegexOption.IGNORE_CASE).matches(text)
-                val isColor = Regex("""^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$""").matches(text)
+                val isHexColor = Regex("""^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$""").matches(text)
+                val isRgbColor = Regex("""^rgba?\(\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*,\s*\d{1,3}%?(\s*,\s*[\d.]+%?)?\s*\)$""", RegexOption.IGNORE_CASE).matches(text)
+                val isColor = isHexColor || isRgbColor
                 val kind = when {
                     isLink -> "link"
                     isColor -> "color"
                     else -> "text"
                 }
                 val title = text.replace(Regex("""\s+"""), " ").take(80)
+                val normalizedColorHex = if (isHexColor) text.uppercase() else ""
                 val payload = JSONObject()
                     .put("v", 1)
                     .put("id", id)
@@ -289,7 +299,8 @@ class SyncEngine(private val appContext: Context) {
                     .put("title", title)
                     .put("textContent", text)
                     .put("sourceAppName", prefs.deviceName)
-                    .put("colorHex", if (isColor) text else "")
+                    .put("colorHex", normalizedColorHex)
+                    .put("contentHash", digest)
                     .put("isPinned", false)
                     .put("isFavorite", false)
                     .put("createdAtMs", now)
@@ -345,6 +356,7 @@ class SyncEngine(private val appContext: Context) {
     fun pushLocalImageUri(
         uri: Uri,
         isManual: Boolean = false,
+        rawClipboardDigest: String = "",
         onResult: ((PushStatus) -> Unit)? = null
     ) {
         val keys = activeKeys
@@ -358,10 +370,12 @@ class SyncEngine(private val appContext: Context) {
             val status = runCatching {
                 val compressed = compressImageUri(uri) ?: return@runCatching PushStatus.FAILED
                 val digest = SyncDeduplicator.imageBytesDigest(compressed.bytes)
+                val rawSha256 = SyncDeduplicator.rawBytesSha256(compressed.bytes)
                 val decision = SyncDeduplicator.checkAndReserveOutgoing(
                     digest = digest,
                     isManual = isManual,
-                    existingLatestDigest = SyncRepository.latestContentDigest()
+                    existingLatestDigest = SyncRepository.latestContentDigest(),
+                    rawClipboardDigest = rawClipboardDigest
                 )
                 if (decision == SyncDeduplicator.OutgoingDecision.SKIP_DUPLICATE) {
                     return@runCatching PushStatus.DUPLICATE
@@ -382,7 +396,9 @@ class SyncEngine(private val appContext: Context) {
                 val localFile = File(imageCacheDir, "$blobId.jpg")
                 localFile.writeBytes(compressed.bytes)
 
-                val id = SyncRepository.findIdByContentDigest(digest) ?: UUID.randomUUID().toString()
+                val id = SyncRepository.findIdByContentDigest(digest)
+                    ?: (if (rawClipboardDigest.isNotEmpty()) SyncRepository.findIdByContentDigest(rawClipboardDigest) else null)
+                    ?: UUID.randomUUID().toString()
                 val now = System.currentTimeMillis()
                 val payload = JSONObject()
                     .put("v", 1)
@@ -394,6 +410,7 @@ class SyncEngine(private val appContext: Context) {
                     .put("pixelWidth", compressed.width)
                     .put("pixelHeight", compressed.height)
                     .put("blobId", blobId)
+                    .put("contentHash", rawSha256)
                     .put("isPinned", false)
                     .put("isFavorite", false)
                     .put("createdAtMs", now)
@@ -433,14 +450,15 @@ class SyncEngine(private val appContext: Context) {
                         isFavorite = false,
                         createdAtMs = now,
                         lastUsedAtMs = now,
-                        contentDigest = digest
+                        contentDigest = digest,
+                        secondaryDigest = rawClipboardDigest
                     )
                 )
                 PushStatus.SENT
             }.getOrDefault(PushStatus.FAILED)
 
             if (status == PushStatus.FAILED && reservedDigest != null) {
-                SyncDeduplicator.rollbackOutgoing(reservedDigest!!)
+                SyncDeduplicator.rollbackOutgoing(reservedDigest!!, rawClipboardDigest)
             }
             onResult?.invoke(status)
         }
@@ -755,6 +773,9 @@ class SyncEngine(private val appContext: Context) {
                         applyRemoteEnvelope(it, allowAutoWriteClipboard = false, fromFallback = fromFallback)
                     }
                 }
+                SyncRepository.latestContentDigest()?.let { topDigest ->
+                    SyncDeduplicator.syncLatestKnownDigest(topDigest)
+                }
                 val seq = msg.optLong("seq", 0L)
                 prefs.updateLastSeqFor(fromFallback, seq)
                 publishConnectedStatus(fromFallback)
@@ -846,6 +867,14 @@ class SyncEngine(private val appContext: Context) {
         if (textDigest.isNotEmpty()) {
             SyncDeduplicator.recordRemoteContent(textDigest, isLatest = allowAutoWriteClipboard)
         }
+        val remoteContentHash = data.optString("contentHash", "")
+        val existingById = SyncRepository.findById(id)
+        val isOnlyPinFavUpdate = existingById != null &&
+            existingById.kind == kind &&
+            (existingById.textContent == text && existingById.blobId == blobId) &&
+            (existingById.isPinned != data.optBoolean("isPinned", false) ||
+                existingById.isFavorite != data.optBoolean("isFavorite", false))
+        val shouldAutoWrite = allowAutoWriteClipboard && !isOnlyPinFavUpdate
 
         val item = SyncedItem(
             id = id,
@@ -862,13 +891,21 @@ class SyncEngine(private val appContext: Context) {
             isFavorite = data.optBoolean("isFavorite", false),
             createdAtMs = createdAt,
             lastUsedAtMs = lastUsedAt,
-            contentDigest = textDigest
+            contentDigest = textDigest,
+            secondaryDigest = if (kind == "image" && remoteContentHash.isNotEmpty()) "raw:$remoteContentHash" else ""
         )
         SyncRepository.upsert(item)
 
         if (kind == "image" && blobId.isNotEmpty() && prefs.syncImages) {
-            downloadBlobAsync(id, blobId, encrypted, imageMime, keys, allowAutoWriteClipboard, fromFallback)
-        } else if (allowAutoWriteClipboard && text.isNotEmpty()) {
+            val existingImageFile = existingById?.localImagePath?.let { File(it) }?.takeIf { it.exists() }
+            if (existingImageFile != null && existingById.blobId == blobId) {
+                if (shouldAutoWrite) {
+                    ClipboardBridge.writeRemoteImage(appContext, existingImageFile, existingById.contentDigest)
+                }
+            } else {
+                downloadBlobAsync(id, blobId, encrypted, imageMime, keys, shouldAutoWrite, fromFallback, remoteContentHash)
+            }
+        } else if (shouldAutoWrite && text.isNotEmpty()) {
             // 收到 Mac/其他端实时推送的文本，立刻写入 Android 系统剪贴板，切回任意 App 直接粘贴！
             ClipboardBridge.writeRemoteText(appContext, text)
         }
@@ -881,7 +918,8 @@ class SyncEngine(private val appContext: Context) {
         mime: String,
         keys: AnShotCrypto.DerivedKeys,
         autoWriteClipboard: Boolean,
-        fromFallback: Boolean
+        fromFallback: Boolean,
+        remoteContentHash: String = ""
     ) {
         val baseUrl = activeBaseUrl(fromFallback)
         val key = activeAccessKey(fromFallback)
@@ -899,8 +937,9 @@ class SyncEngine(private val appContext: Context) {
                     val outFile = File(imageCacheDir, "$blobId.$ext")
                     outFile.writeBytes(plain)
                     val imgDigest = SyncDeduplicator.imageBytesDigest(plain)
+                    val secondary = if (remoteContentHash.isNotEmpty()) "raw:$remoteContentHash" else ""
                     SyncDeduplicator.recordRemoteContent(imgDigest, isLatest = autoWriteClipboard)
-                    SyncRepository.attachLocalImage(itemId, outFile.absolutePath, imgDigest)
+                    SyncRepository.attachLocalImage(itemId, outFile.absolutePath, imgDigest, secondary)
                     if (autoWriteClipboard) {
                         ClipboardBridge.writeRemoteImage(appContext, outFile, imgDigest)
                     }

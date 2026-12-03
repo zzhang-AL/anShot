@@ -145,6 +145,24 @@ class SyncPrefs(context: Context) {
             .commit()
     }
 
+    fun loadDeduplicatorState(): SyncDeduplicator.PersistedState = SyncDeduplicator.PersistedState(
+        lastClipboardDigest = sp.getString("dedup_last_clip_digest", "") ?: "",
+        lastClipboardTimestampMs = sp.getLong("dedup_last_clip_ts", 0L),
+        lastRemoteWrittenDigest = sp.getString("dedup_last_remote_digest", "") ?: "",
+        lastRemoteWrittenAtMs = sp.getLong("dedup_last_remote_at", 0L),
+        latestKnownDigest = sp.getString("dedup_latest_known_digest", "") ?: ""
+    )
+
+    fun saveDeduplicatorState(state: SyncDeduplicator.PersistedState) {
+        sp.edit()
+            .putString("dedup_last_clip_digest", state.lastClipboardDigest)
+            .putLong("dedup_last_clip_ts", state.lastClipboardTimestampMs)
+            .putString("dedup_last_remote_digest", state.lastRemoteWrittenDigest)
+            .putLong("dedup_last_remote_at", state.lastRemoteWrittenAtMs)
+            .putString("dedup_latest_known_digest", state.latestKnownDigest)
+            .apply()
+    }
+
     fun clearPairing() {
         sp.edit()
             .putBoolean("enabled", false)
@@ -155,6 +173,11 @@ class SyncPrefs(context: Context) {
             .putString("fallback_access_key", "")
             .putLong("last_seq", 0L)
             .putLong("fallback_last_seq", 0L)
+            .remove("dedup_last_clip_digest")
+            .remove("dedup_last_clip_ts")
+            .remove("dedup_last_remote_digest")
+            .remove("dedup_last_remote_at")
+            .remove("dedup_latest_known_digest")
             .commit()
     }
 }

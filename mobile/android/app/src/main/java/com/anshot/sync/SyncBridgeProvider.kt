@@ -241,7 +241,7 @@ class SyncBridgeProvider : ContentProvider() {
                 SyncRuntime.startIfNeeded(ctx)
                 var resultStatus = SyncEngine.PushStatus.SENT
                 val latch = CountDownLatch(1)
-                SyncRuntime.pushImage(ctx, Uri.parse(uriStr), isManual = isManual) { st ->
+                SyncRuntime.pushImage(ctx, Uri.parse(uriStr), isManual = isManual, rawClipboardDigest = preDigest) { st ->
                     resultStatus = st
                     latch.countDown()
                 }

@@ -18,7 +18,8 @@ data class SyncedItem(
     val isFavorite: Boolean,
     val createdAtMs: Long,
     val lastUsedAtMs: Long,
-    val contentDigest: String = ""
+    val contentDigest: String = "",
+    val secondaryDigest: String = ""
 )
 
 data class SyncStatus(
@@ -81,10 +82,12 @@ object SyncRepository {
                 val d = item.contentDigest.ifEmpty {
                     if (item.kind != "image" && item.textContent.isNotEmpty()) SyncDeduplicator.textDigest(item.textContent) else ""
                 }
-                d == digest
+                d == digest || (item.secondaryDigest.isNotEmpty() && item.secondaryDigest == digest)
             }?.id
         }
     }
+
+    fun findById(id: String): SyncedItem? = synchronized(lock) { itemsMap[id] }
 
     fun upsert(item: SyncedItem) {
         synchronized(lock) {
@@ -93,14 +96,21 @@ object SyncRepository {
                 prev?.contentDigest?.takeIf { it.isNotEmpty() }
                     ?: if (item.kind != "image" && item.textContent.isNotEmpty()) SyncDeduplicator.textDigest(item.textContent) else ""
             }
+            val resolvedSecondary = item.secondaryDigest.ifEmpty { prev?.secondaryDigest.orEmpty() }
             val merged = item.copy(
                 localImagePath = item.localImagePath ?: prev?.localImagePath,
-                contentDigest = resolvedDigest
+                contentDigest = resolvedDigest,
+                secondaryDigest = resolvedSecondary
             )
             // 同内容去重：若仓库中已有不同 ID 但内容完全一致的旧条目，先移除旧重复项再写入最新状态
-            if (resolvedDigest.isNotEmpty()) {
+            if (resolvedDigest.isNotEmpty() || resolvedSecondary.isNotEmpty()) {
                 val dupIds = itemsMap.values
-                    .filter { it.id != merged.id && it.contentDigest == resolvedDigest }
+                    .filter { existing ->
+                        existing.id != merged.id && (
+                            (resolvedDigest.isNotEmpty() && (existing.contentDigest == resolvedDigest || existing.secondaryDigest == resolvedDigest)) ||
+                                (resolvedSecondary.isNotEmpty() && (existing.contentDigest == resolvedSecondary || existing.secondaryDigest == resolvedSecondary))
+                            )
+                    }
                     .map { it.id }
                 for (dupId in dupIds) {
                     val old = itemsMap.remove(dupId)
@@ -126,13 +136,34 @@ object SyncRepository {
         notifyAllListeners()
     }
 
-    fun attachLocalImage(itemId: String, localPath: String, contentDigest: String = "") {
+    fun attachLocalImage(itemId: String, localPath: String, contentDigest: String = "", secondaryDigest: String = "") {
         synchronized(lock) {
             val cur = itemsMap[itemId] ?: return
-            itemsMap[itemId] = cur.copy(
+            val resolvedDigest = contentDigest.ifEmpty { cur.contentDigest }
+            val resolvedSecondary = secondaryDigest.ifEmpty { cur.secondaryDigest }
+            val updated = cur.copy(
                 localImagePath = localPath,
-                contentDigest = contentDigest.ifEmpty { cur.contentDigest }
+                contentDigest = resolvedDigest,
+                secondaryDigest = resolvedSecondary
             )
+            // 图片下载完成后补齐真实字节指纹，一并合并清理仓库里内容完全一致的旧重复图片条目
+            if (resolvedDigest.isNotEmpty() || resolvedSecondary.isNotEmpty()) {
+                val dupIds = itemsMap.values
+                    .filter { existing ->
+                        existing.id != itemId && (
+                            (resolvedDigest.isNotEmpty() && (existing.contentDigest == resolvedDigest || existing.secondaryDigest == resolvedDigest)) ||
+                                (resolvedSecondary.isNotEmpty() && (existing.contentDigest == resolvedSecondary || existing.secondaryDigest == resolvedSecondary))
+                            )
+                    }
+                    .map { it.id }
+                for (dupId in dupIds) {
+                    val old = itemsMap.remove(dupId)
+                    if (old != null && old.localImagePath != localPath) {
+                        old.localImagePath?.let { runCatching { File(it).delete() } }
+                    }
+                }
+            }
+            itemsMap[itemId] = updated
         }
         notifyAllListeners()
     }

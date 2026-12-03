@@ -149,4 +149,82 @@ class SyncDeduplicatorTest {
         assertFalse(LanDiscoveryHelper.isTailscaleUrl("http://198.18.0.1:8787"))
         assertFalse(LanDiscoveryHelper.isTailscaleUrl("http://192.168.31.36:8787"))
     }
+
+    @Test
+    fun `原始剪贴板图片指纹与压缩图指纹并存去重，不因压缩覆盖引发反复重推`() {
+        val rawClipDigest = SyncDeduplicator.imageBytesDigest(byteArrayOf(10, 20, 30, 40))
+        val compressedDigest = SyncDeduplicator.imageBytesDigest(byteArrayOf(99, 88, 77))
+
+        assertTrue(SyncDeduplicator.shouldAutoPushClipboard(rawClipDigest, clipTimestampMs = 1000L))
+        assertEquals(
+            SyncDeduplicator.OutgoingDecision.ALLOW_NEW,
+            SyncDeduplicator.checkAndReserveOutgoing(
+                digest = compressedDigest,
+                isManual = false,
+                nowMs = 1000L,
+                rawClipboardDigest = rawClipDigest
+            )
+        )
+
+        // 即使之后 Mac 同步来其他内容刷新了 latestKnownDigest，手机剪贴板仍停留在原图时也不得再次触发自动推送
+        val macNewText = SyncDeduplicator.textDigest("Mac 新复制内容")
+        SyncDeduplicator.recordRemoteContent(macNewText, isLatest = true)
+        assertFalse(
+            "压缩图发送不得覆写原始剪贴板图片指纹，避免下次读到同一原图反复回推",
+            SyncDeduplicator.shouldAutoPushClipboard(rawClipDigest, clipTimestampMs = 1000L)
+        )
+    }
+
+    @Test
+    fun `去重状态持久化后模拟进程重启仍能拦截旧剪贴板内容回环`() {
+        var persisted = SyncDeduplicator.PersistedState()
+        val fakeStore = object : SyncDeduplicator.StatePersistence {
+            override fun load(): SyncDeduplicator.PersistedState = persisted
+            override fun save(state: SyncDeduplicator.PersistedState) {
+                persisted = state
+            }
+        }
+
+        SyncDeduplicator.attachPersistence(fakeStore)
+        val macDigest = SyncDeduplicator.textDigest("Mac 同步来的文本")
+        SyncDeduplicator.markRemoteWrittenToClipboard(macDigest, nowMs = 50_000L)
+
+        // 模拟 :sync 进程被系统杀掉后冷启动：先解除持久化再清空内存，再重新挂载持久化恢复状态
+        SyncDeduplicator.attachPersistence(null)
+        SyncDeduplicator.reset()
+        SyncDeduplicator.attachPersistence(fakeStore)
+
+        assertFalse(
+            "进程重启恢复持久化指纹后，仍必须拦截系统剪贴板里的同一条旧远端文本",
+            SyncDeduplicator.shouldAutoPushClipboard(macDigest, clipTimestampMs = 50_000L)
+        )
+        SyncDeduplicator.attachPersistence(null)
+    }
+
+    @Test
+    fun `图片下载补齐字节指纹后自动合并仓库中的同图重复项`() {
+        val imgDigest = SyncDeduplicator.imageBytesDigest(byteArrayOf(7, 8, 9, 10))
+        SyncRepository.upsert(
+            SyncedItem(
+                id = "img-old", seq = 1, kind = "image", title = "图片 1",
+                textContent = "", sourceAppName = "Mac", colorHex = "",
+                blobId = "b1", imageMime = "image/jpeg", localImagePath = "/tmp/old.jpg",
+                isPinned = false, isFavorite = false, createdAtMs = 1000L, lastUsedAtMs = 1000L,
+                contentDigest = imgDigest
+            )
+        )
+        SyncRepository.upsert(
+            SyncedItem(
+                id = "img-new", seq = 2, kind = "image", title = "图片 2",
+                textContent = "", sourceAppName = "Mac", colorHex = "",
+                blobId = "b2", imageMime = "image/jpeg", localImagePath = null,
+                isPinned = false, isFavorite = false, createdAtMs = 2000L, lastUsedAtMs = 2000L,
+                contentDigest = ""
+            )
+        )
+        SyncRepository.attachLocalImage("img-new", "/tmp/new.jpg", imgDigest)
+        val snap = SyncRepository.snapshot()
+        assertEquals(1, snap.size)
+        assertEquals("img-new", snap.first().id)
+    }
 }

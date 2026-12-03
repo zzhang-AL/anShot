@@ -193,7 +193,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
             }
 
             is ClipboardBridge.LocalClipboardPayload.ImageUri -> {
-                SyncRuntime.pushImage(appCtx, payload.uri, isManual = false)
+                SyncRuntime.pushImage(appCtx, payload.uri, isManual = false, rawClipboardDigest = payload.digest)
                 true
             }
         }
