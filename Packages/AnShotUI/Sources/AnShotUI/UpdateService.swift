@@ -155,24 +155,26 @@ enum UpdateCheckError: LocalizedError, Sendable {
 @MainActor
 final class UpdateService {
 
-    /// 契约指定的端点。
+    /// 分端发布后通过 Releases 列表按平台筛选，避免被 Android / 服务端发版覆盖 `/releases/latest`。
     static let latestReleaseEndpoint = URL(
-        string: "https://api.github.com/repos/zzhang-AL/anShot/releases/latest"
+        string: "https://api.github.com/repos/zzhang-AL/anShot/releases?per_page=30"
     )!
 
     /// 手动下载的兜底入口（所有失败态都保留它）。
     static let releasesPage = URL(string: "https://github.com/zzhang-AL/anShot/releases")!
 
     private enum CacheKey {
-        static let etag = "update.latestRelease.etag"
-        static let body = "update.latestRelease.body"
+        // 切换为列表端点后使用独立缓存键，避免复用旧版 `/releases/latest` 的 ETag。
+        static let etag = "update.macosReleases.etag"
+        static let body = "update.macosReleases.body"
     }
 
-    private let session: URLSession
+    private let injectedSession: URLSession?
     private let defaults: UserDefaults
 
-    init(session: URLSession = .shared, defaults: UserDefaults = .standard) {
-        self.session = session
+    /// - Parameter session: 测试可注入自定义 `URLSession`；生产路径传 `nil` 时按次使用零缓存 ephemeral 会话并用完即毁。
+    init(session: URLSession? = nil, defaults: UserDefaults = .standard) {
+        self.injectedSession = session
         self.defaults = defaults
     }
 
@@ -208,9 +210,29 @@ final class UpdateService {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
+        let ephemeralSession: URLSession?
+        let activeSession: URLSession
+        if let injectedSession {
+            ephemeralSession = nil
+            activeSession = injectedSession
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 30
+            let created = URLSession(configuration: config)
+            ephemeralSession = created
+            activeSession = created
+        }
+        defer {
+            ephemeralSession?.finishTasksAndInvalidate()
+        }
+
         let fetched: (Data, URLResponse)
         do {
-            fetched = try await session.data(for: request)
+            fetched = try await activeSession.data(for: request)
         } catch {
             throw UpdateCheckError.network(error.localizedDescription)
         }
@@ -222,25 +244,35 @@ final class UpdateService {
 
         switch http.statusCode {
         case 200:
-            let payload = try decode(data)
-            // ETag 与响应体一起缓存；二者必须成对，否则 304 时无从还原。
+            let payloads = try decode(data)
+            let picked = try pickLatestMacOSReleaseWithPayload(from: payloads)
+            // ETag 与精简后的目标平台单条发布体成对缓存：避免把 30 条数百 KB 全量 JSON 塞进 UserDefaults 常驻内存。
             if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
                 defaults.set(etag, forKey: CacheKey.etag)
             } else {
                 defaults.removeObject(forKey: CacheKey.etag)
             }
-            defaults.set(data, forKey: CacheKey.body)
+            if let rawPayload = picked?.payload, let compact = try? JSONEncoder().encode([rawPayload]) {
+                defaults.set(compact, forKey: CacheKey.body)
+            } else if let empty = try? JSONEncoder().encode([GitHubRelease]()) {
+                defaults.set(empty, forKey: CacheKey.body)
+            } else {
+                defaults.set(data, forKey: CacheKey.body)
+            }
+            guard let release = picked?.release else {
+                return .noRelease
+            }
             return result(
-                from: try makeRelease(from: payload),
+                from: release,
                 currentVersion: currentVersion,
                 currentBuild: currentBuild
             )
 
         case 304:
-            // 与上次相同的 release。缓存缺失或损坏时不能当成「无更新」，
+            // 与上次相同的 release 列表。缓存缺失或损坏时不能当成「无更新」，
             // 必须去掉条件重发一次（304 只可能出现在我们带了 ETag 的请求上）。
             guard let cached = defaults.data(forKey: CacheKey.body),
-                  let payload = try? decode(cached)
+                  let payloads = try? decode(cached)
             else {
                 defaults.removeObject(forKey: CacheKey.etag)
                 defaults.removeObject(forKey: CacheKey.body)
@@ -250,8 +282,11 @@ final class UpdateService {
                     sendingConditionalRequest: false
                 )
             }
+            guard let release = try pickLatestMacOSRelease(from: payloads) else {
+                return .noRelease
+            }
             return result(
-                from: try makeRelease(from: payload),
+                from: release,
                 currentVersion: currentVersion,
                 currentBuild: currentBuild
             )
@@ -269,18 +304,101 @@ final class UpdateService {
 
     // MARK: - 解码
 
-    private func decode(_ data: Data) throws -> GitHubRelease {
-        do {
-            return try JSONDecoder().decode(GitHubRelease.self, from: data)
-        } catch {
-            throw UpdateCheckError.invalidResponse
+    /// 优先按 `/releases` 数组解码，同时向后兼容单个 Release JSON 对象。
+    private func decode(_ data: Data) throws -> [GitHubRelease] {
+        let decoder = JSONDecoder()
+        if let list = try? decoder.decode([GitHubRelease].self, from: data) {
+            return list
         }
+        if let single = try? decoder.decode(GitHubRelease.self, from: data) {
+            return [single]
+        }
+        throw UpdateCheckError.invalidResponse
+    }
+
+    /// 从 Release 列表中挑选版本号最高的正式 macOS 发布版本。
+    ///
+    /// - 过滤草稿与预发布版本；
+    /// - 仅匹配 `macos-v*` 独立标签及历史合并发布的 `v*` 标签，严格跳过 `android-*`、`server-*` 等其他端；
+    /// - 要求包含可安装的 macOS `.zip` 资产（避免误选纯服务端/安卓或空标签）；
+    /// - 多条匹配时按语义版本与构建号选最高版本，防止补发旧分支热修遮挡最新版本。
+    private func pickLatestMacOSRelease(from payloads: [GitHubRelease]) throws -> UpdateRelease? {
+        try pickLatestMacOSReleaseWithPayload(from: payloads)?.release
+    }
+
+    private func pickLatestMacOSReleaseWithPayload(
+        from payloads: [GitHubRelease]
+    ) throws -> (release: UpdateRelease, payload: GitHubRelease)? {
+        var best: (release: UpdateRelease, payload: GitHubRelease)?
+        for payload in payloads {
+            if payload.draft == true || payload.prerelease == true {
+                continue
+            }
+            guard Self.isMacOSTag(payload.tagName) else {
+                continue
+            }
+            guard Self.pickZip(from: payload.assets) != nil else {
+                continue
+            }
+            guard let candidate = try? makeRelease(from: payload) else {
+                continue
+            }
+            if let currentBest = best {
+                if Self.isNewer(
+                    releaseVersion: candidate.version,
+                    releaseBuild: candidate.buildNumber,
+                    currentVersion: currentBest.release.version,
+                    currentBuild: currentBest.release.buildNumber
+                ) {
+                    best = (candidate, payload)
+                }
+            } else {
+                best = (candidate, payload)
+            }
+        }
+        return best
+    }
+
+    /// 判断 tag 是否属于 macOS 发布轨道（支持 `macos-v*` 与历史 `v*`，排除其他端前缀）。
+    static func isMacOSTag(_ rawTag: String) -> Bool {
+        let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("android-") || lower.hasPrefix("server-") || lower.hasPrefix("ios-") {
+            return false
+        }
+        if lower.hasPrefix("macos-") {
+            let remainder = String(trimmed.dropFirst("macos-".count))
+            return AppVersion(remainder) != nil
+        }
+        return AppVersion(trimmed) != nil
+    }
+
+    /// 从 macOS 发布标签或标题解析语义版本号（自动剥离 `macos-` 前缀）。
+    static func parseMacOSVersion(tagName: String, releaseName: String? = nil) -> AppVersion? {
+        let trimmed = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("android-") || lower.hasPrefix("server-") || lower.hasPrefix("ios-") {
+            return nil
+        }
+        if lower.hasPrefix("macos-") {
+            let remainder = String(trimmed.dropFirst("macos-".count))
+            if let version = AppVersion(remainder) {
+                return version
+            }
+        }
+        if let version = AppVersion(trimmed) {
+            return version
+        }
+        if let releaseName {
+            return AppVersion(releaseName)
+        }
+        return nil
     }
 
     private func makeRelease(from payload: GitHubRelease) throws -> UpdateRelease {
-        // tag 是唯一权威来源；有些仓库把版本写在标题里而没有 tag 前缀，
-        // 因此标题作为第二次尝试，而不是直接判失败。
-        guard let version = AppVersion(payload.tagName) ?? AppVersion(payload.name ?? "") else {
+        // tag 是唯一权威来源；支持新规范 `macos-v1.2.3` 与历史 `v1.2.3`。
+        guard let version = Self.parseMacOSVersion(tagName: payload.tagName, releaseName: payload.name) else {
             throw UpdateCheckError.unparsableVersion(payload.tagName)
         }
         let buildNumber = Self.extractBuildNumber(from: payload.tagName)
@@ -430,14 +548,16 @@ final class UpdateService {
 
 // MARK: - GitHub JSON
 
-/// `/releases/latest` 的响应。只声明用得到的字段：
+/// GitHub Release 响应模型。只声明用得到的字段：
 /// 多声明一个字段就多一处「上游改名即解码失败」的风险。
-private struct GitHubRelease: Decodable {
+private struct GitHubRelease: Codable {
     let tagName: String
     let name: String?
     let body: String?
     let htmlURL: String
     let publishedAt: String?
+    let draft: Bool?
+    let prerelease: Bool?
     let assets: [GitHubAsset]
 
     enum CodingKeys: String, CodingKey {
@@ -446,11 +566,13 @@ private struct GitHubRelease: Decodable {
         case body
         case htmlURL = "html_url"
         case publishedAt = "published_at"
+        case draft
+        case prerelease
         case assets
     }
 }
 
-private struct GitHubAsset: Decodable {
+private struct GitHubAsset: Codable {
     let name: String
     let size: Int?
     let browserDownloadURL: String

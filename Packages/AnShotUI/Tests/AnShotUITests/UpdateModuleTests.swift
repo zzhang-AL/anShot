@@ -370,6 +370,151 @@ struct UpdateModuleTests {
         let emptyResult = try await service.check(currentVersion: v123, currentBuild: 16)
         #expect(emptyResult == .noRelease)
     }
+
+    @Test("UpdateService 分端列表筛选：跳过 Android/服务端/滚动标签，正确识别 macos-v* 并兼容历史 v*")
+    func updateServicePerPlatformReleaseListFiltering() async throws {
+        let suite = "com.anshot.test.update-platform-filter.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UpdateMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let service = UpdateService(session: session, defaults: defaults)
+
+        #expect(UpdateService.isMacOSTag("macos-v1.2.4"))
+        #expect(UpdateService.isMacOSTag("v1.1.3"))
+        #expect(!UpdateService.isMacOSTag("android-v9.9.9"))
+        #expect(!UpdateService.isMacOSTag("android-latest"))
+        #expect(!UpdateService.isMacOSTag("server-v9.9.9"))
+        #expect(UpdateService.parseMacOSVersion(tagName: "macos-v1.2.4") == AppVersion("1.2.4"))
+        #expect(UpdateService.parseMacOSVersion(tagName: "android-v9.9.9") == nil)
+
+        let sha = String(repeating: "b", count: 64)
+        let mixedListPayload = """
+        [
+          {
+            "tag_name": "android-latest",
+            "name": "anShot Android Latest (v2.0.0)",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/android-latest",
+            "assets": [
+              { "name": "anShot-Sync-Android.apk", "size": 2000000, "browser_download_url": "https://example.com/a.apk" }
+            ]
+          },
+          {
+            "tag_name": "android-v2.0.0",
+            "name": "anShot Android v2.0.0 (build 90)",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/android-v2.0.0",
+            "assets": [
+              { "name": "anShot-Sync-Android.apk", "size": 2000000, "browser_download_url": "https://example.com/a2.apk" }
+            ]
+          },
+          {
+            "tag_name": "server-v3.0.0",
+            "name": "anShot Sync Server v3.0.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/server-v3.0.0",
+            "assets": [
+              { "name": "anshot-sync-server-linux-amd64", "size": 6000000, "browser_download_url": "https://example.com/s" }
+            ]
+          },
+          {
+            "tag_name": "macos-v1.9.0-rc.1",
+            "name": "anShot macOS v1.9.0-rc.1 (build 99)",
+            "draft": false,
+            "prerelease": true,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/macos-v1.9.0-rc.1",
+            "assets": [
+              { "name": "anShot-1.9.0-rc.1.zip", "size": 4000000, "browser_download_url": "https://example.com/rc.zip" }
+            ]
+          },
+          {
+            "tag_name": "macos-v1.1.4",
+            "name": "anShot macOS v1.1.4 (build 69)",
+            "body": "修复暂存坞横向滑动",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/macos-v1.1.4",
+            "published_at": "2026-12-03T10:00:00Z",
+            "assets": [
+              {
+                "name": "anShot-1.1.4.zip",
+                "size": 4500000,
+                "browser_download_url": "https://example.com/anShot-1.1.4.zip",
+                "digest": "sha256:\(sha)"
+              }
+            ]
+          },
+          {
+            "tag_name": "v1.1.3",
+            "name": "anShot v1.1.3 (build 68)",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/v1.1.3",
+            "assets": [
+              {
+                "name": "anShot-1.1.3.zip",
+                "size": 4400000,
+                "browser_download_url": "https://example.com/anShot-1.1.3.zip"
+              }
+            ]
+          }
+        ]
+        """
+
+        UpdateMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, Data(mixedListPayload.utf8))
+        }
+
+        let v113 = try #require(AppVersion("1.1.3"))
+        let res = try await service.check(currentVersion: v113, currentBuild: 68)
+        guard case .available(let release) = res else {
+            Issue.record("期望筛选出 macos-v1.1.4，实际为 \(res)")
+            return
+        }
+        #expect(release.tag == "macos-v1.1.4")
+        #expect(release.version == AppVersion("1.1.4"))
+        #expect(release.buildNumber == 69)
+        #expect(release.expectedSHA256 == sha)
+
+        // 若列表中只有其他端发布，必须返回 .noRelease，绝不误报或报错。
+        let onlyOtherPlatforms = """
+        [
+          {
+            "tag_name": "android-v2.0.0",
+            "name": "anShot Android v2.0.0 (build 90)",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/zzhang-AL/anShot/releases/tag/android-v2.0.0",
+            "assets": [
+              { "name": "anShot-Sync-Android.apk", "size": 2000000, "browser_download_url": "https://example.com/a2.apk" }
+            ]
+          }
+        ]
+        """
+        UpdateMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, Data(onlyOtherPlatforms.utf8))
+        }
+        let noMacResult = try await service.check(currentVersion: v113, currentBuild: 68)
+        #expect(noMacResult == .noRelease)
+    }
 }
 
 /// 隔离网络测试桩，避免测试过程中发起真实 GitHub HTTP 请求。
