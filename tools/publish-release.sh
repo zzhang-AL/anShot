@@ -81,7 +81,8 @@ fi
 
 TAG="v${VERSION}"
 TITLE="anShot ${TAG}"
-STAGE_DIR="${ROOT}/dist/publish-${TAG}"
+# 独立于 dist/，避免 make-release.sh 清理 dist/ 时误删发布暂存目录
+STAGE_DIR="${TMPDIR:-/tmp}/anshot-publish-${TAG}"
 
 if ! command -v gh >/dev/null 2>&1; then
     echo "错误：未找到 gh CLI，请先安装并登录（brew install gh && gh auth login）" >&2
