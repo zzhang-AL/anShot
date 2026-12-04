@@ -118,16 +118,28 @@ class SyncEngine(private val appContext: Context) {
     @Volatile
     private var lastLanFailbackProbeAtMs = 0L
 
-    private fun hasFallbackConfigured(): Boolean =
-        prefs.fallbackServerUrl.isNotBlank() && prefs.fallbackServerUrl != prefs.serverUrl
+    private fun isLocalHostMode(): Boolean =
+        prefs.localHostEnabled && SyncRuntime.activeLocalHostPort > 0
 
-    private fun activeBaseUrl(useFallbackOverride: Boolean = usingFallback): String =
-        if (useFallbackOverride && hasFallbackConfigured()) prefs.fallbackServerUrl else prefs.serverUrl
+    private fun hasFallbackConfigured(): Boolean {
+        if (isLocalHostMode()) return false
+        return prefs.fallbackServerUrl.isNotBlank() && prefs.fallbackServerUrl != prefs.serverUrl
+    }
 
-    private fun activeAccessKey(useFallbackOverride: Boolean = usingFallback): String =
-        if (useFallbackOverride && hasFallbackConfigured()) prefs.fallbackAccessKey else prefs.accessKey
+    private fun activeBaseUrl(useFallbackOverride: Boolean = usingFallback): String {
+        if (isLocalHostMode()) {
+            return "http://127.0.0.1:${SyncRuntime.activeLocalHostPort}"
+        }
+        return if (useFallbackOverride && hasFallbackConfigured()) prefs.fallbackServerUrl else prefs.serverUrl
+    }
+
+    private fun activeAccessKey(useFallbackOverride: Boolean = usingFallback): String {
+        if (isLocalHostMode()) return ""
+        return if (useFallbackOverride && hasFallbackConfigured()) prefs.fallbackAccessKey else prefs.accessKey
+    }
 
     private fun activeRouteLabel(useFallbackOverride: Boolean = usingFallback): String {
+        if (isLocalHostMode()) return "本机主机"
         if (!hasFallbackConfigured()) {
             return if (LanDiscoveryHelper.isTailscaleUrl(prefs.serverUrl)) "Tailscale" else ""
         }
@@ -325,6 +337,13 @@ class SyncEngine(private val appContext: Context) {
                 if (!transmitEnvelope(env, keys)) {
                     return@runCatching false
                 }
+                if (prefs.allowShortcutLatestSync) {
+                    publishShortcutLatestSnapshot(
+                        keys = keys,
+                        contentType = "text/plain; charset=utf-8",
+                        body = text.toByteArray(Charsets.UTF_8)
+                    )
+                }
                 SyncRepository.upsert(
                     SyncedItem(
                         id = id,
@@ -437,6 +456,13 @@ class SyncEngine(private val appContext: Context) {
 
                 if (!transmitEnvelope(env, keys)) {
                     return@runCatching PushStatus.FAILED
+                }
+                if (prefs.allowShortcutLatestSync) {
+                    publishShortcutLatestSnapshot(
+                        keys = keys,
+                        contentType = "image/jpeg",
+                        body = compressed.bytes
+                    )
                 }
                 SyncRepository.upsert(
                     SyncedItem(
@@ -633,6 +659,14 @@ class SyncEngine(private val appContext: Context) {
         reconnectAttempt++
         val delaySec = minOf(30L, 1L shl minOf(reconnectAttempt - 1, 5))
 
+        if (isLocalHostMode()) {
+            val localDelay = minOf(3L, delaySec)
+            SyncRepository.updateStatus(SyncStatus(false, "正在重连本机主机…"))
+            reconnectFuture?.cancel(false)
+            reconnectFuture = scheduler.schedule({ openWebSocket() }, localDelay, TimeUnit.SECONDS)
+            return
+        }
+
         val primaryIsLan = LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl)
         val hasFallback = hasFallbackConfigured()
         val hasWifi = LanDiscoveryHelper.isWifiTransportActive(appContext)
@@ -811,6 +845,15 @@ class SyncEngine(private val appContext: Context) {
     }
 
     private fun publishConnectedStatus(fromFallback: Boolean) {
+        if (isLocalHostMode()) {
+            val label = if (currentPeers <= 1) {
+                "本机主机就绪 · 等待扫码连接"
+            } else {
+                "本机主机 · ${currentPeers}台在线"
+            }
+            SyncRepository.updateStatus(SyncStatus(true, label, currentPeers, currentRttMs))
+            return
+        }
         val rtt = currentRttMs?.let { " · ${it}ms" } ?: ""
         val route = activeRouteLabel(fromFallback)
         val routeTag = if (route.isNotEmpty()) "（$route）" else ""
@@ -966,6 +1009,28 @@ class SyncEngine(private val appContext: Context) {
             .applyAuthHeaders(keys, activeAccessKey())
             .build()
         return runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+    }
+
+    /**
+     * 同步更新服务端/本机中继的快捷指令最新快照（仅驻留内存最新 1 条），
+     * 使得不使用 Mac 时，iPhone 通过官方「anShot 同步」快捷指令也能直接拉取 Android 刚复制的文本与图片。
+     */
+    private fun publishShortcutLatestSnapshot(
+        keys: AnShotCrypto.DerivedKeys,
+        contentType: String,
+        body: ByteArray
+    ) {
+        if (body.isEmpty()) return
+        val base = activeBaseUrl()
+        if (base.isEmpty()) return
+        runCatching {
+            val req = Request.Builder()
+                .url("$base/api/v1/shortcuts/latest")
+                .put(body.toRequestBody(contentType.toMediaType()))
+                .applyAuthHeaders(keys, activeAccessKey())
+                .build()
+            client.newCall(req).execute().close()
+        }
     }
 
     private fun sendJson(obj: JSONObject) {

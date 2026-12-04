@@ -3,6 +3,7 @@ package com.anshot.sync
 import android.app.Dialog
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -57,7 +58,9 @@ internal object SyncSheets {
         onRequestNotificationPermission: () -> Unit,
         onBeforeOpenSystemSettings: () -> Unit,
         onInstallApk: (File) -> Unit,
+        onShowQRCode: () -> Unit,
         onRescanQR: () -> Unit,
+        onToggleLocalHost: (Boolean) -> Unit,
         onOpenManualConfig: () -> Unit,
         onStateChanged: () -> Unit,
         onFeedback: (String) -> Unit,
@@ -130,7 +133,7 @@ internal object SyncSheets {
             background = UiKit.roundedBg(activity, UiKit.color(activity, dotColorRes), 4f)
         })
         statusRow.addView(TextView(activity).apply {
-            text = if (snapshot.isConfigured) st.label else "尚未配对 Mac"
+            text = if (snapshot.isConfigured) st.label else "尚未配置同步"
             textSize = 15f
             fontFeatureSettings = "tnum"
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -139,19 +142,28 @@ internal object SyncSheets {
         })
         connCard.addView(statusRow)
         if (snapshot.isConfigured) {
-            val cleanHost = snapshot.serverUrl.removePrefix("https://").removePrefix("http://")
-            val fallbackHost = snapshot.fallbackServerUrl.removePrefix("https://").removePrefix("http://")
-            val summaryText = if (fallbackHost.isNotEmpty()) {
-                "优先：$cleanHost\n兜底：$fallbackHost"
+            val summaryText = if (snapshot.localHostEnabled) {
+                val lanClean = snapshot.localHostLanUrl.removePrefix("http://").removePrefix("https://")
+                if (lanClean.isNotEmpty()) {
+                    "本机主机：$lanClean"
+                } else {
+                    "本机主机端口：${snapshot.localHostPort}（请连 Wi-Fi 或开热点）"
+                }
             } else {
-                cleanHost
+                val cleanHost = snapshot.serverUrl.removePrefix("https://").removePrefix("http://")
+                val fallbackHost = snapshot.fallbackServerUrl.removePrefix("https://").removePrefix("http://")
+                if (fallbackHost.isNotEmpty()) {
+                    "优先：$cleanHost\n兜底：$fallbackHost"
+                } else {
+                    cleanHost
+                }
             }
             connCard.addView(TextView(activity).apply {
                 text = summaryText
                 textSize = 12.5f
                 typeface = Typeface.MONOSPACE
                 setTextColor(UiKit.color(activity, R.color.text_tertiary))
-                maxLines = if (fallbackHost.isNotEmpty()) 2 else 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.MIDDLE
                 setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 4), 0, UiKit.dp(activity, 14))
             })
@@ -160,30 +172,47 @@ internal object SyncSheets {
         }
 
         val connBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        connBtns.addView(
-            UiKit.makeActionButton(
-                activity,
-                label = "扫码配对",
-                primary = true,
-                iconRes = R.drawable.ic_qr_scan,
-                heightDp = 42,
-                cornerDp = 12f
-            ) {
-                dialog.dismiss()
-                onRescanQR()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        )
         if (snapshot.isConfigured) {
+            connBtns.addView(
+                UiKit.makeActionButton(
+                    activity,
+                    label = "出示二维码",
+                    primary = true,
+                    iconRes = R.drawable.ic_qr_code,
+                    heightDp = 42,
+                    cornerDp = 12f
+                ) {
+                    dialog.dismiss()
+                    onShowQRCode()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
             connBtns.addView(UiKit.spaceX(activity, 10))
             connBtns.addView(
                 UiKit.makeActionButton(
                     activity,
-                    label = "立即重连",
+                    label = "扫码配对",
+                    primary = false,
+                    iconRes = R.drawable.ic_qr_scan,
+                    heightDp = 42,
+                    cornerDp = 12f
+                ) {
+                    dialog.dismiss()
+                    onRescanQR()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            connCard.addView(connBtns)
+            connCard.addView(UiKit.spaceY(activity, 8))
+            connCard.addView(
+                UiKit.makeActionButton(
+                    activity,
+                    label = "立即刷新连接",
                     primary = false,
                     iconRes = R.drawable.ic_refresh,
-                    heightDp = 42,
+                    heightDp = 40,
                     cornerDp = 12f
                 ) {
                     SyncBridgeClient.syncNow(activity, restart = true)
@@ -191,11 +220,43 @@ internal object SyncSheets {
                     onFeedback("正在同步并检测连接…")
                     dialog.dismiss()
                 }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+            )
+        } else {
+            connBtns.addView(
+                UiKit.makeActionButton(
+                    activity,
+                    label = "扫码配对",
+                    primary = true,
+                    iconRes = R.drawable.ic_qr_scan,
+                    heightDp = 42,
+                    cornerDp = 12f
+                ) {
+                    dialog.dismiss()
+                    onRescanQR()
+                }.apply {
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
             )
+            connBtns.addView(UiKit.spaceX(activity, 10))
+            connBtns.addView(
+                UiKit.makeActionButton(
+                    activity,
+                    label = "本机局域网主机",
+                    primary = false,
+                    iconRes = R.drawable.ic_wifi_host,
+                    heightDp = 42,
+                    cornerDp = 12f
+                ) {
+                    dialog.dismiss()
+                    onToggleLocalHost(true)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            connCard.addView(connBtns)
         }
-        connCard.addView(connBtns)
         root.addView(connCard)
 
         // ── 分组 2：开关与后台接管（全部采用统一等大圆球 AnShotSwitch，零风格割裂） ──
@@ -209,7 +270,7 @@ internal object SyncSheets {
             makeSwitchRow(
                 activity,
                 title = "开启后台实时同步",
-                subtitle = "与 Mac 保持低功耗实时连接",
+                subtitle = "与其他设备保持低功耗实时剪贴板互通",
                 checked = snapshot.isEnabled
             ) { checked ->
                 if (checked && !snapshot.isConfigured) {
@@ -222,11 +283,29 @@ internal object SyncSheets {
             }
         )
         prefCard.addView(UiKit.insetDivider(activity))
+        val localHostSub = if (snapshot.localHostEnabled) {
+            val addr = snapshot.localHostLanUrl.ifEmpty { "端口 ${snapshot.localHostPort}（待连接 Wi-Fi 或开热点）" }
+            "已开启 · $addr（免 Mac 免服务器直连）"
+        } else {
+            "不使用 Mac 与服务器时，让本机充当局域网同步中心"
+        }
+        prefCard.addView(
+            makeSwitchRow(
+                activity,
+                title = "本机局域网主机（免服务器）",
+                subtitle = localHostSub,
+                checked = snapshot.localHostEnabled
+            ) { checked ->
+                dialog.dismiss()
+                onToggleLocalHost(checked)
+            }
+        )
+        prefCard.addView(UiKit.insetDivider(activity))
         prefCard.addView(
             makeSwitchRow(
                 activity,
                 title = "自动写入手机剪贴板",
-                subtitle = "Mac 复制或截图后，手机可直接粘贴",
+                subtitle = "其他设备复制或截图后，手机可直接粘贴",
                 checked = snapshot.autoWriteClipboard
             ) { checked ->
                 SyncBridgeClient.updatePrefs(activity, autoWriteClipboard = checked)
@@ -237,8 +316,20 @@ internal object SyncSheets {
         prefCard.addView(
             makeSwitchRow(
                 activity,
+                title = "兼容 iOS 快捷指令互通",
+                subtitle = "不使用 Mac 时也能与 iPhone 双向同步文字和图片",
+                checked = snapshot.allowShortcutLatestSync
+            ) { checked ->
+                SyncBridgeClient.updatePrefs(activity, allowShortcutLatestSync = checked)
+                onStateChanged()
+            }
+        )
+        prefCard.addView(UiKit.insetDivider(activity))
+        prefCard.addView(
+            makeSwitchRow(
+                activity,
                 title = "通知栏保活",
-                subtitle = "仅在系统频繁清理后台时按需开启",
+                subtitle = "仅在系统频繁清理后台或作为局域网主机时按需开启",
                 checked = snapshot.keepAliveNotification
             ) { checked ->
                 if (checked) onRequestNotificationPermission()
@@ -288,7 +379,7 @@ internal object SyncSheets {
             setTextColor(UiKit.color(activity, R.color.text_primary))
         })
         axTextCol.addView(TextView(activity).apply {
-            text = if (axOn) "其他应用点复制将自动同步到 Mac" else "开启无障碍，其他应用复制即自动同步"
+            text = if (axOn) "其他应用点复制将自动同步到其他设备" else "开启无障碍，其他应用复制即自动同步"
             textSize = 12.5f
             setTextColor(UiKit.color(activity, R.color.text_secondary))
             setPadding(0, UiKit.dp(activity, 2), 0, 0)
@@ -652,10 +743,10 @@ internal object SyncSheets {
         if (snapshot.isConfigured) {
             advCard.addView(UiKit.insetDivider(activity))
             advCard.addView(
-                makeSimpleLinkRow(activity, "解除与 Mac 的配对", danger = true) {
+                makeSimpleLinkRow(activity, "解除当前同步配对", danger = true) {
                     MaterialAlertDialogBuilder(activity)
                         .setTitle("解除配对？")
-                        .setMessage("解除后将停止同步并清空本机缓存记录，可随时重新扫码连接。")
+                        .setMessage("解除后将停止同步并清空本机缓存记录，可随时重新扫码或开启本机主机。")
                         .setPositiveButton("解除配对") { _, _ ->
                             SyncBridgeClient.clearPairing(activity)
                             onStateChanged()
@@ -690,6 +781,7 @@ internal object SyncSheets {
         activity: AppCompatActivity,
         snapshot: SyncBridgeClient.Snapshot,
         onSaved: () -> Unit,
+        onCopyText: (String, String) -> Unit,
         onFeedback: (String) -> Unit
     ) {
         val dialog = BottomSheetDialog(activity)
@@ -707,14 +799,14 @@ internal object SyncSheets {
         })
 
         root.addView(TextView(activity).apply {
-            text = "手动连接"
+            text = "手动连接 / 独立建房"
             textSize = 20f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(UiKit.color(activity, R.color.text_primary))
             setPadding(0, 0, 0, UiKit.dp(activity, 4))
         })
         root.addView(TextView(activity).apply {
-            text = "也可直接粘贴 Mac 设置页复制的配对码"
+            text = "填写自部署服务器地址与口令即可独立同步，也可直接粘贴任意设备的配对码"
             textSize = 13f
             setTextColor(UiKit.color(activity, R.color.text_secondary))
             setPadding(0, 0, 0, UiKit.dp(activity, 14))
@@ -722,20 +814,20 @@ internal object SyncSheets {
 
         val (urlLayout, urlEdit) = makeOutlinedField(
             activity,
-            hint = "主同步地址（优先局域网）或配对码",
+            hint = "服务器地址（如 https://sync.xxx.com）或配对码",
             value = snapshot.serverUrl,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         )
         val (passLayout, passEdit) = makeOutlinedField(
             activity,
-            hint = "加密同步口令",
+            hint = "加密同步口令（可点下方一键生成）",
             value = snapshot.passphrase,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
             passwordToggle = true
         )
         val (keyLayout, keyEdit) = makeOutlinedField(
             activity,
-            hint = "主地址访问密钥（可选，局域网留空）",
+            hint = "主地址访问密钥（可选，无密钥留空）",
             value = snapshot.accessKey,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
             passwordToggle = true
@@ -754,9 +846,52 @@ internal object SyncSheets {
             passwordToggle = true
         )
 
+        val passHelperRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        passHelperRow.addView(
+            UiKit.makeActionButton(
+                activity,
+                label = "随机生成强口令",
+                primary = false,
+                iconRes = R.drawable.ic_refresh,
+                heightDp = 38,
+                cornerDp = 11f
+            ) {
+                val generated = AnShotCrypto.generateStrongPassphrase()
+                passEdit.setText(generated)
+                onFeedback("已生成高强度同步口令")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f)
+            }
+        )
+        passHelperRow.addView(UiKit.spaceX(activity, 8))
+        passHelperRow.addView(
+            UiKit.makeActionButton(
+                activity,
+                label = "复制口令",
+                primary = false,
+                iconRes = R.drawable.ic_copy,
+                heightDp = 38,
+                cornerDp = 11f
+            ) {
+                val p = passEdit.text?.toString()?.trim().orEmpty()
+                if (p.isEmpty()) {
+                    onFeedback("请先填写或生成同步口令")
+                } else {
+                    onCopyText(p, "已复制同步口令")
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+
         root.addView(urlLayout)
         root.addView(UiKit.spaceY(activity, 10))
         root.addView(passLayout)
+        root.addView(UiKit.spaceY(activity, 8))
+        root.addView(passHelperRow)
         root.addView(UiKit.spaceY(activity, 10))
         root.addView(keyLayout)
         root.addView(UiKit.spaceY(activity, 10))
@@ -798,6 +933,699 @@ internal object SyncSheets {
         }
         dialog.setContentView(scroll)
         UiKit.styleBottomSheetWindow(dialog, activity)
+        dialog.show()
+    }
+
+    /**
+     * 移动端「配对二维码与多设备互联」底部抽屉：
+     * - 展示当前同步房间高清二维码（点击支持全屏高亮放大）；
+     * - 支持双通道自动切换「跨网自部署（无需 Mac）」与「完整双通道」；
+     * - 支持一键开启本机局域网主机（免服务器）、复制网页引导链接、复制原生配对码、复制 iOS 快捷指令配置与更换口令。
+     */
+    fun showShareQRSheet(
+        activity: AppCompatActivity,
+        initialSnapshot: SyncBridgeClient.Snapshot,
+        onRefreshSnapshot: () -> SyncBridgeClient.Snapshot,
+        onToggleLocalHost: (Boolean) -> SyncBridgeClient.Snapshot,
+        onRegeneratePassphrase: () -> SyncBridgeClient.Snapshot,
+        onOpenManualConfig: () -> Unit,
+        onCopyText: (String, String) -> Unit,
+        onFeedback: (String) -> Unit
+    ) {
+        val dialog = BottomSheetDialog(activity)
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(activity, 18), UiKit.dp(activity, 10), UiKit.dp(activity, 18), UiKit.dp(activity, 32))
+        }
+
+        // 顶部拖拽指示条
+        root.addView(View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(UiKit.dp(activity, 36), UiKit.dp(activity, 4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = UiKit.dp(activity, 14)
+            }
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.drag_handle), 2f)
+        })
+
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 12)
+            }
+            setPadding(UiKit.dp(activity, 2), 0, 0, 0)
+        }
+        val titleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(activity).apply {
+            text = "配对二维码"
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(UiKit.color(activity, R.color.text_primary))
+        })
+        val headerSub = TextView(activity).apply {
+            text = "其他手机、iPhone 或 Mac 扫码即可加入同一剪贴板"
+            textSize = 12.5f
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            setPadding(0, UiKit.dp(activity, 2), 0, 0)
+        }
+        titleCol.addView(headerSub)
+        header.addView(titleCol)
+        header.addView(
+            UiKit.makeCircleIconButton(
+                activity,
+                iconRes = R.drawable.ic_close,
+                contentDesc = "关闭",
+                sizeDp = 34,
+                iconSizeDp = 16,
+                fillColor = UiKit.color(activity, R.color.bg_surface_variant)
+            ) { dialog.dismiss() }
+        )
+        root.addView(header)
+
+        // 方案切换胶囊栏（仅在存在多个分享方案时可见）
+        val switcherBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 12)
+            }
+            setPadding(UiKit.dp(activity, 4), UiKit.dp(activity, 4), UiKit.dp(activity, 4), UiKit.dp(activity, 4))
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface_variant), 13f)
+            visibility = View.GONE
+        }
+        root.addView(switcherBar)
+
+        // 二维码主卡片
+        val qrCard = UiKit.makeCard(activity, cornerDp = 20f, fillRes = R.color.bg_surface).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 18), UiKit.dp(activity, 16), UiKit.dp(activity, 16))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 12)
+            }
+        }
+        val modeTitleView = TextView(activity).apply {
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(UiKit.color(activity, R.color.text_primary))
+            gravity = Gravity.CENTER
+        }
+        val modeSubView = TextView(activity).apply {
+            textSize = 12.5f
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            gravity = Gravity.CENTER
+            setPadding(UiKit.dp(activity, 6), UiKit.dp(activity, 4), UiKit.dp(activity, 6), UiKit.dp(activity, 14))
+        }
+        qrCard.addView(modeTitleView)
+        qrCard.addView(modeSubView)
+
+        // 纯白高对比静区承载盒（点击直接全屏高亮放大）
+        val qrSizePx = UiKit.dp(activity, 212)
+        val qrFrame = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(qrSizePx, qrSizePx).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            background = UiKit.roundedBg(
+                activity,
+                Color.WHITE,
+                16f,
+                strokeWidthPx = maxOf(1, UiKit.dp(activity, 1)),
+                strokeColor = Color.parseColor("#180F172A")
+            )
+            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 10), UiKit.dp(activity, 10), UiKit.dp(activity, 10))
+            isClickable = true
+            isFocusable = true
+        }
+        val qrImageView = ImageView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val zoomBadge = FrameLayout(activity).apply {
+            val s = UiKit.dp(activity, 28)
+            layoutParams = FrameLayout.LayoutParams(s, s, Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = UiKit.dp(activity, 2)
+                bottomMargin = UiKit.dp(activity, 2)
+            }
+            background = UiKit.roundedBg(activity, Color.parseColor("#B80F172A"), 8f)
+            addView(ImageView(activity).apply {
+                val inner = UiKit.dp(activity, 15)
+                layoutParams = FrameLayout.LayoutParams(inner, inner, Gravity.CENTER)
+                setImageResource(R.drawable.ic_zoom_in)
+                imageTintList = ColorStateList.valueOf(Color.WHITE)
+            })
+        }
+        qrFrame.addView(qrImageView)
+        qrFrame.addView(zoomBadge)
+        qrCard.addView(qrFrame)
+
+        val tapHintView = TextView(activity).apply {
+            text = "轻点二维码可全屏放大"
+            textSize = 12f
+            setTextColor(UiKit.color(activity, R.color.brand_accent))
+            gravity = Gravity.CENTER
+            setPadding(0, UiKit.dp(activity, 10), 0, UiKit.dp(activity, 6))
+        }
+        qrCard.addView(tapHintView)
+
+        val addrSummaryView = TextView(activity).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            gravity = Gravity.CENTER
+            setPadding(UiKit.dp(activity, 8), 0, UiKit.dp(activity, 8), UiKit.dp(activity, 14))
+        }
+        qrCard.addView(addrSummaryView)
+
+        val emptyNoticeBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 12)
+            }
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.status_warn_soft), 14f)
+            visibility = View.GONE
+        }
+        val emptyNoticeText = TextView(activity).apply {
+            textSize = 12.5f
+            setTextColor(UiKit.color(activity, R.color.status_warn))
+            gravity = Gravity.CENTER
+        }
+        emptyNoticeBox.addView(emptyNoticeText)
+        qrCard.addView(emptyNoticeBox)
+
+        val actionContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        qrCard.addView(actionContainer)
+        root.addView(qrCard)
+
+        // 独立模式与口令管理卡片
+        val metaCard = UiKit.makeCard(activity, cornerDp = 18f, fillRes = R.color.bg_surface).apply {
+            setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 14), UiKit.dp(activity, 16), UiKit.dp(activity, 14))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val passLabelRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 10)
+            }
+        }
+        val passTitleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        passTitleCol.addView(TextView(activity).apply {
+            text = "端到端加密口令"
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(UiKit.color(activity, R.color.text_primary))
+        })
+        val passValueView = TextView(activity).apply {
+            textSize = 12.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            setPadding(0, UiKit.dp(activity, 2), 0, 0)
+        }
+        passTitleCol.addView(passValueView)
+        passLabelRow.addView(passTitleCol)
+        metaCard.addView(passLabelRow)
+
+        val metaBtnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        metaCard.addView(metaBtnRow)
+        root.addView(metaCard)
+
+        var currentSnap = initialSnapshot
+        var selectedBundleIdx = 0
+        var currentBitmap: Bitmap? = null
+
+        fun recycleQrBitmap() {
+            qrImageView.setImageDrawable(null)
+            currentBitmap?.takeIf { !it.isRecycled }?.recycle()
+            currentBitmap = null
+        }
+
+        fun render() {
+            val bundles = AnShotCrypto.resolveSharePairingBundles(
+                passphrase = currentSnap.passphrase,
+                serverUrl = currentSnap.serverUrl,
+                accessKey = currentSnap.accessKey,
+                fallbackServerUrl = currentSnap.fallbackServerUrl,
+                fallbackAccessKey = currentSnap.fallbackAccessKey,
+                localHostEnabled = currentSnap.localHostEnabled,
+                localHostLanUrl = currentSnap.localHostLanUrl
+            )
+            if (selectedBundleIdx >= bundles.size) selectedBundleIdx = 0
+            val active = bundles.getOrNull(selectedBundleIdx)
+
+            // 方案切换器
+            switcherBar.removeAllViews()
+            if (bundles.size > 1) {
+                switcherBar.visibility = View.VISIBLE
+                bundles.forEachIndexed { idx, b ->
+                    val isSelected = idx == selectedBundleIdx
+                    val tab = TextView(activity).apply {
+                        text = b.title
+                        textSize = 12.5f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        gravity = Gravity.CENTER
+                        typeface = if (isSelected) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
+                        setTextColor(UiKit.color(activity, if (isSelected) R.color.text_primary else R.color.text_secondary))
+                        setPadding(UiKit.dp(activity, 8), UiKit.dp(activity, 8), UiKit.dp(activity, 8), UiKit.dp(activity, 8))
+                        background = if (isSelected) {
+                            UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface), 10f)
+                        } else {
+                            null
+                        }
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        setOnClickListener {
+                            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            if (selectedBundleIdx != idx) {
+                                selectedBundleIdx = idx
+                                render()
+                            }
+                        }
+                    }
+                    switcherBar.addView(tab)
+                }
+            } else {
+                switcherBar.visibility = View.GONE
+            }
+
+            recycleQrBitmap()
+            actionContainer.removeAllViews()
+            emptyNoticeBox.visibility = View.GONE
+
+            if (active != null) {
+                modeTitleView.text = active.title
+                modeSubView.text = active.subtitle
+                qrFrame.visibility = View.VISIBLE
+                tapHintView.visibility = View.VISIBLE
+                addrSummaryView.visibility = View.VISIBLE
+
+                val bmp = QRCodeGenerator.generateBitmap(active.smartUrl, maxOf(520, qrSizePx * 2))
+                currentBitmap = bmp
+                qrImageView.setImageBitmap(bmp)
+
+                addrSummaryView.text = if (active.fallbackUrl.isNotEmpty()) {
+                    "主通道：${active.primaryUrl}\n兜底：${active.fallbackUrl}"
+                } else {
+                    active.primaryUrl
+                }
+
+                val openFullscreen = {
+                    showFullscreenQRPreview(
+                        activity = activity,
+                        title = active.title,
+                        subtitle = active.subtitle,
+                        qrContent = active.smartUrl,
+                        primaryUrl = active.primaryUrl,
+                        fallbackUrl = active.fallbackUrl,
+                        onCopySmartLink = { onCopyText(active.smartUrl, "已复制网页引导链接") },
+                        onCopyAppCode = { onCopyText(active.appPairingUrl, "已复制配对码") }
+                    )
+                }
+                qrFrame.setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    openFullscreen()
+                }
+                tapHintView.setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    openFullscreen()
+                }
+
+                if (active.requiresMacLan) {
+                    emptyNoticeBox.visibility = View.VISIBLE
+                    emptyNoticeText.text = "当前地址指向局域网 Mac；若不使用 Mac，可点下方开启「本机局域网主机（免服务器）」或配置自部署服务器。"
+                }
+
+                val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                row1.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "全屏放大",
+                        primary = true,
+                        iconRes = R.drawable.ic_zoom_in,
+                        heightDp = 44,
+                        cornerDp = 12f
+                    ) { openFullscreen() }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                )
+                row1.addView(UiKit.spaceX(activity, 8))
+                row1.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "复制引导链接",
+                        primary = false,
+                        iconRes = R.drawable.ic_copy,
+                        heightDp = 44,
+                        cornerDp = 12f
+                    ) { onCopyText(active.smartUrl, "已复制配对引导链接（Android/iPhone 通用）") }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                )
+                actionContainer.addView(row1)
+                actionContainer.addView(UiKit.spaceY(activity, 8))
+
+                val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                row2.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "复制配对码",
+                        primary = false,
+                        heightDp = 40,
+                        cornerDp = 11f
+                    ) { onCopyText(active.appPairingUrl, "已复制配对码（客户端/Mac 可直接导入）") }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                )
+                if (active.shortcutConfigJson.isNotEmpty()) {
+                    row2.addView(UiKit.spaceX(activity, 8))
+                    row2.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = "复制 iOS 配置",
+                            primary = false,
+                            heightDp = 40,
+                            cornerDp = 11f
+                        ) { onCopyText(active.shortcutConfigJson, "已复制 iOS 快捷指令配对配置") }.apply {
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                    )
+                }
+                actionContainer.addView(row2)
+            } else {
+                modeTitleView.text = if (currentSnap.localHostEnabled) "正在等待 Wi-Fi 或个人热点" else "尚未生成可用配对二维码"
+                modeSubView.text = if (currentSnap.localHostEnabled) {
+                    "连接同一 Wi-Fi 或打开手机个人热点后，点击下方刷新即可自动生成本机扫码二维码"
+                } else {
+                    "无需 Mac 也可开启本机局域网主机，或配置自部署服务器作为独立剪贴板同步工具"
+                }
+                qrFrame.visibility = View.GONE
+                tapHintView.visibility = View.GONE
+                addrSummaryView.visibility = View.GONE
+
+                if (currentSnap.localHostEnabled) {
+                    actionContainer.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = "刷新局域网地址",
+                            primary = true,
+                            iconRes = R.drawable.ic_refresh,
+                            heightDp = 44,
+                            cornerDp = 12f
+                        ) {
+                            currentSnap = onRefreshSnapshot()
+                            render()
+                            if (currentSnap.localHostLanUrl.isEmpty()) {
+                                onFeedback("暂未检测到 Wi-Fi 或个人热点局域网 IP")
+                            } else {
+                                onFeedback("已刷新本机局域网地址")
+                            }
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        }
+                    )
+                } else {
+                    actionContainer.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = "开启本机局域网主机（免服务器）",
+                            primary = true,
+                            iconRes = R.drawable.ic_wifi_host,
+                            heightDp = 44,
+                            cornerDp = 12f
+                        ) {
+                            currentSnap = onToggleLocalHost(true)
+                            selectedBundleIdx = 0
+                            render()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        }
+                    )
+                }
+            }
+
+            // 底部独立主机切换 & 口令工具
+            passValueView.text = currentSnap.passphrase.ifEmpty { "开启主机或配置服务器后自动生成" }
+            metaBtnRow.removeAllViews()
+            if (currentSnap.localHostEnabled) {
+                metaBtnRow.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "刷新 IP",
+                        primary = false,
+                        iconRes = R.drawable.ic_refresh,
+                        heightDp = 38,
+                        cornerDp = 11f
+                    ) {
+                        currentSnap = onRefreshSnapshot()
+                        render()
+                        onFeedback(if (currentSnap.localHostLanUrl.isNotEmpty()) "已刷新本机地址" else "未检测到 Wi-Fi 或热点地址")
+                    }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                )
+            } else {
+                metaBtnRow.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "开启本机主机",
+                        primary = false,
+                        iconRes = R.drawable.ic_wifi_host,
+                        heightDp = 38,
+                        cornerDp = 11f
+                    ) {
+                        currentSnap = onToggleLocalHost(true)
+                        selectedBundleIdx = 0
+                        render()
+                    }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f) }
+                )
+            }
+            metaBtnRow.addView(UiKit.spaceX(activity, 8))
+            if (currentSnap.passphrase.isNotEmpty()) {
+                metaBtnRow.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "更换口令",
+                        primary = false,
+                        heightDp = 38,
+                        cornerDp = 11f
+                    ) {
+                        MaterialAlertDialogBuilder(activity)
+                            .setTitle("更换加密口令？")
+                            .setMessage("更换后将生成新的高强度加密口令，其他已配对设备需重新扫码加入。")
+                            .setPositiveButton("更换") { _, _ ->
+                                currentSnap = onRegeneratePassphrase()
+                                render()
+                                onFeedback("已生成新加密口令，二维码已刷新")
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                )
+            } else {
+                metaBtnRow.addView(
+                    UiKit.makeActionButton(
+                        activity,
+                        label = "配置服务器",
+                        primary = false,
+                        heightDp = 38,
+                        cornerDp = 11f
+                    ) {
+                        dialog.dismiss()
+                        onOpenManualConfig()
+                    }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                )
+            }
+        }
+
+        dialog.setOnDismissListener { recycleQrBitmap() }
+        render()
+
+        applySheetBottomInsets(root, activity, minBottomDp = 32)
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            addView(root)
+        }
+        dialog.setContentView(scroll)
+        UiKit.styleBottomSheetWindow(dialog, activity)
+        dialog.show()
+    }
+
+    /**
+     * 全屏沉浸式二维码高清放大查看器：
+     * - 自动适度提亮当前窗口屏幕亮度（关闭即自动恢复），户外/暗光环境一秒对焦；
+     * - 纯白大静区高清无锯齿位图，关闭弹窗立即回收 Bitmap 零内存残留。
+     */
+    fun showFullscreenQRPreview(
+        activity: AppCompatActivity,
+        title: String,
+        subtitle: String,
+        qrContent: String,
+        primaryUrl: String,
+        fallbackUrl: String = "",
+        onCopySmartLink: () -> Unit,
+        onCopyAppCode: () -> Unit
+    ) {
+        val dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val container = FrameLayout(activity).apply {
+            setBackgroundColor(Color.parseColor("#F0080C14"))
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        val dm = activity.resources.displayMetrics
+        val shortSide = minOf(dm.widthPixels, dm.heightPixels)
+        val cardSizePx = minOf((shortSide * 0.86f).toInt(), UiKit.dp(activity, 368))
+        val qrBitmap = QRCodeGenerator.generateBitmap(qrContent, maxOf(760, cardSizePx))
+
+        val centerCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+            setPadding(UiKit.dp(activity, 20), 0, UiKit.dp(activity, 20), 0)
+            isClickable = true
+        }
+
+        val qrWhiteBox = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(cardSizePx, cardSizePx)
+            background = UiKit.roundedBg(activity, Color.WHITE, 24f)
+            setPadding(UiKit.dp(activity, 18), UiKit.dp(activity, 18), UiKit.dp(activity, 18), UiKit.dp(activity, 18))
+            elevation = UiKit.dpF(activity, 12f)
+        }
+        val qrView = ImageView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(qrBitmap)
+        }
+        qrWhiteBox.addView(qrView)
+        centerCol.addView(qrWhiteBox)
+
+        centerCol.addView(TextView(activity).apply {
+            text = if (fallbackUrl.isNotEmpty()) "$primaryUrl\n兜底：$fallbackUrl" else primaryUrl
+            textSize = 12.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#D8FFFFFF"))
+            gravity = Gravity.CENTER
+            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 16), UiKit.dp(activity, 10), UiKit.dp(activity, 4))
+        })
+        centerCol.addView(TextView(activity).apply {
+            text = subtitle
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#99FFFFFF"))
+            gravity = Gravity.CENTER
+            setPadding(UiKit.dp(activity, 14), 0, UiKit.dp(activity, 14), 0)
+        })
+        container.addView(centerCol)
+
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        }
+        topBar.addView(TextView(activity).apply {
+            text = title
+            textSize = 16f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topBar.addView(
+            UiKit.makeCircleIconButton(
+                activity,
+                iconRes = R.drawable.ic_close,
+                contentDesc = "关闭",
+                sizeDp = 38,
+                iconSizeDp = 18,
+                fillColor = Color.parseColor("#2EFFFFFF"),
+                tintColor = Color.WHITE
+            ) { dialog.dismiss() }
+        )
+        container.addView(topBar)
+
+        val bottomBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        }
+        bottomBar.addView(
+            UiKit.makeActionButton(
+                activity,
+                label = "复制配对码",
+                primary = true,
+                iconRes = R.drawable.ic_copy,
+                heightDp = 46,
+                cornerDp = 23f
+            ) {
+                onCopyAppCode()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        bottomBar.addView(UiKit.spaceX(activity, 12))
+        bottomBar.addView(
+            UiKit.makeActionButton(
+                activity,
+                label = "复制网页链接",
+                primary = false,
+                iconRes = R.drawable.ic_open_link,
+                heightDp = 46,
+                cornerDp = 23f
+            ) {
+                onCopySmartLink()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        container.addView(bottomBar)
+
+        ViewCompat.setOnApplyWindowInsetsListener(container) { _, insets ->
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            topBar.setPadding(
+                UiKit.dp(activity, 18) + sys.left,
+                UiKit.dp(activity, 12) + sys.top,
+                UiKit.dp(activity, 18) + sys.right,
+                UiKit.dp(activity, 12)
+            )
+            bottomBar.setPadding(
+                UiKit.dp(activity, 20) + sys.left,
+                UiKit.dp(activity, 12),
+                UiKit.dp(activity, 20) + sys.right,
+                maxOf(sys.bottom + UiKit.dp(activity, 18), UiKit.dp(activity, 34))
+            )
+            insets
+        }
+
+        dialog.setOnDismissListener {
+            qrView.setImageDrawable(null)
+            qrBitmap?.takeIf { !it.isRecycled }?.recycle()
+        }
+
+        dialog.setContentView(container)
+        dialog.window?.let { win ->
+            WindowCompat.setDecorFitsSystemWindows(win, false)
+            @Suppress("DEPRECATION")
+            win.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = Color.TRANSPARENT
+            // 仅在全屏亮码弹窗期间适度提亮屏幕，方便另一台手机极速扫码
+            val lp = win.attributes
+            lp.screenBrightness = 0.88f
+            win.attributes = lp
+            WindowInsetsControllerCompat(win, container).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
         dialog.show()
     }
 

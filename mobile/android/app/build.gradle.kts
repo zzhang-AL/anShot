@@ -91,6 +91,13 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("main") {
+            // 直接复用仓库单一事实源 sync-server/web（约 120 KB），供手机内置局域网主机托管 /pair 引导页与官方快捷指令
+            assets.directories.add("../../../sync-server/web")
+        }
+    }
+
     androidResources {
         // 仅保留中英文资源，剔除 AppCompat / Material / ZXing 内置的 70+ 种冗余多语言资源，减小 arsc 内存映射
         localeFilters += listOf("zh", "en")

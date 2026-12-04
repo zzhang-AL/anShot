@@ -110,6 +110,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var emptyStateBox: LinearLayout
     private lateinit var emptyTitleView: TextView
     private lateinit var emptyDescView: TextView
+    private lateinit var emptyShowQRBtn: LinearLayout
     private lateinit var emptyQuickSendBtn: LinearLayout
     private lateinit var composerDock: LinearLayout
     private lateinit var composerInput: EditText
@@ -162,10 +163,10 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             pushImageViaBridge(uri, isManual = true, fromClipboard = false) { status ->
                 when (status) {
-                    SyncEngine.PushStatus.SENT -> showFeedback("图片已同步到 Mac")
+                    SyncEngine.PushStatus.SENT -> showFeedback("图片已同步到其他设备")
                     SyncEngine.PushStatus.DUPLICATE -> showFeedback("相同图片已同步，无需重复发送")
-                    SyncEngine.PushStatus.OFFLINE -> showFeedback("尚未连接 Mac，请检查同步开关或网络")
-                    SyncEngine.PushStatus.FAILED -> showFeedback("图片同步失败，请检查与 Mac 的连接")
+                    SyncEngine.PushStatus.OFFLINE -> showFeedback("尚未建立同步连接，请检查开关或网络")
+                    SyncEngine.PushStatus.FAILED -> showFeedback("图片同步失败，请检查网络连接")
                 }
             }
         }
@@ -424,14 +425,14 @@ class MainActivity : AppCompatActivity() {
                 suppressNextResumeClipboardSync = true
                 val type = intent.type ?: return
                 if (!latestSnapshot.isConfigured) {
-                    showFeedback("请先扫码配对 Mac")
+                    showFeedback("请先扫码配对或开启本机局域网主机")
                     return
                 }
                 if (type.startsWith("text/")) {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
                     if (sharedText.isNotEmpty()) {
                         pushTextViaBridge(sharedText, isManual = true) { status ->
-                            showPushStatusFeedback(status, "已同步到 Mac 剪贴板")
+                            showPushStatusFeedback(status, "已同步到已连接设备")
                         }
                     }
                 } else if (type.startsWith("image/")) {
@@ -439,7 +440,7 @@ class MainActivity : AppCompatActivity() {
                     val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                     if (uri != null) {
                         pushImageViaBridge(uri, isManual = true) { status ->
-                            showPushStatusFeedback(status, "图片已同步到 Mac")
+                            showPushStatusFeedback(status, "图片已同步到已连接设备")
                         }
                     }
                 }
@@ -450,7 +451,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyScannedPairing(raw: String) {
         val cfg = AnShotCrypto.parsePairingString(raw)
         if (cfg == null) {
-            showFeedback("未识别配对二维码，请扫描 Mac anShot 设置页二维码")
+            showFeedback("未识别配对二维码，请扫描 anShot 配对二维码")
             return
         }
         val ok = SyncBridgeClient.applyPairing(this, cfg)
@@ -466,14 +467,70 @@ class MainActivity : AppCompatActivity() {
         when (status) {
             SyncEngine.PushStatus.SENT -> showFeedback(successMsg)
             SyncEngine.PushStatus.DUPLICATE -> showFeedback("相同内容已同步，无需重复发送")
-            SyncEngine.PushStatus.OFFLINE -> showFeedback("尚未连接 Mac，请检查同步开关或网络")
-            SyncEngine.PushStatus.FAILED -> showFeedback("发送失败，请检查与 Mac 的连接")
+            SyncEngine.PushStatus.OFFLINE -> showFeedback("尚未建立同步连接，请检查开关或网络")
+            SyncEngine.PushStatus.FAILED -> showFeedback("发送失败，请检查网络连接")
         }
     }
 
     private fun startQRScanner() {
         suppressNextResumeClipboardSync = true
         scanLauncher.launch(Intent(this, QRScannerActivity::class.java))
+    }
+
+    /**
+     * 将配对码/口令等敏感配置写入系统剪贴板，同时登记指纹防止被后台自动反向同步进剪贴板记录。
+     */
+    private fun copyConfigTextLocally(text: String, feedback: String) {
+        SyncBridgeClient.markClipboardWritten(this, text)
+        ClipboardBridge.writeRemoteText(this, text)
+        showFeedback(feedback)
+    }
+
+    private fun toggleLocalHostMode(enable: Boolean, openQRAfterEnable: Boolean = false): SyncBridgeClient.Snapshot {
+        SyncBridgeClient.setLocalHostEnabled(this, enable)
+        renderState()
+        val fresh = SyncBridgeClient.fetchSnapshot(this)
+        latestSnapshot = fresh
+        if (enable) {
+            showFeedback(
+                if (fresh.localHostLanUrl.isNotEmpty()) {
+                    "本机局域网主机已就绪，扫码即可同步"
+                } else {
+                    "本机主机已开启，连接 Wi-Fi 或热点后可扫码"
+                }
+            )
+            if (openQRAfterEnable) {
+                openShareQRSheet()
+            }
+        } else {
+            showFeedback("已关闭本机局域网主机")
+        }
+        return fresh
+    }
+
+    private fun openShareQRSheet() {
+        latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
+        SyncSheets.showShareQRSheet(
+            activity = this,
+            initialSnapshot = latestSnapshot,
+            onRefreshSnapshot = {
+                val snap = SyncBridgeClient.fetchSnapshot(this)
+                latestSnapshot = snap
+                renderState()
+                snap
+            },
+            onToggleLocalHost = { enable ->
+                toggleLocalHostMode(enable, openQRAfterEnable = false)
+            },
+            onRegeneratePassphrase = {
+                SyncBridgeClient.regeneratePassphrase(this)
+                renderState()
+                SyncBridgeClient.fetchSnapshot(this).also { latestSnapshot = it }
+            },
+            onOpenManualConfig = { openManualConfigSheet() },
+            onCopyText = { text, msg -> copyConfigTextLocally(text, msg) },
+            onFeedback = { showFeedback(it) }
+        )
     }
 
     private fun openSettingsSheet(autoStartDownload: AppUpdateManager.ReleaseInfo? = null) {
@@ -491,7 +548,11 @@ class MainActivity : AppCompatActivity() {
             },
             onBeforeOpenSystemSettings = { suppressNextResumeClipboardSync = true },
             onInstallApk = { apkFile -> requestInstallApk(apkFile) },
+            onShowQRCode = { openShareQRSheet() },
             onRescanQR = { startQRScanner() },
+            onToggleLocalHost = { enable ->
+                toggleLocalHostMode(enable, openQRAfterEnable = enable)
+            },
             onOpenManualConfig = { openManualConfigSheet() },
             onStateChanged = { renderState() },
             onFeedback = { showFeedback(it) },
@@ -568,6 +629,7 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             snapshot = latestSnapshot,
             onSaved = { renderState() },
+            onCopyText = { text, msg -> copyConfigTextLocally(text, msg) },
             onFeedback = { showFeedback(it) }
         )
     }
@@ -635,12 +697,12 @@ class MainActivity : AppCompatActivity() {
         when (val p = ClipboardBridge.readRawClipboard(this, skipOwnFileProvider = false)) {
             is ClipboardBridge.LocalClipboardPayload.Text -> {
                 pushTextViaBridge(p.value, isManual = true, fromClipboard = true, clipTs = p.clipTimestamp) { status ->
-                    showPushStatusFeedback(status, "已将手机剪贴板发到 Mac")
+                    showPushStatusFeedback(status, "已将手机剪贴板同步发出")
                 }
             }
             is ClipboardBridge.LocalClipboardPayload.ImageUri -> {
                 pushImageViaBridge(p.uri, isManual = true, fromClipboard = true, clipTs = p.clipTimestamp, digest = p.digest) { status ->
-                    showPushStatusFeedback(status, "已将剪贴板图片发到 Mac")
+                    showPushStatusFeedback(status, "已将剪贴板图片同步发出")
                 }
             }
             null -> showFeedback("当前手机剪贴板为空")
@@ -688,11 +750,15 @@ class MainActivity : AppCompatActivity() {
         val st = snap.status
         val (dotColorRes, pillBgRes, textColorRes, shortLabel) = when {
             !snap.isEnabled -> Quad(R.color.status_offline, R.color.status_offline_soft, R.color.text_secondary, "已暂停")
+            snap.localHostEnabled && st.connected -> {
+                val peerPart = if (st.peers > 1) " · ${st.peers}台" else ""
+                Quad(R.color.status_online, R.color.status_online_soft, R.color.status_online, "本机主机$peerPart")
+            }
             st.connected -> {
                 val rtt = st.rttMs?.let { " · ${it}ms" }.orEmpty()
                 Quad(R.color.status_online, R.color.status_online_soft, R.color.status_online, "已连接$rtt")
             }
-            st.label.contains("寻找 Mac") -> Quad(R.color.status_warn, R.color.status_warn_soft, R.color.status_warn, "寻找 Mac…")
+            st.label.contains("寻找") -> Quad(R.color.status_warn, R.color.status_warn_soft, R.color.status_warn, "寻找设备…")
             else -> Quad(R.color.status_warn, R.color.status_warn_soft, R.color.status_warn, "连接中…")
         }
         statusDot.background = UiKit.roundedBg(this, UiKit.color(this, dotColorRes), 4f)
@@ -731,12 +797,20 @@ class MainActivity : AppCompatActivity() {
         recyclerView.visibility = if (isEmpty) View.GONE else View.VISIBLE
         if (isEmpty) {
             if (allItems.isEmpty()) {
-                emptyTitleView.text = if (st.connected) "已连接 Mac · 准备就绪" else "等待同步记录"
-                emptyDescView.text = "在 Mac 复制文字或截图\n将实时同步并写入手机剪贴板"
+                if (snap.localHostEnabled) {
+                    emptyTitleView.text = if (st.peers > 1) "本机主机 · ${st.peers} 台设备在线" else "本机局域网主机已就绪"
+                    emptyDescView.text = "点击下方出示二维码，让另一台手机、iPhone 或电脑扫码\n即可免服务器实时互通文字与图片"
+                    emptyShowQRBtn.visibility = View.VISIBLE
+                } else {
+                    emptyTitleView.text = if (st.connected) "同步已就绪" else "等待同步记录"
+                    emptyDescView.text = "在任意已配对设备复制文字或截图\n将实时同步并写入手机剪贴板"
+                    emptyShowQRBtn.visibility = View.VISIBLE
+                }
                 emptyQuickSendBtn.visibility = View.VISIBLE
             } else {
                 emptyTitleView.text = "当前分类暂无记录"
                 emptyDescView.text = "切换到「全部」可查看其余 ${allItems.size} 条已同步内容。"
+                emptyShowQRBtn.visibility = View.GONE
                 emptyQuickSendBtn.visibility = View.GONE
             }
         }
@@ -905,7 +979,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         inner.addView(TextView(this).apply {
-            text = "与 Mac 实时互通剪贴板和截图\n一端复制，另一端直接粘贴"
+            text = "跨设备实时互通剪贴板与截图\n手机、iPhone 与 Mac 一端复制，多端粘贴"
             textSize = 14.5f
             setLineSpacing(UiKit.dpF(this@MainActivity, 3f), 1f)
             setTextColor(UiKit.color(this@MainActivity, R.color.text_secondary))
@@ -916,13 +990,13 @@ class MainActivity : AppCompatActivity() {
         val featureCard = UiKit.makeCard(this, cornerDp = 20f, elevated = true).apply {
             setPadding(UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 16))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = UiKit.dp(this@MainActivity, 26)
+                bottomMargin = UiKit.dp(this@MainActivity, 24)
             }
         }
         val features = listOf(
-            "① 打开 Mac anShot 设置 → 多端同步" to "开启局域网直连或自部署同步开关",
-            "② 扫一扫二维码秒连" to "自动识别连接地址与加密口令，无需繁琐填写",
-            "③ 跨设备无缝复制粘贴" to "支持文字、链接、色值与高清截图双向实时互通"
+            "① 扫一扫即刻加入同步" to "支持扫描 Mac 或另一台手机出示的配对二维码，1 秒完成加密配对",
+            "② 无需 Mac 也能独立使用" to "开启「本机局域网主机」或填写自部署服务器，亮出二维码让其他手机/iPhone 扫码直连",
+            "③ 全平台端到端加密互通" to "文字、链接、色值与高清图片双向实时同步，自动写入剪贴板"
         )
         features.forEachIndexed { idx, (head, desc) ->
             if (idx > 0) featureCard.addView(UiKit.spaceY(this, 14))
@@ -944,7 +1018,7 @@ class MainActivity : AppCompatActivity() {
         inner.addView(
             UiKit.makeActionButton(
                 this,
-                label = "扫一扫配对 Mac",
+                label = "扫一扫加入同步",
                 primary = true,
                 iconRes = R.drawable.ic_qr_scan,
                 heightDp = 52,
@@ -959,9 +1033,24 @@ class MainActivity : AppCompatActivity() {
         inner.addView(
             UiKit.makeActionButton(
                 this,
-                label = "手动输入连接信息",
+                label = "本机作为局域网主机（免 Mac / 免服务器）",
                 primary = false,
+                iconRes = R.drawable.ic_wifi_host,
                 heightDp = 48,
+                cornerDp = 15f
+            ) { toggleLocalHostMode(enable = true, openQRAfterEnable = true) }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+        )
+
+        inner.addView(UiKit.spaceY(this, 10))
+
+        inner.addView(
+            UiKit.makeActionButton(
+                this,
+                label = "手动连接自部署服务器 / 输入配对码",
+                primary = false,
+                heightDp = 46,
                 cornerDp = 15f
             ) { openManualConfigSheet() }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1049,6 +1138,16 @@ class MainActivity : AppCompatActivity() {
         }
         titleCol.addView(statusPill)
 
+        val showQrBtn = UiKit.makeCircleIconButton(
+            this, R.drawable.ic_qr_code, "出示配对二维码",
+            sizeDp = 38, iconSizeDp = 18,
+            fillColor = UiKit.color(this, R.color.bg_surface),
+            bordered = true
+        ) {
+            clearComposerFocus(hideKeyboard = true)
+            openShareQRSheet()
+        }
+
         val qrBtn = UiKit.makeCircleIconButton(
             this, R.drawable.ic_qr_scan, "扫码配对",
             sizeDp = 38, iconSizeDp = 18,
@@ -1088,6 +1187,8 @@ class MainActivity : AppCompatActivity() {
 
         topBarInner.addView(brandIcon)
         topBarInner.addView(titleCol)
+        topBarInner.addView(showQrBtn)
+        topBarInner.addView(UiKit.spaceX(this, 8))
         topBarInner.addView(qrBtn)
         topBarInner.addView(UiKit.spaceX(this, 8))
         topBarInner.addView(settingsWrap)
@@ -1271,7 +1372,7 @@ class MainActivity : AppCompatActivity() {
                 clearComposerFocus(hideKeyboard = true)
                 MaterialAlertDialogBuilder(this)
                     .setTitle("删除该条同步记录？")
-                    .setMessage("将同时从本机与已配对的 Mac 同步记录中移除。")
+                    .setMessage("将同时从本机与已配对设备的同步记录中移除。")
                     .setPositiveButton("删除") { _, _ ->
                         SyncBridgeClient.deleteItem(this, item.id)
                         renderState()
@@ -1328,6 +1429,38 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(0, UiKit.dp(this@MainActivity, 6), 0, UiKit.dp(this@MainActivity, 20))
         }
+        emptyShowQRBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(this@MainActivity, 10)
+            }
+            setPadding(UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 11), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 11))
+            background = UiKit.rippleRounded(
+                this@MainActivity,
+                UiKit.color(this@MainActivity, R.color.brand_accent),
+                99f
+            )
+            addView(ImageView(this@MainActivity).apply {
+                val s = UiKit.dp(this@MainActivity, 17)
+                layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = UiKit.dp(this@MainActivity, 7) }
+                setImageResource(R.drawable.ic_qr_code)
+                imageTintList = ColorStateList.valueOf(UiKit.color(this@MainActivity, R.color.brand_on_accent))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "出示配对二维码"
+                textSize = 13.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(UiKit.color(this@MainActivity, R.color.brand_on_accent))
+            })
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                clearComposerFocus(hideKeyboard = true)
+                openShareQRSheet()
+            }
+        }
         emptyQuickSendBtn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -1346,7 +1479,7 @@ class MainActivity : AppCompatActivity() {
                 imageTintList = ColorStateList.valueOf(UiKit.color(this@MainActivity, R.color.brand_accent))
             })
             addView(TextView(this@MainActivity).apply {
-                text = "发送当前剪贴板到 Mac"
+                text = "发送当前剪贴板"
                 textSize = 13.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 setTextColor(UiKit.color(this@MainActivity, R.color.brand_accent))
@@ -1360,6 +1493,7 @@ class MainActivity : AppCompatActivity() {
         emptyStateBox.addView(emptyIconWrap)
         emptyStateBox.addView(emptyTitleView)
         emptyStateBox.addView(emptyDescView)
+        emptyStateBox.addView(emptyShowQRBtn)
         emptyStateBox.addView(emptyQuickSendBtn)
 
         stage.addView(recyclerView)
@@ -1407,7 +1541,7 @@ class MainActivity : AppCompatActivity() {
         val pickImgBtn = UiKit.makeCircleIconButton(
             this,
             iconRes = R.drawable.ic_image_add,
-            contentDesc = "选择图片发送到 Mac",
+            contentDesc = "选择图片同步发送",
             sizeDp = 40,
             iconSizeDp = 20,
             fillColor = UiKit.color(this, R.color.bg_surface_variant),
@@ -1437,7 +1571,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         composerInput = EditText(this).apply {
-            hint = "发给 Mac…"
+            hint = "发送文字到其他设备…"
             setHintTextColor(UiKit.color(this@MainActivity, R.color.text_tertiary))
             setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
             textSize = 15f
@@ -1513,7 +1647,7 @@ class MainActivity : AppCompatActivity() {
                 composerInput.setText("")
             }
             renderState()
-            showPushStatusFeedback(status, "已发送到 Mac")
+            showPushStatusFeedback(status, "已同步发出")
         }
     }
 
@@ -1727,7 +1861,7 @@ class MainActivity : AppCompatActivity() {
             val item = data[position]
             val ctx = holder.card.context
 
-            // 设备来源语义区分（本机显示「本机」配手机图标，Mac 传来配电脑图标与淡蓝胶囊）
+            // 设备来源语义区分（本机显示「本机」，远端按手机/电脑自动匹配图标与淡蓝胶囊）
             val isLocalDevice = item.sourceAppName.equals(latestSnapshot.deviceName, ignoreCase = true) ||
                 item.sourceAppName.contains(Build.MODEL, ignoreCase = true)
             if (isLocalDevice) {
@@ -1737,9 +1871,25 @@ class MainActivity : AppCompatActivity() {
                 holder.sourceLabel.setTextColor(UiKit.color(ctx, R.color.text_secondary))
                 holder.sourcePill.background = UiKit.roundedBg(ctx, UiKit.color(ctx, R.color.bg_surface_variant), 99f)
             } else {
-                holder.sourceIcon.setImageResource(R.drawable.ic_laptop_mini)
+                val srcName = item.sourceAppName.ifEmpty { "远端设备" }
+                val lowerSrc = srcName.lowercase()
+                val looksLikePhone = lowerSrc.contains("iphone") ||
+                    lowerSrc.contains("ipad") ||
+                    lowerSrc.contains("android") ||
+                    lowerSrc.contains("pixel") ||
+                    lowerSrc.contains("xiaomi") ||
+                    lowerSrc.contains("redmi") ||
+                    lowerSrc.contains("huawei") ||
+                    lowerSrc.contains("honor") ||
+                    lowerSrc.contains("oppo") ||
+                    lowerSrc.contains("vivo") ||
+                    lowerSrc.contains("oneplus") ||
+                    lowerSrc.contains("samsung") ||
+                    lowerSrc.contains("realme") ||
+                    lowerSrc.contains("phone")
+                holder.sourceIcon.setImageResource(if (looksLikePhone) R.drawable.ic_phone_mini else R.drawable.ic_laptop_mini)
                 holder.sourceIcon.imageTintList = ColorStateList.valueOf(UiKit.color(ctx, R.color.brand_accent))
-                holder.sourceLabel.text = item.sourceAppName.ifEmpty { "Mac" }
+                holder.sourceLabel.text = srcName
                 holder.sourceLabel.setTextColor(UiKit.color(ctx, R.color.brand_accent))
                 holder.sourcePill.background = UiKit.roundedBg(ctx, UiKit.color(ctx, R.color.brand_accent_soft), 99f)
             }

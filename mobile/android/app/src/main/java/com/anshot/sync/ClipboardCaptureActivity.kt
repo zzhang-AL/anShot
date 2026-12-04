@@ -73,9 +73,9 @@ class ClipboardCaptureActivity : Activity() {
                     if (force) {
                         val msg = when (status) {
                             SyncEngine.PushStatus.SENT ->
-                                if (payload is ClipboardBridge.LocalClipboardPayload.ImageUri) "已同步剪贴板图片到 Mac" else "已同步剪贴板到 Mac"
+                                if (payload is ClipboardBridge.LocalClipboardPayload.ImageUri) "已同步剪贴板图片" else "已同步剪贴板内容"
                             SyncEngine.PushStatus.DUPLICATE -> "剪贴板内容已同步"
-                            SyncEngine.PushStatus.OFFLINE -> "尚未连接 Mac"
+                            SyncEngine.PushStatus.OFFLINE -> "尚未建立同步连接"
                             SyncEngine.PushStatus.FAILED -> "同步失败，请检查网络"
                         }
                         Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()

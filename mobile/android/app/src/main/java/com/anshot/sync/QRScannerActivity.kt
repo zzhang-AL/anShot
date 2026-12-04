@@ -272,7 +272,7 @@ class QRScannerActivity : AppCompatActivity() {
 
         // 3.5) 引导提示语：动态锚定在取景框正下方，横屏与竖屏均严格随取景框中心对齐
         hintLabel = TextView(this).apply {
-            text = "对准 Mac 二维码 · 轻点对焦，双指可缩放"
+            text = "对准同步二维码 · 轻点对焦，双指可缩放"
             textSize = if (isLandscape) 13f else 13.5f
             setTextColor(Color.parseColor("#E0FFFFFF"))
             gravity = Gravity.CENTER

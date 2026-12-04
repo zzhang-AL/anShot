@@ -40,6 +40,8 @@ class SyncBridgeProvider : ContentProvider() {
         const val METHOD_DELETE_ITEM = "delete_item"
         const val METHOD_TOGGLE_PIN = "toggle_pin"
         const val METHOD_MARK_CLIP_DIGEST = "mark_clip_digest"
+        const val METHOD_SET_LOCAL_HOST = "set_local_host"
+        const val METHOD_REGENERATE_PASSPHRASE = "regenerate_passphrase"
 
         fun notifyStateChanged(context: Context) {
             runCatching {
@@ -92,9 +94,15 @@ class SyncBridgeProvider : ContentProvider() {
                 out.putString("access_key", prefs.accessKey)
                 out.putString("fallback_access_key", prefs.fallbackAccessKey)
                 out.putString("device_name", prefs.deviceName)
+                val hostInfo = SyncRuntime.getLocalHostInfo(ctx)
                 out.putBoolean("auto_write_clipboard", prefs.autoWriteClipboard)
                 out.putBoolean("keep_alive_notification", prefs.keepAliveNotification)
                 out.putBoolean("hide_from_recents", prefs.hideFromRecents)
+                out.putBoolean("local_host_enabled", hostInfo.enabled)
+                out.putBoolean("local_host_running", hostInfo.running)
+                out.putInt("local_host_port", hostInfo.port)
+                out.putString("local_host_lan_url", hostInfo.lanUrl)
+                out.putBoolean("allow_shortcut_latest_sync", prefs.allowShortcutLatestSync)
 
                 val arr = JSONArray()
                 SyncRepository.snapshot().forEach { item ->
@@ -141,6 +149,9 @@ class SyncBridgeProvider : ContentProvider() {
                 }
                 if (b.containsKey("hide_from_recents")) {
                     prefs.hideFromRecents = b.getBoolean("hide_from_recents")
+                }
+                if (b.containsKey("allow_shortcut_latest_sync")) {
+                    prefs.allowShortcutLatestSync = b.getBoolean("allow_shortcut_latest_sync")
                 }
                 if (changedEnabled) {
                     if (prefs.isEnabled && prefs.isConfigured) {
@@ -275,6 +286,34 @@ class SyncBridgeProvider : ContentProvider() {
                     SyncDeduplicator.markRemoteWrittenToClipboard(digest)
                 }
             }
+
+            METHOD_SET_LOCAL_HOST -> {
+                val enable = extras?.getBoolean("enabled", false) == true
+                if (enable) {
+                    prefs.enableLocalHost()
+                    SyncRuntime.startOrRestart(ctx)
+                    out.putBoolean("ok", true)
+                } else {
+                    prefs.disableLocalHost()
+                    if (prefs.isEnabled && prefs.isConfigured) {
+                        SyncRuntime.startOrRestart(ctx)
+                    } else {
+                        SyncRuntime.stop(ctx)
+                    }
+                    out.putBoolean("ok", true)
+                }
+                notifyStateChanged(ctx)
+            }
+
+            METHOD_REGENERATE_PASSPHRASE -> {
+                val nextPass = prefs.regeneratePassphrase()
+                SyncRepository.clear()
+                if (prefs.isEnabled && prefs.isConfigured) {
+                    SyncRuntime.startOrRestart(ctx)
+                }
+                out.putString("passphrase", nextPass)
+                notifyStateChanged(ctx)
+            }
         }
         return out
     }
@@ -312,7 +351,12 @@ internal object SyncBridgeClient {
         val keepAliveNotification: Boolean,
         val hideFromRecents: Boolean,
         val fallbackServerUrl: String = "",
-        val fallbackAccessKey: String = ""
+        val fallbackAccessKey: String = "",
+        val localHostEnabled: Boolean = false,
+        val localHostRunning: Boolean = false,
+        val localHostPort: Int = 8787,
+        val localHostLanUrl: String = "",
+        val allowShortcutLatestSync: Boolean = true
     )
 
     val STATE_URI: Uri = SyncBridgeProvider.STATE_URI
@@ -353,7 +397,12 @@ internal object SyncBridgeClient {
                 keepAliveNotification = diskPrefs.keepAliveNotification,
                 hideFromRecents = diskPrefs.hideFromRecents,
                 fallbackServerUrl = diskPrefs.fallbackServerUrl,
-                fallbackAccessKey = diskPrefs.fallbackAccessKey
+                fallbackAccessKey = diskPrefs.fallbackAccessKey,
+                localHostEnabled = diskPrefs.localHostEnabled,
+                localHostRunning = false,
+                localHostPort = diskPrefs.localHostPort,
+                localHostLanUrl = if (diskPrefs.localHostEnabled) LocalLanRelayServer.resolvePrimaryLanUrl(diskPrefs.localHostPort) else "",
+                allowShortcutLatestSync = diskPrefs.allowShortcutLatestSync
             )
         }
         val rttRaw = b.getLong("rtt_ms", -1L)
@@ -377,7 +426,12 @@ internal object SyncBridgeClient {
             keepAliveNotification = b.getBoolean("keep_alive_notification", false),
             hideFromRecents = b.getBoolean("hide_from_recents", false),
             fallbackServerUrl = b.getString("fallback_server_url").orEmpty(),
-            fallbackAccessKey = b.getString("fallback_access_key").orEmpty()
+            fallbackAccessKey = b.getString("fallback_access_key").orEmpty(),
+            localHostEnabled = b.getBoolean("local_host_enabled", false),
+            localHostRunning = b.getBoolean("local_host_running", false),
+            localHostPort = b.getInt("local_host_port", 8787),
+            localHostLanUrl = b.getString("local_host_lan_url").orEmpty(),
+            allowShortcutLatestSync = b.getBoolean("allow_shortcut_latest_sync", true)
         ).also { lastValidSnapshot = it }
     }
 
@@ -386,15 +440,26 @@ internal object SyncBridgeClient {
         isEnabled: Boolean? = null,
         autoWriteClipboard: Boolean? = null,
         keepAliveNotification: Boolean? = null,
-        hideFromRecents: Boolean? = null
+        hideFromRecents: Boolean? = null,
+        allowShortcutLatestSync: Boolean? = null
     ) {
         val extras = Bundle().apply {
             isEnabled?.let { putBoolean("is_enabled", it) }
             autoWriteClipboard?.let { putBoolean("auto_write_clipboard", it) }
             keepAliveNotification?.let { putBoolean("keep_alive_notification", it) }
             hideFromRecents?.let { putBoolean("hide_from_recents", it) }
+            allowShortcutLatestSync?.let { putBoolean("allow_shortcut_latest_sync", it) }
         }
         callProvider(context, SyncBridgeProvider.METHOD_UPDATE_PREFS, extras)
+    }
+
+    fun setLocalHostEnabled(context: Context, enabled: Boolean): Boolean {
+        val extras = Bundle().apply { putBoolean("enabled", enabled) }
+        return callProvider(context, SyncBridgeProvider.METHOD_SET_LOCAL_HOST, extras)?.getBoolean("ok", false) == true
+    }
+
+    fun regeneratePassphrase(context: Context): String {
+        return callProvider(context, SyncBridgeProvider.METHOD_REGENERATE_PASSPHRASE)?.getString("passphrase").orEmpty()
     }
 
     fun applyPairing(context: Context, cfg: AnShotCrypto.PairingConfig): Boolean {

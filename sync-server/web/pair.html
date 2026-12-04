@@ -266,7 +266,7 @@
     <section id="iosSection" class="hidden">
       <div class="card">
         <h2 class="card-title">连接 iPhone</h2>
-        <p class="desc">只需添加 1 个快捷指令，自动判断方向：Mac 刚截图或复制就拉到手机，手机刚复制就发到 Mac；相册点「共享」也能直传。</p>
+        <p class="desc">只需添加 1 个快捷指令，自动判断方向：其他设备刚复制或截图就拉到本机，本机刚复制就自动发出；相册点「共享」也能直传。</p>
 
         <!-- 局域网直连：页面打开时已在后台预热好签名，点击直跳 iPhone 快捷指令 App 添加，无需手动下载打开 -->
         <div id="iosDynamicBlock" class="hidden">
@@ -585,7 +585,7 @@
 
       copySchemeBtn.addEventListener('click', () => {
         if (!state.schemeURL) {
-          showToast('请先扫描 Mac 端二维码');
+          showToast('请先扫描配对二维码');
           return;
         }
         copyText(state.schemeURL, '已复制配对码');
@@ -593,7 +593,7 @@
 
       copyShortcutConfigBtn.addEventListener('click', () => {
         if (!state.roomID || !state.authToken) {
-          showToast('请先扫描 Mac 端二维码');
+          showToast('请先扫描配对二维码');
           return;
         }
         const sc = effectiveShortcutEndpoint();

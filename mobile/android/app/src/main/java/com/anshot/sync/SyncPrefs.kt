@@ -120,12 +120,33 @@ class SyncPrefs(context: Context) {
             sp.edit().putBoolean("hide_from_recents", value).commit()
         }
 
+    /** 是否启用本机内置局域网主机（免 Mac、免服务器，同一 Wi-Fi/热点下扫码即连）。 */
+    var localHostEnabled: Boolean
+        get() = sp.getBoolean("local_host_enabled", false)
+        set(value) {
+            sp.edit().putBoolean("local_host_enabled", value).commit()
+        }
+
+    /** 本机局域网主机偏好端口（默认 8787，占用时自动顺延）。 */
+    var localHostPort: Int
+        get() = sp.getInt("local_host_port", 8787).coerceIn(1024, 65535)
+        set(value) {
+            sp.edit().putInt("local_host_port", value.coerceIn(1024, 65535)).commit()
+        }
+
+    /** 允许向服务端/本机中继同步 iOS 快捷指令最新快照（无 Mac 时 Android ↔ iPhone 也能双向互传图文）。 */
+    var allowShortcutLatestSync: Boolean
+        get() = sp.getBoolean("allow_shortcut_latest_sync", true)
+        set(value) {
+            sp.edit().putBoolean("allow_shortcut_latest_sync", value).commit()
+        }
+
     var lastSeq: Long
         get() = sp.getLong("last_seq", 0L)
         set(value) = sp.edit().putLong("last_seq", maxOf(0L, value)).apply()
 
     val isConfigured: Boolean
-        get() = serverUrl.isNotBlank() && passphrase.isNotBlank()
+        get() = (serverUrl.isNotBlank() || localHostEnabled) && passphrase.isNotBlank()
 
     fun applyPairing(cfg: AnShotCrypto.PairingConfig) {
         val normPrimary = AnShotCrypto.normalizeServerUrl(cfg.serverUrl)
@@ -134,6 +155,7 @@ class SyncPrefs(context: Context) {
         val normFallbackKey = if (normFallback.isNotEmpty()) cfg.fallbackAccessKey.trim() else ""
         // 单事务同步 commit 落盘，彻底杜绝配对后杀进程/退后台导致的配置丢失
         sp.edit()
+            .putBoolean("local_host_enabled", false)
             .putString("server_url", normPrimary)
             .putString("passphrase", cfg.passphrase.trim())
             .putString("access_key", cfg.accessKey.trim())
@@ -143,6 +165,61 @@ class SyncPrefs(context: Context) {
             .putLong("fallback_last_seq", 0L)
             .putBoolean("enabled", true)
             .commit()
+    }
+
+    /**
+     * 开启本机局域网主机模式：若尚无同步口令则自动生成高强度随机口令，
+     * 原本配置的非私网自部署服务器地址将自动保留为跨网兜底信息，关闭本机主机时无损恢复。
+     */
+    fun enableLocalHost(passphraseOverride: String? = null): String {
+        val finalPass = passphraseOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: passphrase.trim().takeIf { it.isNotEmpty() }
+            ?: AnShotCrypto.generateStrongPassphrase()
+        val curPrimary = serverUrl
+        val curFallback = fallbackServerUrl
+        val editor = sp.edit()
+            .putBoolean("local_host_enabled", true)
+            .putBoolean("enabled", true)
+            .putString("passphrase", finalPass)
+            .putLong("last_seq", 0L)
+        if (curFallback.isEmpty() && curPrimary.isNotEmpty() && !LanDiscoveryHelper.isPrivateLanUrl(curPrimary)) {
+            editor
+                .putString("fallback_server_url", curPrimary)
+                .putString("fallback_access_key", accessKey)
+        }
+        editor.commit()
+        return finalPass
+    }
+
+    fun disableLocalHost() {
+        val curPrimary = serverUrl
+        val curFallback = fallbackServerUrl
+        val editor = sp.edit().putBoolean("local_host_enabled", false)
+        var hasRemote = curPrimary.isNotBlank()
+        if (!hasRemote && curFallback.isNotBlank()) {
+            editor
+                .putString("server_url", curFallback)
+                .putString("access_key", fallbackAccessKey)
+                .putString("fallback_server_url", "")
+                .putString("fallback_access_key", "")
+                .putLong("last_seq", 0L)
+                .putLong("fallback_last_seq", 0L)
+            hasRemote = true
+        }
+        if (!hasRemote) {
+            editor.putBoolean("enabled", false)
+        }
+        editor.commit()
+    }
+
+    fun regeneratePassphrase(): String {
+        val created = AnShotCrypto.generateStrongPassphrase()
+        sp.edit()
+            .putString("passphrase", created)
+            .putLong("last_seq", 0L)
+            .putLong("fallback_last_seq", 0L)
+            .commit()
+        return created
     }
 
     fun loadDeduplicatorState(): SyncDeduplicator.PersistedState = SyncDeduplicator.PersistedState(
@@ -166,6 +243,7 @@ class SyncPrefs(context: Context) {
     fun clearPairing() {
         sp.edit()
             .putBoolean("enabled", false)
+            .putBoolean("local_host_enabled", false)
             .putString("server_url", "")
             .putString("passphrase", "")
             .putString("access_key", "")

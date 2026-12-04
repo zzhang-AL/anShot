@@ -16,13 +16,25 @@ import android.net.Uri
  */
 object SyncRuntime {
 
+    data class LocalHostRuntimeInfo(
+        val enabled: Boolean,
+        val running: Boolean,
+        val port: Int,
+        val lanUrl: String
+    )
+
     private val lock = Any()
     private var engine: SyncEngine? = null
+    private var lanRelayServer: LocalLanRelayServer? = null
     private var appContext: Context? = null
     private var cachedPrefs: SyncPrefs? = null
     private var clipboardManager: ClipboardManager? = null
     private var connectivityManager: ConnectivityManager? = null
     private var listenersRegistered = false
+
+    @Volatile
+    var activeLocalHostPort: Int = 0
+        private set
 
     private fun prefsFor(context: Context): SyncPrefs {
         cachedPrefs?.let { return it }
@@ -75,10 +87,38 @@ object SyncRuntime {
         engine!!
     }
 
+    private fun syncLocalHostLifecycleLocked(app: Context, prefs: SyncPrefs) {
+        if (prefs.isEnabled && prefs.localHostEnabled && prefs.passphrase.isNotBlank()) {
+            val keys = AnShotCrypto.deriveKeys(prefs.passphrase)
+            val srv = lanRelayServer ?: LocalLanRelayServer.createForAndroid(app).also { lanRelayServer = it }
+            activeLocalHostPort = srv.start(prefs.localHostPort, keys.roomID, keys.authToken)
+        } else {
+            lanRelayServer?.stop()
+            lanRelayServer = null
+            activeLocalHostPort = 0
+        }
+    }
+
+    fun getLocalHostInfo(context: Context): LocalHostRuntimeInfo {
+        val prefs = SyncPrefs(context.applicationContext)
+        val running = synchronized(lock) { lanRelayServer?.isRunning == true }
+        val port = activeLocalHostPort.takeIf { it > 0 } ?: prefs.localHostPort
+        val lanUrl = if (prefs.localHostEnabled) LocalLanRelayServer.resolvePrimaryLanUrl(port) else ""
+        return LocalHostRuntimeInfo(
+            enabled = prefs.localHostEnabled,
+            running = running,
+            port = port,
+            lanUrl = lanUrl
+        )
+    }
+
     fun startIfNeeded(context: Context) {
         val app = context.applicationContext
         val prefs = SyncPrefs(app)
         if (!prefs.isEnabled || !prefs.isConfigured) return
+        synchronized(lock) {
+            syncLocalHostLifecycleLocked(app, prefs)
+        }
         ensureEngine(app).start()
         if (prefs.keepAliveNotification) {
             SyncForegroundService.startNotificationKeeper(app)
@@ -94,6 +134,9 @@ object SyncRuntime {
             stop(app)
             return
         }
+        synchronized(lock) {
+            syncLocalHostLifecycleLocked(app, prefs)
+        }
         ensureEngine(app).start()
         if (prefs.keepAliveNotification) {
             SyncForegroundService.startNotificationKeeper(app)
@@ -106,6 +149,9 @@ object SyncRuntime {
         val app = context.applicationContext
         synchronized(lock) {
             engine?.stop()
+            lanRelayServer?.stop()
+            lanRelayServer = null
+            activeLocalHostPort = 0
             if (listenersRegistered) {
                 listenersRegistered = false
                 runCatching { clipboardManager?.removePrimaryClipChangedListener(primaryClipListener) }
