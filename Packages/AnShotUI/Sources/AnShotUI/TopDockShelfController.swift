@@ -5271,6 +5271,24 @@ final class ShelfCardView: NSView, NSDraggingSource {
                 })
         }
 
+        if (item.kind == .file && !item.fileURLs.isEmpty) || (item.kind == .image && item.imagePath != nil) {
+            if controller?.onShareToLANTransfer != nil {
+                menu.addItem(
+                    ShelfMenuAction(title: "局域网直传给手机", symbolName: "iphone.and.arrow.forward") { [weak self] in
+                        guard let self else { return }
+                        self.controller?.onShareToLANTransfer?(self.item)
+                    })
+            }
+        }
+
+        if controller?.onSendViaLocalSend != nil {
+            menu.addItem(
+                ShelfMenuAction(title: "发送到附近 LocalSend 设备…", symbolName: "dot.radiowaves.left.and.right") { [weak self] in
+                    guard let self else { return }
+                    self.controller?.onSendViaLocalSend?(self.item)
+                })
+        }
+
         menu.addItem(.separator())
 
         menu.addItem(
@@ -6629,6 +6647,12 @@ public final class TopDockShelfController {
 
     /// 点击顶栏设置图标时的回调（打开设置窗口并定位至「暂存坞」页）。
     public var onOpenSettings: (() -> Void)?
+
+    /// 右键「局域网直传给手机」回调：把原图或本地文件/文件夹登记到局域网流式下载列表。
+    public var onShareToLANTransfer: ((ShelfClipboardItem) -> Void)?
+
+    /// 右键「发送到附近 LocalSend 设备…」回调：按需扫描并发送到局域网 LocalSend 设备。
+    public var onSendViaLocalSend: ((ShelfClipboardItem) -> Void)?
 
     /// 辅助功能权限提供器（测试可注入）。
     var accessibilityTrustProvider: @MainActor () -> Bool = { AXIsProcessTrusted() }

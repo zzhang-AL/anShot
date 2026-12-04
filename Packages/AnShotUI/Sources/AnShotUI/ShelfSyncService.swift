@@ -26,6 +26,7 @@ import CoreImage
 import CryptoKit
 import Foundation
 import ImageIO
+import Network
 import UniformTypeIdentifiers
 
 // MARK: - 跨端端到端加密与扫码配对工具
@@ -295,12 +296,22 @@ public enum ShelfSyncCrypto: Sendable {
         return String(input[range])
     }
 
-    /// 规范化服务器地址（去末尾斜杠，缺协议时默认补 `http://`）。
+    /// 规范化服务器地址（去末尾斜杠，缺协议时默认补 `http://`，并自动给裸 IPv6 地址补方括号）。
     public static func normalizeServerURLString(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        guard !s.isEmpty else { return "" }
         if !s.contains("://") {
-            s = "http://" + s
+            if ShelfLANNetworkInspector.isValidBareIPv6Literal(s) {
+                // 仅对严格合法的裸 IPv6 地址自动包裹方括号，避免误包 host:port 或非法字符串
+                let clean = ShelfLANNetworkInspector.stripIPv6BracketsAndScope(s)
+                s = "http://[\(clean)]"
+            } else {
+                s = "http://" + s
+            }
         }
         while s.hasSuffix("/") {
             s.removeLast()
@@ -429,6 +440,7 @@ public final class ShelfSyncPreferences {
         public static let mode = "shelfSync.mode"
         public static let lanPort = "shelfSync.lanPort"
         public static let lanPreferredInterface = "shelfSync.lanPreferredInterface"
+        public static let enableIPv6Fallback = "shelfSync.enableIPv6Fallback"
         public static let tailscaleHost = "shelfSync.tailscaleHost"
         public static let serverURL = "shelfSync.serverURL"
         public static let passphrase = "shelfSync.passphrase"
@@ -489,10 +501,16 @@ public final class ShelfSyncPreferences {
         }
     }
 
-    /// 局域网直连优先使用的网卡名（空字符串表示自动选择主 Wi-Fi / 以太网 IP）。
+    /// 局域网直连优先使用的网卡标识（空字符串表示自动选择主 Wi-Fi / 以太网 IP；支持 `en0#v6` 指定公网 IPv6）。
     public var lanPreferredInterface: String {
         get { defaults.string(forKey: Keys.lanPreferredInterface) ?? "" }
         set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.lanPreferredInterface) }
+    }
+
+    /// 纯局域网模式下是否将本机探测到的公网 IPv6 (`2000::/3`) 写入配对二维码作为 5G/跨网直连兜底（默认关闭以保持纯内网边界）。
+    public var enableIPv6Fallback: Bool {
+        get { defaults.bool(forKey: Keys.enableIPv6Fallback) }
+        set { defaults.set(newValue, forKey: Keys.enableIPv6Fallback) }
     }
 
     /// 可选自定义 Tailscale 地址（留空则自动探测本机 `100.64.0.0/10` IP；也可填 MagicDNS 如 `mac.tailxxx.ts.net` 或完整 `https://...`）。
@@ -633,16 +651,37 @@ public final class ShelfSyncPreferences {
         }
     }
 
-    /// 解析当前局域网中继基础地址（如 `http://192.168.1.25:8787`）。
+    /// 解析当前局域网中继基础地址（如 `http://192.168.1.25:8787` 或选中 IPv6 时的 `http://[240e:...]:8787`）。
     public func resolveLANServerURL(
         activeLANPort: UInt16? = nil,
         interfaces: [ShelfLANInterface]? = nil
     ) -> String? {
-        let list = interfaces ?? ShelfLANNetworkInspector.detectLocalIPv4Interfaces()
-        let chosen = list.first(where: { $0.name == lanPreferredInterface }) ?? list.first
+        let list = interfaces ?? ShelfLANNetworkInspector.detectSelectableLANInterfaces()
+        let chosen = list.first(where: {
+            $0.selectionIdentifier == lanPreferredInterface || $0.name == lanPreferredInterface
+        }) ?? list.first
         guard let ip = chosen?.ipAddress else { return nil }
         let port = Int(activeLANPort ?? 0) > 0 ? Int(activeLANPort!) : lanPort
-        return "http://\(ip):\(port)"
+        let host = ShelfLANNetworkInspector.formatHostForURL(ip)
+        return "http://\(host):\(port)"
+    }
+
+    /// 解析本机公网 IPv6 (`2000::/3`) 无中介跨网直连地址（优先匹配用户所选接口对应的公网 IPv6）。
+    public func resolveGlobalIPv6ServerURL(
+        activeLANPort: UInt16? = nil,
+        ipv6Interfaces: [ShelfLANInterface]? = nil
+    ) -> String? {
+        let list = ipv6Interfaces ?? ShelfLANNetworkInspector.detectGlobalIPv6Interfaces()
+        guard !list.isEmpty else { return nil }
+        let pref = lanPreferredInterface
+        let baseName = pref.hasSuffix("#v6") ? String(pref.dropLast(3)) : pref
+        let chosen = list.first(where: { $0.selectionIdentifier == pref })
+            ?? (!baseName.isEmpty ? list.first(where: { $0.name == baseName }) : nil)
+            ?? list.first
+        guard let target = chosen else { return nil }
+        let port = Int(activeLANPort ?? 0) > 0 ? Int(activeLANPort!) : lanPort
+        let host = ShelfLANNetworkInspector.formatHostForURL(target.ipAddress)
+        return "http://\(host):\(port)"
     }
 
     /// 解析本机 Tailscale 兜底访问地址：优先使用用户手填 `tailscaleHost`，留空则自动探测本机 `100.64.0.0/10` 地址。
@@ -673,7 +712,8 @@ public final class ShelfSyncPreferences {
     public func resolvePairingEndpoints(
         activeLANPort: UInt16? = nil,
         interfaces: [ShelfLANInterface]? = nil,
-        tailscaleInterfaces: [ShelfLANInterface]? = nil
+        tailscaleInterfaces: [ShelfLANInterface]? = nil,
+        ipv6Interfaces: [ShelfLANInterface]? = nil
     ) -> ShelfSyncPairingEndpoints? {
         let lanURL = resolveLANServerURL(activeLANPort: activeLANPort, interfaces: interfaces)
         let tsURL = resolveTailscaleServerURL(activeLANPort: activeLANPort, tailscaleInterfaces: tailscaleInterfaces)
@@ -683,10 +723,17 @@ public final class ShelfSyncPreferences {
         switch mode {
         case .lan:
             guard let lanURL else { return nil }
+            let ipv6Fallback: String?
+            if enableIPv6Fallback {
+                let candidate = resolveGlobalIPv6ServerURL(activeLANPort: activeLANPort, ipv6Interfaces: ipv6Interfaces)
+                ipv6Fallback = (candidate != nil && candidate != lanURL) ? candidate : nil
+            } else {
+                ipv6Fallback = nil
+            }
             return ShelfSyncPairingEndpoints(
                 primaryURL: lanURL,
                 primaryAccessKey: "",
-                fallbackURL: nil,
+                fallbackURL: ipv6Fallback,
                 fallbackAccessKey: "",
                 lanURL: lanURL,
                 tailscaleURL: nil,
@@ -958,6 +1005,8 @@ public final class ShelfSyncService {
 
     public var onStateChange: (@MainActor (ShelfSyncConnectionState) -> Void)?
     public var onLastSyncChange: (@MainActor (Date) -> Void)?
+    /// 当本机网络接口（Wi-Fi / IPv4 / 公网 IPv6 / Tailscale）发生变化时触发，用于实时刷新设置页地址与二维码。
+    public var onNetworkInterfacesChange: (@MainActor () -> Void)?
 
     private enum TransportChannel {
         case primary
@@ -979,6 +1028,10 @@ public final class ShelfSyncService {
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
+    /// 局域网运行期间按需启用的网络拓扑监听器（Wi-Fi / DHCP 变动时自动通知界面刷新二维码；停止时立即取消零残留）。
+    private var pathMonitor: NWPathMonitor?
+    private var pathDebounceTask: Task<Void, Never>?
+    private var lastNetworkSnapshotSignature: String = ""
 
     // 双活兜底通道（仅在 `lanWithSelfHosted` 模式下启用，使用独立长连接会话防任务堆积）
     private var fallbackServerURL: URL?
@@ -1120,6 +1173,7 @@ public final class ShelfSyncService {
                activeKeys?.authToken == keys.authToken,
                lanRelayServer?.isRunning == true
             {
+                syncLANPublicIPv6AccessPolicy()
                 return
             }
             startLANMode(preferredPort: desiredPort, keys: keys, mode: preferences.mode)
@@ -1138,6 +1192,7 @@ public final class ShelfSyncService {
                activeKeys?.authToken == keys.authToken,
                lanRelayServer?.isRunning == true
             {
+                syncLANPublicIPv6AccessPolicy()
                 return
             }
             startHybridSelfHostedMode(preferredPort: desiredPort, fallbackURL: fallbackURL, keys: keys)
@@ -1169,6 +1224,69 @@ public final class ShelfSyncService {
     /// 彻底停止并释放全部网络资源、Task 与临时状态，保证关闭后 0 内存残留。
     public func stop() {
         stopInternal(resetState: true)
+    }
+
+    /// 局域网直连模式下将本地文件或文件夹加入免装网页流式下载列表（仅记录路径，零拷贝）。
+    @discardableResult
+    public func shareFileForLANTransfer(_ url: URL) -> LANSharedFileItem? {
+        lanRelayServer?.shareLocalFile(at: url)
+    }
+
+    /// 列出当前局域网直传共享列表。
+    public func listLANSharedFiles() -> [LANSharedFileItem] {
+        lanRelayServer?.listSharedFiles() ?? []
+    }
+
+    /// 移除指定局域网直传共享条目。
+    public func removeLANSharedFile(id: String) {
+        lanRelayServer?.removeSharedFile(id: id)
+    }
+
+    /// 按当前偏好同步局域网中继的公网 IPv6 入站连接访问控制策略（无需重启服务）。
+    public func syncLANPublicIPv6AccessPolicy() {
+        lanRelayServer?.allowPublicIPv6Connections = shouldAllowPublicIPv6Connections
+    }
+
+    private var shouldAllowPublicIPv6Connections: Bool {
+        preferences.enableIPv6Fallback || preferences.lanPreferredInterface.hasSuffix("#v6")
+    }
+
+    /// 当手机通过局域网大文件分片通道传完文件后，自动收录进本机暂存坞：
+    /// 仅对 25 MB 内且文件头魔数确认为真实栅格图片的文件按图收录，超大或非真实图片直接走零解码文件引用，防止阻塞主线程。
+    private func handleIncomingLANReceivedFile(_ info: LANReceivedFileInfo) {
+        guard let store else { return }
+        let maxInlineImageBytes: Int64 = 25 * 1024 * 1024
+        if info.size > 0,
+           info.size <= maxInlineImageBytes,
+           LANFileTransferUtilities.isSafeInlinePreviewMime(info.mime)
+        {
+            let fileURL = info.fileURL
+            let fileName = info.fileName
+            Task.detached(priority: .utility) { [weak self] in
+                var isRealImage = false
+                if let fh = try? FileHandle(forReadingFrom: fileURL) {
+                    let head = (try? fh.read(upToCount: 16)) ?? Data()
+                    try? fh.close()
+                    isRealImage = (ShelfLANRelayServer.sniffImageContentType(head) != nil)
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, let store = self.store else { return }
+                    if isRealImage {
+                        store.addImage(
+                            filePath: fileURL.path,
+                            title: fileName,
+                            sourceAppName: "局域网直传"
+                        )
+                    } else {
+                        store.addFiles(paths: [fileURL.path], sourceAppName: "局域网直传")
+                    }
+                    self.lastSyncDate = Date()
+                }
+            }
+            return
+        }
+        store.addFiles(paths: [info.fileURL.path], sourceAppName: "局域网直传")
+        lastSyncDate = Date()
     }
 
     /// 立即触发一次增量拉取；若未连接则立刻尝试重连。
@@ -1583,12 +1701,20 @@ public final class ShelfSyncService {
         state = .connecting
 
         let relay = ShelfLANRelayServer(
-            bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil
+            bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil,
+            pairedRoomID: keys.roomID,
+            pairedAuthToken: keys.authToken,
+            allowPublicIPv6Connections: shouldAllowPublicIPv6Connections
         )
         seedLatestShortcutSnapshotFromStore()
         let snapshotBox = latestShortcutSnapshotBox
         relay.latestClipboardProvider = { [weak snapshotBox] in
             snapshotBox?.get()
+        }
+        relay.onFileReceived = { [weak self] info in
+            Task { @MainActor [weak self] in
+                self?.handleIncomingLANReceivedFile(info)
+            }
         }
         lanRelayServer = relay
         lanStartTask = Task { @MainActor [weak self, weak relay] in
@@ -1608,6 +1734,7 @@ public final class ShelfSyncService {
                 self.urlSession = Self.makeEphemeralSession(timeout: 30)
                 self.bindStoreHooks()
                 self.observeSystemWake()
+                self.startNetworkPathMonitorIfNeeded()
                 self.openWebSocketIfRunning()
                 self.onStateChange?(self.state)
             } catch {
@@ -1636,16 +1763,25 @@ public final class ShelfSyncService {
         seedLatestShortcutSnapshotFromStore()
         bindStoreHooks()
         observeSystemWake()
+        startNetworkPathMonitorIfNeeded()
 
         // 先行建立自部署兜底长连接，不阻塞局域网端口绑定
         openFallbackWebSocketIfRunning()
 
         let relay = ShelfLANRelayServer(
-            bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil
+            bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil,
+            pairedRoomID: keys.roomID,
+            pairedAuthToken: keys.authToken,
+            allowPublicIPv6Connections: shouldAllowPublicIPv6Connections
         )
         let snapshotBox = latestShortcutSnapshotBox
         relay.latestClipboardProvider = { [weak snapshotBox] in
             snapshotBox?.get()
+        }
+        relay.onFileReceived = { [weak self] info in
+            Task { @MainActor [weak self] in
+                self?.handleIncomingLANReceivedFile(info)
+            }
         }
         lanRelayServer = relay
         lanStartTask = Task { @MainActor [weak self, weak relay] in
@@ -1725,6 +1861,7 @@ public final class ShelfSyncService {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
+        stopNetworkPathMonitor()
 
         store?.onLocalItemUpserted = nil
         store?.onLocalItemDeleted = nil
@@ -1745,6 +1882,50 @@ public final class ShelfSyncService {
         if reclaimMemory && hadActiveResources {
             IdleMemoryReclaimer.shared.schedule()
         }
+    }
+
+    /// 启动按需 `NWPathMonitor` 监听网卡与 IP 变动（仅在局域网模式活跃时持有，带 600ms 防抖）。
+    private func startNetworkPathMonitorIfNeeded() {
+        guard pathMonitor == nil else { return }
+        lastNetworkSnapshotSignature = Self.currentNetworkSnapshotSignature()
+        let monitor = NWPathMonitor()
+        let monitorQueue = DispatchQueue(label: "com.anshot.shelf-sync-path-monitor", qos: .utility)
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleNetworkInterfaceRefresh()
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: monitorQueue)
+    }
+
+    private func stopNetworkPathMonitor() {
+        pathDebounceTask?.cancel()
+        pathDebounceTask = nil
+        pathMonitor?.pathUpdateHandler = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastNetworkSnapshotSignature = ""
+    }
+
+    private func scheduleNetworkInterfaceRefresh() {
+        guard isRunning else { return }
+        pathDebounceTask?.cancel()
+        pathDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled, self.isRunning else { return }
+            let nextSignature = Self.currentNetworkSnapshotSignature()
+            guard nextSignature != self.lastNetworkSnapshotSignature else { return }
+            self.lastNetworkSnapshotSignature = nextSignature
+            self.onNetworkInterfacesChange?()
+        }
+    }
+
+    private static func currentNetworkSnapshotSignature() -> String {
+        let lan = ShelfLANNetworkInspector.detectLocalIPv4Interfaces().map { "\($0.name)=\($0.ipAddress)" }
+        let v6 = ShelfLANNetworkInspector.detectGlobalIPv6Interfaces().map { "\($0.name)=\($0.ipAddress)" }
+        let ts = ShelfLANNetworkInspector.detectTailscaleInterfaces().map { "\($0.name)=\($0.ipAddress)" }
+        return (lan + v6 + ts).joined(separator: ";")
     }
 
     /// 彻底拆除主通道 WebSocket 任务及其专属 `URLSession`，释放底层网络流与 TLS 证书对象。

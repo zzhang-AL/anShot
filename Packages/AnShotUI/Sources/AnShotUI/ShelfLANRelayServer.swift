@@ -20,29 +20,199 @@ import Darwin
 import Foundation
 import ImageIO
 import Network
+import SystemConfiguration
 
-// MARK: - 局域网网卡 IPv4 自动探测
+// MARK: - 局域网与公网 IPv6 网卡自动探测
 
-/// 本机可用局域网 IPv4 网卡信息（用于生成手机扫码地址）。
+/// 本机可用网络接口语义分类（用于优先级排序与界面标注）。
+public enum ShelfLANInterfaceKind: String, Equatable, Sendable {
+    case wifi
+    case hotspot
+    case ethernet
+    case globalIPv6
+    case tailscale
+    case other
+
+    /// 供界面下拉与提示展示的简洁中文标签。
+    public var badgeText: String {
+        switch self {
+        case .wifi: return "Wi-Fi ★"
+        case .hotspot: return "个人热点"
+        case .ethernet: return "有线网络"
+        case .globalIPv6: return "公网 IPv6 · 跨网"
+        case .tailscale: return "Tailscale"
+        case .other: return "局域网"
+        }
+    }
+}
+
+/// 本机可用局域网 / 跨网直连网卡信息（用于生成手机扫码地址）。
 public struct ShelfLANInterface: Equatable, Sendable {
     /// 系统网卡名（如 `en0`、`en5`）。
     public let name: String
-    /// 友好显示名（如 `Wi-Fi / 主网卡`）。
+    /// 友好显示名（如 `Wi-Fi (en0)`、`公网 IPv6 (en0)`）。
     public let displayName: String
-    /// IPv4 地址（如 `192.168.1.25`）。
+    /// IPv4 或全球单播 IPv6 地址（如 `192.168.1.25` 或 `240e:...`）。
     public let ipAddress: String
     /// 排序优先级（越小越优先）。
     public let priority: Int
+    /// 语义分类。
+    public let kind: ShelfLANInterfaceKind
+    /// 是否为 IPv6 地址。
+    public let isIPv6: Bool
+
+    public init(
+        name: String,
+        displayName: String,
+        ipAddress: String,
+        priority: Int,
+        kind: ShelfLANInterfaceKind = .other,
+        isIPv6: Bool = false
+    ) {
+        self.name = name
+        self.displayName = displayName
+        self.ipAddress = ipAddress
+        self.priority = priority
+        self.kind = kind
+        self.isIPv6 = isIPv6
+    }
+
+    /// 唯一稳定选择键（区分同一物理网卡上的 IPv4 与公网 IPv6）。
+    public var selectionIdentifier: String {
+        isIPv6 ? "\(name)#v6" : name
+    }
 }
 
 public enum ShelfLANNetworkInspector {
 
-    /// 枚举当前 Mac 上所有适合手机扫码连接的局域网 IPv4 地址（已过滤回环与 VPN/虚拟隧道）。
+    /// 查询系统配置中的硬件网卡类型（BSD 名 -> `.wifi` / `.ethernet`）。
+    private static func hardwareInterfaceKindsByBSDName() -> [String: ShelfLANInterfaceKind] {
+        guard let rawList = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else {
+            return [:]
+        }
+        var map: [String: ShelfLANInterfaceKind] = [:]
+        for iface in rawList {
+            guard let bsd = SCNetworkInterfaceGetBSDName(iface) as String?,
+                  let type = SCNetworkInterfaceGetInterfaceType(iface) as String?
+            else { continue }
+            if type == (kSCNetworkInterfaceTypeIEEE80211 as String) {
+                map[bsd] = .wifi
+            } else if type == (kSCNetworkInterfaceTypeEthernet as String) {
+                map[bsd] = .ethernet
+            }
+        }
+        return map
+    }
+
+    /// 判断网卡名是否属于隧道、虚拟机或系统内部虚拟口（不适合普通局域网扫码）。
+    public static func isVirtualOrProxyInterfaceName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let blockedPrefixes = [
+            "utun", "awdl", "llw", "anpi", "ap", "gif", "stf", "lo",
+            "vmnet", "vnic", "vmenet", "feth", "pktap", "ipsec", "ppp", "tap", "tun",
+        ]
+        if blockedPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+        // 常规 bridge* 为虚拟网桥（Docker/虚拟机），但 bridge100 可能承载 macOS 互联网共享热点
+        if lower.hasPrefix("bridge"), lower != "bridge100" {
+            return true
+        }
+        return false
+    }
+
+    /// 判断 IPv4 地址是否属于回环、链路自配、代理软件 Fake-IP（`198.18.0.0/15`）或虚拟机 Host-Only 默认网段。
+    public static func isNonRoutableOrProxyIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4,
+              let a = Int(parts[0]),
+              let b = Int(parts[1]),
+              let c = Int(parts[2]),
+              let d = Int(parts[3]),
+              (0...255).contains(a), (0...255).contains(b),
+              (0...255).contains(c), (0...255).contains(d)
+        else { return true }
+
+        if a == 0 || a == 127 { return true }
+        // APIPA 链路本地自配地址
+        if a == 169 && b == 254 { return true }
+        // RFC 2544 / 常见代理内核 Fake-IP 虚拟段 198.18.0.0/15
+        if a == 198 && (b == 18 || b == 19) { return true }
+        // VirtualBox 默认 Host-Only 网卡地址
+        if a == 192 && b == 168 && c == 56 && d == 1 { return true }
+        return false
+    }
+
+    /// 纯函数分类单个 IPv4 候选网卡，便于单元测试完整覆盖物理/热点/代理/虚拟机边界。
+    public static func classifyIPv4Candidate(
+        name: String,
+        ip: String,
+        hardwareKind: ShelfLANInterfaceKind? = nil
+    ) -> ShelfLANInterface? {
+        guard !ip.isEmpty, !isNonRoutableOrProxyIPv4(ip) else { return nil }
+        let lower = name.lowercased()
+        // macOS 互联网共享热点（bridge100，常见网关 192.168.2.1）
+        if lower == "bridge100" {
+            guard isPrivateLANIPv4(ip) else { return nil }
+            return ShelfLANInterface(
+                name: name,
+                displayName: "个人热点 (\(name))",
+                ipAddress: ip,
+                priority: 1,
+                kind: .hotspot,
+                isIPv6: false
+            )
+        }
+        guard !isVirtualOrProxyInterfaceName(name) else { return nil }
+        // Tailscale CGNAT 网段由 `detectTailscaleInterfaces()` 独立探测，避免混入局域网首选
+        guard !isTailscaleIPv4(ip) else { return nil }
+
+        let isPrivate = isPrivateLANIPv4(ip)
+        let resolvedKind: ShelfLANInterfaceKind
+        if let hardwareKind {
+            resolvedKind = hardwareKind
+        } else if name == "en0" {
+            resolvedKind = .wifi
+        } else if name.hasPrefix("en") {
+            resolvedKind = .ethernet
+        } else {
+            resolvedKind = .other
+        }
+
+        let priority: Int
+        let label: String
+        switch resolvedKind {
+        case .wifi:
+            priority = isPrivate ? 0 : 10
+            label = "Wi-Fi (\(name))"
+        case .hotspot:
+            priority = isPrivate ? 1 : 11
+            label = "个人热点 (\(name))"
+        case .ethernet:
+            priority = isPrivate ? 2 : 12
+            label = "有线网络 (\(name))"
+        default:
+            priority = isPrivate ? 5 : 20
+            label = "局域网 (\(name))"
+        }
+
+        return ShelfLANInterface(
+            name: name,
+            displayName: label,
+            ipAddress: ip,
+            priority: priority,
+            kind: resolvedKind,
+            isIPv6: false
+        )
+    }
+
+    /// 枚举当前 Mac 上所有适合手机扫码连接的局域网 IPv4 地址（已过滤回环、虚拟网卡与代理 Fake-IP）。
     public static func detectLocalIPv4Interfaces() -> [ShelfLANInterface] {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
         defer { freeifaddrs(ifaddrPtr) }
 
+        let hwKinds = hardwareInterfaceKindsByBSDName()
         var results: [ShelfLANInterface] = []
         var seenIPs = Set<String>()
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
@@ -58,21 +228,6 @@ public enum ShelfLANNetworkInspector {
             else { continue }
 
             let name = String(cString: ptr.pointee.ifa_name)
-            // 排除 VPN 隧道、Apple 隔空投送虚拟口、桥接与内部通信口
-            let lower = name.lowercased()
-            if lower.hasPrefix("utun")
-                || lower.hasPrefix("awdl")
-                || lower.hasPrefix("llw")
-                || lower.hasPrefix("bridge")
-                || lower.hasPrefix("anpi")
-                || lower.hasPrefix("ap")
-                || lower.hasPrefix("gif")
-                || lower.hasPrefix("stf")
-                || lower.hasPrefix("lo")
-            {
-                continue
-            }
-
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let ok = getnameinfo(
                 addr,
@@ -86,29 +241,150 @@ public enum ShelfLANNetworkInspector {
             guard ok == 0 else { continue }
             let endIdx = hostname.firstIndex(of: 0) ?? hostname.count
             let ip = String(decoding: hostname[..<endIdx].map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            // 排除 APIPA 链路本地自配地址 169.254.x.x
-            guard !ip.isEmpty, !ip.hasPrefix("169.254."), seenIPs.insert(ip).inserted else { continue }
+            guard seenIPs.insert(ip).inserted else { continue }
 
-            let isPrivate = isPrivateLANIPv4(ip)
-            let priority: Int
-            let label: String
-            if name == "en0" {
-                priority = isPrivate ? 0 : 10
-                label = "主网络 (en0)"
-            } else if name.hasPrefix("en") {
-                priority = isPrivate ? 2 : 12
-                label = "局域网 (\(name))"
-            } else {
-                priority = isPrivate ? 5 : 20
-                label = "网卡 (\(name))"
+            if let candidate = classifyIPv4Candidate(name: name, ip: ip, hardwareKind: hwKinds[name]) {
+                results.append(candidate)
             }
-            results.append(ShelfLANInterface(name: name, displayName: label, ipAddress: ip, priority: priority))
         }
 
         return results.sorted { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
             return lhs.name < rhs.name
         }
+    }
+
+    /// 判断 16 字节 IPv6 地址是否属于可公网直连的全球单播段（`2000::/3`，排除 Teredo、6to4 与文档保留段）。
+    public static func isGlobalUnicastIPv6Bytes(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return false }
+        // 必须位于 2000::/3（高 3 位为 001）
+        guard (bytes[0] & 0xE0) == 0x20 else { return false }
+        // 排除 Teredo 隧道 2001:0000::/32
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return false }
+        // 排除文档示例保留段 2001:0db8::/32
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 { return false }
+        // 排除 6to4 过渡段 2002::/16
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { return false }
+        return true
+    }
+
+    /// 判断字符串形式的 IPv6 地址是否为全球单播公网地址（自动忽略 `%en0` 作用域后缀与方括号）。
+    public static func isGlobalUnicastIPv6(_ rawIP: String) -> Bool {
+        let stripped = stripIPv6BracketsAndScope(rawIP)
+        guard !stripped.isEmpty else { return false }
+        var addr6 = in6_addr()
+        guard stripped.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 else {
+            return false
+        }
+        let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+        return isGlobalUnicastIPv6Bytes(bytes)
+    }
+
+    /// 去除 IPv6 字面量外部方括号与 `%interface` 作用域标识符。
+    public static func stripIPv6BracketsAndScope(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("[") && s.hasSuffix("]") && s.count >= 2 {
+            s = String(s.dropFirst().dropLast())
+        }
+        if let pct = s.firstIndex(of: "%") {
+            s = String(s[..<pct])
+        }
+        return s
+    }
+
+    /// 严格判断裸字符串（不含方括号和端口）是否为合法的 IPv6 地址字面量。
+    public static func isValidBareIPv6Literal(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("["),
+              !trimmed.contains("]"),
+              !trimmed.contains("/"),
+              trimmed.contains(":")
+        else { return false }
+        let noScope: String
+        if let pct = trimmed.firstIndex(of: "%") {
+            noScope = String(trimmed[..<pct])
+        } else {
+            noScope = trimmed
+        }
+        var addr6 = in6_addr()
+        return noScope.withCString { inet_pton(AF_INET6, $0, &addr6) } == 1
+    }
+
+    /// 将主机地址格式化为合法 URL Host 部分（裸 IPv6 地址自动包裹方括号 `[...]`）。
+    public static func formatHostForURL(_ host: String) -> String {
+        let clean = stripIPv6BracketsAndScope(host)
+        guard !clean.isEmpty else { return "127.0.0.1" }
+        if clean.contains(":") {
+            return "[\(clean)]"
+        }
+        return clean
+    }
+
+    /// 枚举当前 Mac 上可用于 5G/异地无中介直连的公网单播 IPv6 地址（`2000::/3`，自动剔除虚拟与代理接口）。
+    public static func detectGlobalIPv6Interfaces() -> [ShelfLANInterface] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        let hwKinds = hardwareInterfaceKindsByBSDName()
+        var results: [ShelfLANInterface] = []
+        var seenIPs = Set<String>()
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = ptr.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET6)
+            else { continue }
+
+            let name = String(cString: ptr.pointee.ifa_name)
+            guard !isVirtualOrProxyInterfaceName(name), !name.lowercased().hasPrefix("bridge") else { continue }
+
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let ok = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostname,
+                socklen_t(hostname.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard ok == 0 else { continue }
+            let endIdx = hostname.firstIndex(of: 0) ?? hostname.count
+            let rawIP = String(decoding: hostname[..<endIdx].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let cleanIP = stripIPv6BracketsAndScope(rawIP)
+            guard isGlobalUnicastIPv6(cleanIP), seenIPs.insert(cleanIP).inserted else { continue }
+
+            let hw = hwKinds[name]
+            let priority = (hw == .wifi || name == "en0") ? 30 : 32
+            results.append(
+                ShelfLANInterface(
+                    name: name,
+                    displayName: "公网 IPv6 (\(name))",
+                    ipAddress: cleanIP,
+                    priority: priority,
+                    kind: .globalIPv6,
+                    isIPv6: true
+                )
+            )
+        }
+
+        return results.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.ipAddress < rhs.ipAddress
+        }
+    }
+
+    /// 枚举可供用户在界面下拉中选择的全部直连接口（局域网 IPv4 优先，公网 IPv6 紧随其后）。
+    public static func detectSelectableLANInterfaces() -> [ShelfLANInterface] {
+        detectLocalIPv4Interfaces() + detectGlobalIPv6Interfaces()
     }
 
     /// 探测本机活跃的 Tailscale 虚拟网卡 IPv4 地址（RFC 6598 CGNAT `100.64.0.0/10`）。
@@ -155,7 +431,9 @@ public enum ShelfLANNetworkInspector {
                     name: name,
                     displayName: "Tailscale (\(name))",
                     ipAddress: ip,
-                    priority: priority
+                    priority: priority,
+                    kind: .tailscale,
+                    isIPv6: false
                 )
             )
         }
@@ -219,14 +497,22 @@ public enum ShelfLANNetworkInspector {
         return nil
     }
 
-    private static func isPrivateLANIPv4(_ ip: String) -> Bool {
-        if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") { return true }
-        if ip.hasPrefix("172.") {
-            let parts = ip.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
-                return true
-            }
-        }
+    /// 判断 IPv4 地址是否属于 RFC 1918 私有局域网段（`10/8`、`172.16/12`、`192.168/16`）。
+    public static func isPrivateLANIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4,
+              let first = Int(parts[0]),
+              let second = Int(parts[1]),
+              let third = Int(parts[2]),
+              let fourth = Int(parts[3]),
+              (0...255).contains(first),
+              (0...255).contains(second),
+              (0...255).contains(third),
+              (0...255).contains(fourth)
+        else { return false }
+        if first == 10 { return true }
+        if first == 192 && second == 168 { return true }
+        if first == 172 && (16...31).contains(second) { return true }
         return false
     }
 }
@@ -255,10 +541,24 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     private static let maxHTTPBodyBytes = 20 * 1024 * 1024
     private static let maxWSFrameBytes = 2 * 1024 * 1024
     private static let maxItemsPerRoom = 150
+    private static let maxRooms = 16
+    private static let maxConcurrentConnections = 64
+    private static let maxConnectionsPerIP = 16
+    private static let maxConcurrentStreamTransfers = 4
+    private static let maxActiveUploads = 16
+    private static let maxUploadFileBytes: Int64 = 128 * 1024 * 1024 * 1024
+    private static let uploadDiskMarginBytes: Int64 = 32 * 1024 * 1024
+    private static let uploadIdleTimeoutSeconds: TimeInterval = 30 * 60
+    private static let downloadTicketTTLSeconds: TimeInterval = 15 * 60
+    private static let maxDownloadTickets = 256
+    public static let recommendedUploadChunkBytes = 8 * 1024 * 1024
+    private static let maxSingleUploadChunkBytes = 64 * 1024 * 1024
 
     private let queue = DispatchQueue(label: "com.anshot.shelf-lan-relay", qos: .utility)
     private let shortcutSignQueue = DispatchQueue(label: "com.anshot.shortcut-signer", qos: .userInitiated)
+    private let transferIOQueue = DispatchQueue(label: "com.anshot.shelf-lan-transfer-io", qos: .utility, attributes: .concurrent)
     private let blobDirectory: URL
+    private let receiveDirectory: URL
     private let webRootURL: URL?
     private let bonjourServiceName: String?
 
@@ -266,16 +566,70 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     private var connections: [ObjectIdentifier: LANConnection] = [:]
     private var wsClientsByRoom: [String: [ObjectIdentifier: LANConnection]] = [:]
     private var rooms: [String: LANRoomState] = [:]
+    private var pairedRoom: (roomID: String, authToken: String)?
+    private var allowPublicIPv6Storage: Bool
     private var preparedShortcutTickets: [String: LANPreparedShortcutTicket] = [:]
+    private var transferDownloadTickets: [String: LANTransferDownloadTicket] = [:]
+    private var sharedFiles: [LANSharedFileItem] = []
+    private var activeUploads: [String: LANActiveUploadSession] = [:]
+    private var maintenanceTimer: DispatchSourceTimer?
+    private let authRateLimiter = LANAuthRateLimiter(maxFailures: 15, windowSeconds: 60, exemptLoopback: true)
+    private var activeStreamTransferCount: Int = 0
+    private var sleepAssertionToken: NSObjectProtocol?
     private var startedAt = Date()
     private var listeningPortStorage: UInt16 = 0
     private var isStopped = true
     private var latestClipboardProviderStorage: (@Sendable () -> LANShortcutClipboardSnapshot?)?
+    private var onFileReceivedStorage: (@Sendable (LANReceivedFileInfo) -> Void)?
+
+    /// 是否允许来自公网单播 IPv6（`2000::/3`）的入站连接；默认关闭，与「启用公网 IPv6 兜底」开关严格一致。
+    public var allowPublicIPv6Connections: Bool {
+        get { queue.sync { allowPublicIPv6Storage } }
+        set { queue.async { self.allowPublicIPv6Storage = newValue } }
+    }
+
+    /// 显式绑定本机当前配对房间：绑定后仅允许该房间通过鉴权，阻断局域网任意设备自建房访问本机共享文件或写入暂存坞。
+    public func configurePairedRoom(roomID: String, authToken: String) {
+        let cleanRoom = roomID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = authToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        queue.async {
+            guard self.isSafeID(cleanRoom), cleanToken.count >= 16 else {
+                self.pairedRoom = nil
+                return
+            }
+            self.pairedRoom = (cleanRoom, cleanToken)
+            if self.rooms[cleanRoom] == nil {
+                self.rooms[cleanRoom] = LANRoomState(roomID: cleanRoom, authToken: cleanToken)
+            }
+        }
+    }
+
+    /// 供测试临时切换回环地址限流豁免（默认生产环境豁免回环地址以防本机自连误伤）。
+    internal func setRateLimitExemptLoopbackForTesting(_ exempt: Bool) {
+        queue.sync {
+            authRateLimiter.exemptLoopback = exempt
+            authRateLimiter.clearAll()
+        }
+    }
+
+    /// 计算 `/healthz` 局域网无泄露发现挑战证明：`HMAC-SHA256(authToken, "anshot-discover:<roomID>:<nonce>")`。
+    public static func computeDiscoveryProof(roomID: String, authToken: String, nonce: String) -> String {
+        let key = SymmetricKey(data: Data(authToken.utf8))
+        let msg = Data("anshot-discover:\(roomID):\(nonce)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: msg, using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
 
     /// 供局域网 `/api/v1/shortcuts/latest` 实时读取 Mac 最新剪贴板（文本或图片），避免受 E2EE 密文隔离影响。
     public var latestClipboardProvider: (@Sendable () -> LANShortcutClipboardSnapshot?)? {
         get { queue.sync { latestClipboardProviderStorage } }
         set { queue.async { self.latestClipboardProviderStorage = newValue } }
+    }
+
+    /// 当手机通过局域网分片通道上传完成文件时触发（可用于自动收录进暂存坞与提示）。
+    public var onFileReceived: (@Sendable (LANReceivedFileInfo) -> Void)? {
+        get { queue.sync { onFileReceivedStorage } }
+        set { queue.async { self.onFileReceivedStorage = newValue } }
     }
 
     /// 实际监听端口（未运行时为 0）。
@@ -287,14 +641,27 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         queue.sync { !isStopped && listener != nil }
     }
 
+    /// 仅用于测试验证防休眠活动计数是否在传输结束后彻底归零。
+    internal var hasActiveSleepAssertionForTesting: Bool {
+        queue.sync { sleepAssertionToken != nil }
+    }
+
     /// - Parameters:
     ///   - blobDirectory: 局域网图片 Blob 磁盘缓存目录（不常驻内存）。
-    ///   - webRootURL: 移动端 PWA 静态目录（默认自动定位随包或仓库中的 `sync-server/web`）。
+    ///   - receiveDirectory: 局域网直传大文件接收目录（默认 `~/Downloads/anShot`）。
+    ///   - webRootURL: 移动端引导与临时工作台静态目录（默认自动定位随包或仓库中的 `sync-server/web`）。
     ///   - bonjourServiceName: 可选 Bonjour 广播名（测试传 nil 避免局域网噪声）。
+    ///   - pairedRoomID: 本机当前配对房间号（设置后严格仅放行该配对房间，禁止局域网任意自建房）。
+    ///   - pairedAuthToken: 与 `pairedRoomID` 对应的房间认证令牌。
+    ///   - allowPublicIPv6Connections: 是否允许公网单播 IPv6 入站连接（默认 false）。
     public init(
         blobDirectory: URL? = nil,
+        receiveDirectory: URL? = nil,
         webRootURL: URL? = nil,
-        bonjourServiceName: String? = Host.current().localizedName
+        bonjourServiceName: String? = Host.current().localizedName,
+        pairedRoomID: String? = nil,
+        pairedAuthToken: String? = nil,
+        allowPublicIPv6Connections: Bool = false
     ) {
         if let blobDirectory {
             self.blobDirectory = blobDirectory
@@ -305,8 +672,23 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 .appendingPathComponent("anShot", isDirectory: true)
                 .appendingPathComponent("lan-sync-blobs", isDirectory: true)
         }
+        if let receiveDirectory {
+            self.receiveDirectory = receiveDirectory
+        } else {
+            let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.receiveDirectory = downloads.appendingPathComponent("anShot", isDirectory: true)
+        }
         self.webRootURL = webRootURL ?? ShelfLANNetworkInspector.locateBundledWebRoot()
         self.bonjourServiceName = bonjourServiceName
+        self.allowPublicIPv6Storage = allowPublicIPv6Connections
+        if let rid = pairedRoomID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let tok = pairedAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           Self.isSafeIDStatic(rid), tok.count >= 16
+        {
+            self.pairedRoom = (rid, tok)
+            self.rooms[rid] = LANRoomState(roomID: rid, authToken: tok)
+        }
     }
 
     deinit {
@@ -348,9 +730,9 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         throw lastError
     }
 
-    /// 精确探测本机 TCP 端口是否已被任何进程（包括仅绑 127.0.0.1 的服务）监听占用。
+    /// 精确探测本机 TCP 端口是否已被任何进程（包括仅绑 IPv4/IPv6 loopback 或通配地址的服务）监听占用。
     public static func isPortInUseLocally(_ port: UInt16) -> Bool {
-        // 1) 检查 loopback (127.0.0.1) 与通配地址 (0.0.0.0) 能否无复用独占绑定
+        // 1) 检查 IPv4 loopback (127.0.0.1) 与通配地址 (0.0.0.0) 能否无复用独占绑定
         for ip in ["127.0.0.1", "0.0.0.0"] {
             let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else { continue }
@@ -369,6 +751,27 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 return true
             }
         }
+        // 2) 检查 IPv6 loopback (::1) 与通配地址 (::) 占用冲突（双栈监听场景防端口碰撞）
+        for ip6 in ["::1", "::"] {
+            let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+            guard fd >= 0 else { continue }
+            defer { Darwin.close(fd) }
+            var v6Only: Int32 = 1
+            _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            _ = ip6.withCString { inet_pton(AF_INET6, $0, &addr6.sin6_addr) }
+            let bindResult = withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            if bindResult != 0, errno == EADDRINUSE {
+                return true
+            }
+        }
         return false
     }
 
@@ -381,6 +784,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             listener?.newConnectionHandler = nil
             listener?.cancel()
             listener = nil
+            maintenanceTimer?.cancel()
+            maintenanceTimer = nil
 
             for conn in connections.values {
                 conn.close()
@@ -388,7 +793,258 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             connections.removeAll(keepingCapacity: false)
             wsClientsByRoom.removeAll(keepingCapacity: false)
             rooms.removeAll(keepingCapacity: false)
+            if let paired = pairedRoom {
+                rooms[paired.roomID] = LANRoomState(roomID: paired.roomID, authToken: paired.authToken)
+            }
             preparedShortcutTickets.removeAll(keepingCapacity: false)
+            transferDownloadTickets.removeAll(keepingCapacity: false)
+            sharedFiles.removeAll(keepingCapacity: false)
+            for session in activeUploads.values {
+                try? FileManager.default.removeItem(at: session.tempURL)
+            }
+            activeUploads.removeAll(keepingCapacity: false)
+            authRateLimiter.clearAll()
+            activeStreamTransferCount = 0
+            if let token = sleepAssertionToken {
+                ProcessInfo.processInfo.endActivity(token)
+                sleepAssertionToken = nil
+            }
+        }
+    }
+
+    // MARK: 局域网共享文件列表管理（仅登记路径，零内存拷贝）
+
+    /// 将本地文件或文件夹登记到本机局域网直传列表，供手机端免装浏览器流式下载。
+    @discardableResult
+    public func shareLocalFile(at url: URL) -> LANSharedFileItem? {
+        let stdURL = url.standardizedFileURL
+        var isDirObj: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: stdURL.path, isDirectory: &isDirObj) else {
+            return nil
+        }
+        let isDir = isDirObj.boolValue
+        let name = stdURL.lastPathComponent.isEmpty ? stdURL.path : stdURL.lastPathComponent
+        let fileSize: Int64
+        if isDir {
+            fileSize = 0
+        } else {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: stdURL.path)
+            fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+
+        let item: LANSharedFileItem = queue.sync {
+            if let existing = sharedFiles.first(where: { $0.path == stdURL.path }) {
+                return existing
+            }
+            let created = LANSharedFileItem(
+                id: "f_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
+                path: stdURL.path,
+                name: name,
+                size: fileSize,
+                isDirectory: isDir,
+                fileCount: isDir ? 0 : 1,
+                mime: isDir ? "application/zip" : LANFileTransferUtilities.guessMimeType(forFileName: name),
+                createdAtMs: Self.epochMsNow()
+            )
+            sharedFiles.insert(created, at: 0)
+            if sharedFiles.count > 64 {
+                sharedFiles.removeLast(sharedFiles.count - 64)
+            }
+            return created
+        }
+
+        if isDir {
+            let itemID = item.id
+            transferIOQueue.async { [weak self] in
+                let files = LANFileTransferUtilities.collectFilesRecursively(in: stdURL, archivePrefix: name)
+                let regularFiles = files.filter { !$0.isDirectory }
+                let totalBytes = regularFiles.reduce(Int64(0)) { $0 + $1.size }
+                let totalCount = regularFiles.count
+                self?.queue.async { [weak self] in
+                    guard let self, let idx = self.sharedFiles.firstIndex(where: { $0.id == itemID }) else { return }
+                    self.sharedFiles[idx].size = totalBytes
+                    self.sharedFiles[idx].fileCount = totalCount
+                }
+            }
+        }
+        return item
+    }
+
+    public func removeSharedFile(id: String) {
+        queue.async {
+            self.sharedFiles.removeAll { $0.id == id }
+        }
+    }
+
+    public func clearSharedFiles() {
+        queue.async {
+            self.sharedFiles.removeAll(keepingCapacity: false)
+        }
+    }
+
+    public func listSharedFiles() -> [LANSharedFileItem] {
+        queue.sync { sharedFiles }
+    }
+
+    private func beginStreamTransferActivity() {
+        activeStreamTransferCount += 1
+        if sleepAssertionToken == nil {
+            sleepAssertionToken = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+                reason: "anShot 局域网流式文件传输"
+            )
+        }
+    }
+
+    private func endStreamTransferActivity() {
+        activeStreamTransferCount = max(0, activeStreamTransferCount - 1)
+        if activeStreamTransferCount == 0, let token = sleepAssertionToken {
+            ProcessInfo.processInfo.endActivity(token)
+            sleepAssertionToken = nil
+        }
+    }
+
+    /// 统一执行房间鉴权与按 IP 滑动窗口防爆破限流（超限直接返回 HTTP 429）。
+    /// - Parameter allowAutoCreate: 对 `/api/v1/transfer/*` 必须传 `false`，严禁任意新房间触发建房访问本机共享文件或写入磁盘。
+    private func authorizeRoomWithRateLimit(
+        _ req: LANHTTPRequest,
+        on client: LANConnection,
+        allowAutoCreate: Bool = true
+    ) -> (roomID: String, authToken: String)? {
+        let ip = client.remoteIP
+        if authRateLimiter.isBlocked(ip: ip) {
+            client.sendHTTP(
+                status: 429,
+                reason: "Too Many Requests",
+                contentType: "application/json; charset=utf-8",
+                body: Data("{\"ok\":false,\"error\":\"too many failed auth attempts\"}".utf8),
+                extraHeaders: ["Retry-After": "60"]
+            )
+            return nil
+        }
+        let (roomID, authToken) = extractRoomAndToken(from: req)
+        let ok = allowAutoCreate
+            ? authorizeOrCreateRoom(roomID: roomID, authToken: authToken)
+            : authorizeExistingRoom(roomID: roomID, authToken: authToken)
+        guard ok else {
+            authRateLimiter.recordFailure(ip: ip)
+            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+            return nil
+        }
+        authRateLimiter.reset(ip: ip)
+        return (roomID, authToken)
+    }
+
+    /// 为网页下载链接与图片内联预览签发 15 分钟短时只读票据，避免长期房间令牌暴露在浏览器 URL 与历史记录中。
+    private func issueDownloadTicket(roomID: String, fileID: String?) -> String {
+        pruneExpiredDownloadTickets()
+        let now = Date()
+        let reuseThreshold = now.addingTimeInterval(5 * 60)
+        if let existing = transferDownloadTickets.first(where: {
+            $0.value.roomID == roomID && $0.value.fileID == fileID && $0.value.expiresAt > reuseThreshold
+        }) {
+            return existing.key
+        }
+        let ticket = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let expiresAt = now.addingTimeInterval(Self.downloadTicketTTLSeconds)
+        transferDownloadTickets[ticket] = LANTransferDownloadTicket(
+            roomID: roomID,
+            fileID: fileID,
+            expiresAt: expiresAt
+        )
+        if transferDownloadTickets.count > Self.maxDownloadTickets {
+            let sorted = transferDownloadTickets.sorted { $0.value.expiresAt < $1.value.expiresAt }
+            for (oldKey, _) in sorted.prefix(transferDownloadTickets.count - Self.maxDownloadTickets) {
+                transferDownloadTickets.removeValue(forKey: oldKey)
+            }
+        }
+        return ticket
+    }
+
+    private func pruneExpiredDownloadTickets() {
+        let now = Date()
+        transferDownloadTickets = transferDownloadTickets.filter { $0.value.expiresAt > now }
+    }
+
+    /// 校验局域网文件下载与打包请求：支持短时 `?ticket=` 票据，也兼容原生客户端 `Authorization` Header（均禁止 auto-create）。
+    private func authorizeTransferDownload(
+        _ req: LANHTTPRequest,
+        fileID: String?,
+        on client: LANConnection
+    ) -> Bool {
+        let ip = client.remoteIP
+        if authRateLimiter.isBlocked(ip: ip) {
+            client.sendHTTP(
+                status: 429,
+                reason: "Too Many Requests",
+                contentType: "application/json; charset=utf-8",
+                body: Data("{\"ok\":false,\"error\":\"too many failed auth attempts\"}".utf8),
+                extraHeaders: ["Retry-After": "60"]
+            )
+            return false
+        }
+        if let ticket = req.query["ticket"]?.trimmingCharacters(in: .whitespacesAndNewlines), !ticket.isEmpty {
+            pruneExpiredDownloadTickets()
+            if let entry = transferDownloadTickets[ticket],
+               entry.fileID == fileID,
+               (pairedRoom == nil || pairedRoom?.roomID == entry.roomID)
+            {
+                authRateLimiter.reset(ip: ip)
+                return true
+            }
+            authRateLimiter.recordFailure(ip: ip)
+            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("invalid or expired download ticket".utf8))
+            return false
+        }
+        return authorizeRoomWithRateLimit(req, on: client, allowAutoCreate: false) != nil
+    }
+
+    /// 启动周期维护定时器（每 5 分钟清理过期上传分片会话与过期票据），并在后台清理重启遗留超过 24 小时的孤儿 `.part` 文件。
+    private func startMaintenanceTimerAndCleanupOrphans() {
+        maintenanceTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 300, repeating: 300)
+        timer.setEventHandler { [weak self] in
+            self?.pruneStaleUploads()
+            self?.pruneExpiredDownloadTickets()
+            self?.pruneExpiredShortcutTickets()
+        }
+        timer.resume()
+        maintenanceTimer = timer
+
+        let dir = receiveDirectory
+        transferIOQueue.async {
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: []
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-24 * 3600)
+            for url in items {
+                let name = url.lastPathComponent
+                guard name.hasPrefix(".up_"), name.hasSuffix(".part") else { continue }
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mtime < cutoff {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    private func pruneStaleUploads(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-Self.uploadIdleTimeoutSeconds)
+        var expiredIDs: [String] = []
+        for (id, session) in activeUploads {
+            if !session.isWritingChunk && session.lastActivityAt < cutoff {
+                expiredIDs.append(id)
+            }
+        }
+        for id in expiredIDs {
+            if let removed = activeUploads.removeValue(forKey: id) {
+                try? FileManager.default.removeItem(at: removed.tempURL)
+            }
         }
     }
 
@@ -446,6 +1102,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                         self.listeningPortStorage = bound
                         self.startedAt = Date()
                         self.isStopped = false
+                        self.startMaintenanceTimerAndCleanupOrphans()
                         resumeBox.resume(.success(bound))
                     case .failed(let error):
                         newListener.cancel()
@@ -473,8 +1130,35 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
     // MARK: 连接与协议分发（全程在 self.queue 串行执行）
 
+    /// 判断是否允许指定来源 IP 建立 TCP 连接（用于强制执行公网 IPv6 开关与连接上限策略）。
+    internal func shouldAcceptConnection(fromRemoteIP remoteIP: String) -> Bool {
+        if !allowPublicIPv6Storage && ShelfLANNetworkInspector.isGlobalUnicastIPv6(remoteIP) {
+            return false
+        }
+        if connections.count >= Self.maxConcurrentConnections {
+            return false
+        }
+        if !Self.isLoopbackIP(remoteIP) {
+            let sameIPCount = connections.values.reduce(0) { $0 + ($1.remoteIP == remoteIP ? 1 : 0) }
+            if sameIPCount >= Self.maxConnectionsPerIP {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 供测试线程安全地校验指定来源 IP 的入站访问控制策略。
+    internal func shouldAcceptConnectionForTesting(remoteIP: String) -> Bool {
+        queue.sync { shouldAcceptConnection(fromRemoteIP: remoteIP) }
+    }
+
     private func acceptConnection(_ nwConn: NWConnection) {
         guard !isStopped else {
+            nwConn.cancel()
+            return
+        }
+        let remoteIP = Self.extractRemoteIP(from: nwConn.endpoint)
+        guard shouldAcceptConnection(fromRemoteIP: remoteIP) else {
             nwConn.cancel()
             return
         }
@@ -513,8 +1197,24 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 "uptimeMs": uptimeMs,
             ]
             if let queryRoom = req.query["room"], !queryRoom.isEmpty {
-                let active = (wsClientsByRoom[queryRoom]?.isEmpty == false) || (rooms[queryRoom] != nil)
+                var tokenForProof: String?
+                var active = false
+                if let paired = pairedRoom, paired.roomID == queryRoom {
+                    tokenForProof = paired.authToken
+                    active = true
+                } else if let existing = rooms[queryRoom] {
+                    tokenForProof = existing.authToken
+                    active = true
+                } else if wsClientsByRoom[queryRoom]?.isEmpty == false {
+                    active = true
+                }
                 obj["roomActive"] = active
+                if let nonce = req.query["nonce"],
+                   let tok = tokenForProof,
+                   Self.isValidDiscoveryNonce(nonce)
+                {
+                    obj["roomProof"] = Self.computeDiscoveryProof(roomID: queryRoom, authToken: tok, nonce: nonce)
+                }
             }
             client.sendJSON(status: 200, object: obj)
             return
@@ -578,6 +1278,38 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             return
         }
 
+        if path == "/api/v1/transfer/files" {
+            handleTransferFilesList(req, on: client)
+            return
+        }
+
+        if path.hasPrefix("/api/v1/transfer/download/") {
+            let fileID = String(path.dropFirst("/api/v1/transfer/download/".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            handleTransferDownload(req, fileID: fileID, on: client)
+            return
+        }
+
+        if path == "/api/v1/transfer/bundle.zip" {
+            handleTransferBundleZip(req, on: client)
+            return
+        }
+
+        if path == "/api/v1/transfer/upload/init" {
+            handleTransferUploadInit(req, on: client)
+            return
+        }
+
+        if path == "/api/v1/transfer/upload/finish" {
+            handleTransferUploadFinish(req, on: client)
+            return
+        }
+
+        if path == "/api/v1/transfer/upload/cancel" {
+            handleTransferUploadCancel(req, on: client)
+            return
+        }
+
         // 智能配对与安装引导页（/pair 与兼容路径 /、/m）
         if path == "/m" || path == "/m/" {
             client.sendRedirect(location: "/pair")
@@ -589,9 +1321,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     // MARK: WebSocket 升级与实时消息处理
 
     private func handleWebSocketUpgrade(_ req: LANHTTPRequest, on client: LANConnection) {
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, authToken) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
 
@@ -699,9 +1429,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     // MARK: REST API（Items / Blobs / Shortcuts）
 
     private func handleItemsEndpoint(_ req: LANHTTPRequest, on client: LANConnection) {
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
         switch req.method {
@@ -735,9 +1463,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
             return
         }
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
         guard !itemID.isEmpty else {
@@ -767,9 +1493,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     }
 
     private func handleBlobEndpoint(_ req: LANHTTPRequest, blobID: String, on client: LANConnection) {
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
         guard isSafeID(blobID) else {
@@ -801,10 +1525,597 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         let obj: [String: Any] = [
             "mode": "lan",
             "dynamicShortcuts": IOSShortcutGenerator.isSystemSignerAvailable,
+            "lanFileTransfer": true,
+            "chunkSize": Self.recommendedUploadChunkBytes,
             "androidApkUrl": ShelfSyncDistribution.androidAPKDownloadURL,
             "androidReleasesUrl": ShelfSyncDistribution.androidReleasesPageURL,
         ]
         client.sendJSON(status: 200, object: obj)
+    }
+
+    // MARK: 局域网零内存流式文件直传（Range 206 下载 / 流式 ZIP / 8 MB 分片断点续传）
+
+    private func handleTransferFilesList(_ req: LANHTTPRequest, on client: LANConnection) {
+        guard req.method == "GET" else {
+            client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
+            return
+        }
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client, allowAutoCreate: false) else { return }
+        let existing = sharedFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if existing.count != sharedFiles.count {
+            sharedFiles = existing
+        }
+        let dtoItems = existing.map { item in
+            LANTransferListItemDTO(
+                id: item.id,
+                name: item.name,
+                size: item.size,
+                isDirectory: item.isDirectory,
+                fileCount: item.fileCount,
+                mime: item.mime,
+                createdAtMs: item.createdAtMs,
+                downloadTicket: issueDownloadTicket(roomID: roomID, fileID: item.id)
+            )
+        }
+        let bundleTicket = existing.isEmpty ? "" : issueDownloadTicket(roomID: roomID, fileID: nil)
+        let payload = LANTransferListResponse(
+            ok: true,
+            chunkSize: Self.recommendedUploadChunkBytes,
+            bundleTicket: bundleTicket,
+            items: dtoItems
+        )
+        if let body = try? JSONEncoder().encode(payload) {
+            client.sendHTTP(
+                status: 200,
+                reason: "OK",
+                contentType: "application/json; charset=utf-8",
+                body: body,
+                extraHeaders: ["Cache-Control": "no-store"]
+            )
+        }
+    }
+
+    private func handleTransferDownload(_ req: LANHTTPRequest, fileID: String, on client: LANConnection) {
+        guard req.method == "GET" || req.method == "HEAD" else {
+            client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
+            return
+        }
+        guard authorizeTransferDownload(req, fileID: fileID, on: client) else { return }
+        guard let item = sharedFiles.first(where: { $0.id == fileID }) else {
+            client.sendJSON(status: 404, object: ["ok": false, "error": "shared file not found"])
+            return
+        }
+
+        let targetURL = URL(fileURLWithPath: item.path)
+        var isDirObj: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDirObj) else {
+            client.sendJSON(status: 404, object: ["ok": false, "error": "file missing on disk"])
+            return
+        }
+
+        if isDirObj.boolValue {
+            let zipName = "\(item.name).zip"
+            if req.method == "HEAD" {
+                client.sendHTTP(
+                    status: 200,
+                    reason: "OK",
+                    contentType: "application/zip",
+                    body: Data(),
+                    extraHeaders: [
+                        "Content-Disposition": LANFileTransferUtilities.contentDisposition(inline: false, fileName: zipName),
+                        "Cache-Control": "no-store",
+                    ]
+                )
+                return
+            }
+            guard activeStreamTransferCount < Self.maxConcurrentStreamTransfers else {
+                client.sendJSON(status: 503, object: ["ok": false, "error": "too many concurrent stream transfers"])
+                return
+            }
+            let archivePrefix = item.name
+            transferIOQueue.async { [weak self] in
+                let collected = LANFileTransferUtilities.collectFilesRecursively(in: targetURL, archivePrefix: archivePrefix)
+                let entries = collected.map {
+                    LANStreamingZipWriter.EntryInput(
+                        entryName: $0.entryName,
+                        fileURL: $0.fileURL,
+                        modifiedAt: $0.modifiedAt,
+                        size: $0.size,
+                        isDirectory: $0.isDirectory
+                    )
+                }
+                let boundsOK = LANStreamingZipWriter.validateZip32Bounds(entries: entries)
+                self?.queue.async { [weak self] in
+                    guard let self, !client.isClosed else { return }
+                    guard boundsOK else {
+                        client.sendJSON(status: 413, object: ["ok": false, "error": "zip archive exceeds 4 GiB or 65535 entry ZIP32 limit"])
+                        return
+                    }
+                    guard self.activeStreamTransferCount < Self.maxConcurrentStreamTransfers else {
+                        client.sendJSON(status: 503, object: ["ok": false, "error": "too many concurrent stream transfers"])
+                        return
+                    }
+                    self.streamZipEntries(entries, zipName: zipName, on: client)
+                }
+            }
+            return
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: targetURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        // 仅允许安全栅格图片内联预览，严禁 HTML / SVG / 脚本文件以 inline 方式在同源域执行
+        let inlinePreview = (req.query["inline"] == "1") && LANFileTransferUtilities.isSafeInlinePreviewMime(item.mime)
+        let rangeResult = LANHTTPRangeParser.parse(header: req.header("range"), fileSize: fileSize)
+
+        let startOffset: Int64
+        let endOffset: Int64
+        let isPartial: Bool
+        switch rangeResult {
+        case .full:
+            startOffset = 0
+            endOffset = max(0, fileSize - 1)
+            isPartial = false
+        case .partial(let s, let e):
+            startOffset = s
+            endOffset = e
+            isPartial = true
+        case .unsatisfiable:
+            client.sendHTTP(
+                status: 416,
+                reason: "Range Not Satisfiable",
+                contentType: "text/plain",
+                body: Data(),
+                extraHeaders: ["Content-Range": "bytes */\(fileSize)"]
+            )
+            return
+        }
+
+        let sendLen = fileSize == 0 ? 0 : (endOffset - startOffset + 1)
+        var headers: [String: String] = [
+            "Content-Type": item.mime,
+            "Content-Length": String(sendLen),
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": LANFileTransferUtilities.contentDisposition(inline: inlinePreview, fileName: item.name),
+            "Cache-Control": "no-cache",
+        ]
+        if isPartial {
+            headers["Content-Range"] = "bytes \(startOffset)-\(endOffset)/\(fileSize)"
+        }
+
+        if req.method == "HEAD" || sendLen == 0 {
+            client.sendHTTPHeadOnly(
+                status: isPartial ? 206 : 200,
+                reason: isPartial ? "Partial Content" : "OK",
+                headers: headers
+            )
+            return
+        }
+
+        guard activeStreamTransferCount < Self.maxConcurrentStreamTransfers else {
+            client.sendJSON(status: 503, object: ["ok": false, "error": "too many concurrent stream transfers"])
+            return
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: targetURL) else {
+            client.sendJSON(status: 500, object: ["ok": false, "error": "cannot open file"])
+            return
+        }
+        do {
+            if startOffset > 0 {
+                try handle.seek(toOffset: UInt64(startOffset))
+            }
+        } catch {
+            try? handle.close()
+            client.sendJSON(status: 500, object: ["ok": false, "error": "seek failed"])
+            return
+        }
+
+        beginStreamTransferActivity()
+        client.sendFileStream(
+            status: isPartial ? 206 : 200,
+            reason: isPartial ? "Partial Content" : "OK",
+            headers: headers,
+            fileHandle: handle,
+            remainingBytes: sendLen
+        ) { [weak self] in
+            self?.endStreamTransferActivity()
+        }
+    }
+
+    private func handleTransferBundleZip(_ req: LANHTTPRequest, on client: LANConnection) {
+        guard req.method == "GET" || req.method == "HEAD" else {
+            client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
+            return
+        }
+        guard authorizeTransferDownload(req, fileID: nil, on: client) else { return }
+        let items = sharedFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !items.isEmpty else {
+            client.sendJSON(status: 404, object: ["ok": false, "error": "no shared files"])
+            return
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let zipName = "anShot_Bundle_\(formatter.string(from: Date())).zip"
+        if req.method == "HEAD" {
+            client.sendHTTP(
+                status: 200,
+                reason: "OK",
+                contentType: "application/zip",
+                body: Data(),
+                extraHeaders: [
+                    "Content-Disposition": LANFileTransferUtilities.contentDisposition(inline: false, fileName: zipName),
+                    "Cache-Control": "no-store",
+                ]
+            )
+            return
+        }
+
+        guard activeStreamTransferCount < Self.maxConcurrentStreamTransfers else {
+            client.sendJSON(status: 503, object: ["ok": false, "error": "too many concurrent stream transfers"])
+            return
+        }
+
+        let snapshotItems = items
+        transferIOQueue.async { [weak self] in
+            var entries: [LANStreamingZipWriter.EntryInput] = []
+            var usedNames = Set<String>()
+            func dedupe(_ desired: String, isDir: Bool) -> String {
+                let cleanKey = desired.lowercased()
+                if usedNames.insert(cleanKey).inserted { return desired }
+                let trimmed = isDir && desired.hasSuffix("/") ? String(desired.dropLast()) : desired
+                let ext = isDir ? "" : URL(fileURLWithPath: trimmed).pathExtension
+                let stem = ext.isEmpty ? trimmed : String(trimmed.dropLast(ext.count + 1))
+                for n in 1..<10_000 {
+                    let base = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
+                    let candidate = isDir ? base + "/" : base
+                    if usedNames.insert(candidate.lowercased()).inserted { return candidate }
+                }
+                let fallback = "\(UUID().uuidString.prefix(8))_\(trimmed)"
+                return isDir ? fallback + "/" : fallback
+            }
+
+            for item in snapshotItems {
+                let url = URL(fileURLWithPath: item.path)
+                if item.isDirectory {
+                    let sub = LANFileTransferUtilities.collectFilesRecursively(in: url, archivePrefix: item.name)
+                    for s in sub {
+                        entries.append(
+                            LANStreamingZipWriter.EntryInput(
+                                entryName: dedupe(s.entryName, isDir: s.isDirectory),
+                                fileURL: s.fileURL,
+                                modifiedAt: s.modifiedAt,
+                                size: s.size,
+                                isDirectory: s.isDirectory
+                            )
+                        )
+                    }
+                } else {
+                    let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                    let mtime = vals?.contentModificationDate ?? Date()
+                    let fsize = Int64(vals?.fileSize ?? 0)
+                    entries.append(
+                        LANStreamingZipWriter.EntryInput(
+                            entryName: dedupe(item.name, isDir: false),
+                            fileURL: url,
+                            modifiedAt: mtime,
+                            size: fsize,
+                            isDirectory: false
+                        )
+                    )
+                }
+            }
+            let boundsOK = LANStreamingZipWriter.validateZip32Bounds(entries: entries)
+            self?.queue.async { [weak self] in
+                guard let self, !client.isClosed else { return }
+                guard boundsOK else {
+                    client.sendJSON(status: 413, object: ["ok": false, "error": "zip archive exceeds 4 GiB or 65535 entry ZIP32 limit"])
+                    return
+                }
+                guard self.activeStreamTransferCount < Self.maxConcurrentStreamTransfers else {
+                    client.sendJSON(status: 503, object: ["ok": false, "error": "too many concurrent stream transfers"])
+                    return
+                }
+                self.streamZipEntries(entries, zipName: zipName, on: client)
+            }
+        }
+    }
+
+    private func streamZipEntries(
+        _ entries: [LANStreamingZipWriter.EntryInput],
+        zipName: String,
+        on client: LANConnection
+    ) {
+        let headers: [String: String] = [
+            "Content-Type": "application/zip",
+            "Transfer-Encoding": "chunked",
+            "Content-Disposition": LANFileTransferUtilities.contentDisposition(inline: false, fileName: zipName),
+            "Cache-Control": "no-store",
+        ]
+        beginStreamTransferActivity()
+        client.sendStreamingZip(headers: headers, entries: entries, ioQueue: transferIOQueue) { [weak self] in
+            self?.queue.async { [weak self] in
+                self?.endStreamTransferActivity()
+            }
+        }
+    }
+
+    private func handleTransferUploadInit(_ req: LANHTTPRequest, on client: LANConnection) {
+        guard req.method == "POST" else {
+            client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
+            return
+        }
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client, allowAutoCreate: false) else { return }
+        pruneStaleUploads()
+        guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+              let rawName = obj["name"] as? String,
+              !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let sizeNum = obj["size"] as? NSNumber
+        else {
+            client.sendJSON(status: 400, object: ["ok": false, "error": "missing name or size"])
+            return
+        }
+        let totalSize = sizeNum.int64Value
+        guard totalSize >= 0, totalSize <= Self.maxUploadFileBytes else {
+            client.sendJSON(status: 400, object: ["ok": false, "error": "invalid or oversized file size"])
+            return
+        }
+        let lastModifiedMs = (obj["lastModified"] as? NSNumber)?.int64Value ?? 0
+        let safeName = LANFileTransferUtilities.sanitizeFileName(rawName)
+
+        // 若同房间同文件已有未完成的 .part 分片，直接返回已落盘偏移量支持断点续传
+        if let existing = activeUploads.values.first(where: {
+            $0.roomID == roomID
+                && $0.fileName == safeName
+                && $0.totalBytes == totalSize
+                && $0.lastModifiedMs == lastModifiedMs
+                && FileManager.default.fileExists(atPath: $0.tempURL.path)
+        }) {
+            let diskSize = ((try? FileManager.default.attributesOfItem(atPath: existing.tempURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            let safeOffset = min(max(0, min(diskSize, existing.receivedBytes)), totalSize)
+            existing.receivedBytes = safeOffset
+            existing.lastActivityAt = Date()
+            client.sendJSON(
+                status: 200,
+                object: [
+                    "ok": true,
+                    "uploadId": existing.uploadId,
+                    "offset": safeOffset,
+                    "chunkSize": Self.recommendedUploadChunkBytes,
+                ]
+            )
+            return
+        }
+
+        guard activeUploads.count < Self.maxActiveUploads else {
+            client.sendJSON(status: 429, object: ["ok": false, "error": "too many active upload sessions"])
+            return
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: receiveDirectory, withIntermediateDirectories: true)
+        } catch {
+            client.sendJSON(status: 500, object: ["ok": false, "error": "failed to prepare receive directory"])
+            return
+        }
+
+        // 预检目标卷剩余可用空间（保留 32 MB 安全余量，防 Int64 溢出），不足返回 HTTP 507
+        if let values = try? receiveDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let avail = values.volumeAvailableCapacityForImportantUsage
+        {
+            let required = (totalSize <= Int64.max - Self.uploadDiskMarginBytes)
+                ? (totalSize + Self.uploadDiskMarginBytes)
+                : Int64.max
+            if avail < required {
+                client.sendJSON(status: 507, object: ["ok": false, "error": "insufficient disk space"])
+                return
+            }
+        }
+
+        let uploadId = "up_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+        let tempURL = receiveDirectory.appendingPathComponent(".\(uploadId).part")
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: Data()) else {
+            client.sendJSON(status: 500, object: ["ok": false, "error": "cannot create staging file"])
+            return
+        }
+
+        let session = LANActiveUploadSession(
+            uploadId: uploadId,
+            roomID: roomID,
+            fileName: safeName,
+            tempURL: tempURL,
+            totalBytes: totalSize,
+            lastModifiedMs: lastModifiedMs
+        )
+        activeUploads[uploadId] = session
+        client.sendJSON(
+            status: 200,
+            object: [
+                "ok": true,
+                "uploadId": uploadId,
+                "offset": 0,
+                "chunkSize": Self.recommendedUploadChunkBytes,
+            ]
+        )
+    }
+
+    /// 供 `LANConnection` 在收到 `PUT /api/v1/transfer/upload/chunk` 请求头后立即切入零内存流式直写模式。
+    fileprivate func prepareStreamingUploadChunk(
+        headerReq: LANHTTPRequest,
+        contentLength: Int64,
+        on client: LANConnection
+    ) -> LANStreamingUploadContext? {
+        guard let (roomID, _) = authorizeRoomWithRateLimit(headerReq, on: client, allowAutoCreate: false) else {
+            return nil
+        }
+        guard let uploadId = headerReq.query["uploadId"],
+              let offsetStr = headerReq.query["offset"],
+              let offset = Int64(offsetStr),
+              offset >= 0
+        else {
+            client.sendJSON(status: 400, object: ["ok": false, "error": "invalid chunk params"])
+            return nil
+        }
+        guard let session = activeUploads[uploadId], session.roomID == roomID else {
+            client.sendJSON(status: 404, object: ["ok": false, "error": "upload session not found"])
+            return nil
+        }
+        guard !session.isWritingChunk else {
+            client.sendJSON(status: 409, object: ["ok": false, "error": "concurrent chunk write in progress"])
+            return nil
+        }
+        // 使用减法替代加法，彻底杜绝 Int64.max 溢出 trap
+        guard contentLength >= 0,
+              contentLength <= Int64(Self.maxSingleUploadChunkBytes),
+              contentLength <= session.totalBytes,
+              offset <= session.totalBytes - contentLength
+        else {
+            client.sendJSON(status: 400, object: ["ok": false, "error": "chunk out of declared bounds"])
+            return nil
+        }
+        // 禁止跳跃偏移制造稀疏空洞文件，确保每字节均经过顺序写入或幂等重传
+        guard offset <= session.receivedBytes else {
+            client.sendJSON(status: 400, object: ["ok": false, "error": "non-contiguous chunk offset"])
+            return nil
+        }
+        guard let handle = try? FileHandle(forWritingTo: session.tempURL) else {
+            client.sendJSON(status: 500, object: ["ok": false, "error": "cannot open staging file"])
+            return nil
+        }
+        do {
+            try handle.seek(toOffset: UInt64(offset))
+        } catch {
+            try? handle.close()
+            client.sendJSON(status: 500, object: ["ok": false, "error": "seek failed"])
+            return nil
+        }
+        session.isWritingChunk = true
+        session.lastActivityAt = Date()
+        beginStreamTransferActivity()
+        return LANStreamingUploadContext(
+            uploadId: uploadId,
+            offset: offset,
+            expectedBytes: contentLength,
+            fileHandle: handle
+        )
+    }
+
+    fileprivate func completeStreamingUploadChunk(
+        _ ctx: LANStreamingUploadContext,
+        succeeded: Bool,
+        on client: LANConnection
+    ) {
+        try? ctx.fileHandle.synchronize()
+        try? ctx.fileHandle.close()
+        endStreamTransferActivity()
+        if let session = activeUploads[ctx.uploadId] {
+            session.isWritingChunk = false
+            session.lastActivityAt = Date()
+            if succeeded {
+                let receivedEnd = ctx.offset + ctx.writtenBytes
+                session.receivedBytes = max(session.receivedBytes, receivedEnd)
+            }
+        }
+        guard succeeded else { return }
+        let receivedEnd = ctx.offset + ctx.writtenBytes
+        client.sendJSON(status: 200, object: ["ok": true, "received": receivedEnd])
+    }
+
+    private func handleTransferUploadFinish(_ req: LANHTTPRequest, on client: LANConnection) {
+        guard req.method == "POST" else {
+            client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
+            return
+        }
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client, allowAutoCreate: false) else { return }
+        guard let uploadId = req.query["uploadId"], !uploadId.isEmpty else {
+            client.sendJSON(status: 400, object: ["ok": false, "error": "missing uploadId"])
+            return
+        }
+        guard let session = activeUploads[uploadId], session.roomID == roomID else {
+            client.sendJSON(status: 404, object: ["ok": false, "error": "upload session not found"])
+            return
+        }
+        guard !session.isWritingChunk else {
+            client.sendJSON(status: 409, object: ["ok": false, "error": "upload chunk still writing"])
+            return
+        }
+        activeUploads.removeValue(forKey: uploadId)
+
+        let diskSize = ((try? FileManager.default.attributesOfItem(atPath: session.tempURL.path)[.size]) as? NSNumber)?.int64Value ?? -1
+        guard diskSize == session.totalBytes, session.receivedBytes == session.totalBytes else {
+            try? FileManager.default.removeItem(at: session.tempURL)
+            client.sendJSON(status: 400, object: ["ok": false, "error": "incomplete upload byte count"])
+            return
+        }
+
+        let targetDir = receiveDirectory
+        let safeName = session.fileName
+        let tempURL = session.tempURL
+        let totalBytes = session.totalBytes
+        let lastModMs = session.lastModifiedMs
+        let receivedCallback = onFileReceivedStorage
+
+        transferIOQueue.async { [weak self] in
+            let sha256 = (try? LANFileTransferUtilities.computeFileSHA256Hex(at: tempURL)) ?? ""
+            guard let self else {
+                try? FileManager.default.removeItem(at: tempURL)
+                return
+            }
+            self.queue.async { [weak self] in
+                guard self != nil else { return }
+                let finalURL = LANFileTransferUtilities.resolveCollisionSafeURL(in: targetDir, fileName: safeName)
+                do {
+                    try FileManager.default.moveItem(at: tempURL, to: finalURL)
+                } catch {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    client.sendJSON(status: 500, object: ["ok": false, "error": "failed to finalize file"])
+                    return
+                }
+                if lastModMs > 946_684_800_000 && lastModMs < 4_102_444_800_000 {
+                    let modDate = Date(timeIntervalSince1970: Double(lastModMs) / 1000.0)
+                    try? FileManager.default.setAttributes([.modificationDate: modDate], ofItemAtPath: finalURL.path)
+                }
+                let finalName = finalURL.lastPathComponent
+                let info = LANReceivedFileInfo(
+                    uploadId: uploadId,
+                    fileURL: finalURL,
+                    fileName: finalName,
+                    size: totalBytes,
+                    sha256: sha256,
+                    mime: LANFileTransferUtilities.guessMimeType(forFileName: finalName)
+                )
+                client.sendJSON(
+                    status: 200,
+                    object: [
+                        "ok": true,
+                        "fileName": finalName,
+                        "size": totalBytes,
+                        "sha256": sha256,
+                    ]
+                )
+                if let cb = receivedCallback {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        cb(info)
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleTransferUploadCancel(_ req: LANHTTPRequest, on client: LANConnection) {
+        guard req.method == "POST" else {
+            client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
+            return
+        }
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client, allowAutoCreate: false) else { return }
+        if let uploadId = req.query["uploadId"],
+           let session = activeUploads[uploadId],
+           session.roomID == roomID
+        {
+            activeUploads.removeValue(forKey: uploadId)
+            try? FileManager.default.removeItem(at: session.tempURL)
+        }
+        client.sendJSON(status: 200, object: ["ok": true])
     }
 
     private func parseShortcutRequestConfig(_ req: LANHTTPRequest) -> (kind: IOSShortcutKind, roomID: String, authToken: String, config: IOSShortcutConfig)? {
@@ -849,14 +2160,21 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
     /// 预热并签发一次性短票据路径，供 iPhone 通过 `shortcuts://import-shortcut?url=...` 0ms 直跳快捷指令 App 导入（不弹 Safari 下载框）。
     private func handleShortcutPrepare(_ req: LANHTTPRequest, on client: LANConnection) {
+        let ip = client.remoteIP
+        if authRateLimiter.isBlocked(ip: ip) {
+            client.sendHTTP(status: 429, reason: "Too Many Requests", contentType: "text/plain; charset=utf-8", body: Data("too many attempts".utf8), extraHeaders: ["Retry-After": "60"])
+            return
+        }
         guard let parsed = parseShortcutRequestConfig(req) else {
             client.sendHTTP(status: 400, reason: "Bad Request", contentType: "text/plain; charset=utf-8", body: Data("invalid shortcut config".utf8))
             return
         }
         guard authorizeOrCreateRoom(roomID: parsed.roomID, authToken: parsed.authToken) else {
+            authRateLimiter.recordFailure(ip: ip)
             client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain; charset=utf-8", body: Data("unauthorized".utf8))
             return
         }
+        authRateLimiter.reset(ip: ip)
 
         let fallbackRoot = webRootURL
         let kind = parsed.kind
@@ -934,14 +2252,21 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     }
 
     private func handleShortcutDownload(_ req: LANHTTPRequest, on client: LANConnection) {
+        let ip = client.remoteIP
+        if authRateLimiter.isBlocked(ip: ip) {
+            client.sendHTTP(status: 429, reason: "Too Many Requests", contentType: "text/plain; charset=utf-8", body: Data("too many attempts".utf8), extraHeaders: ["Retry-After": "60"])
+            return
+        }
         guard let parsed = parseShortcutRequestConfig(req) else {
             client.sendHTTP(status: 400, reason: "Bad Request", contentType: "text/plain; charset=utf-8", body: Data("invalid shortcut config".utf8))
             return
         }
         guard authorizeOrCreateRoom(roomID: parsed.roomID, authToken: parsed.authToken) else {
+            authRateLimiter.recordFailure(ip: ip)
             client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain; charset=utf-8", body: Data("unauthorized".utf8))
             return
         }
+        authRateLimiter.reset(ip: ip)
 
         let fallbackRoot = webRootURL
         let kind = parsed.kind
@@ -986,9 +2311,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
             return
         }
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
 
@@ -1096,9 +2419,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
             return
         }
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
         let deviceName = req.header("x-device-name") ?? req.query["device"] ?? "Mobile Shortcut"
@@ -1295,9 +2616,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     }
 
     private func handleShortcutLatest(_ req: LANHTTPRequest, on client: LANConnection) {
-        let (roomID, authToken) = extractRoomAndToken(from: req)
-        guard authorizeOrCreateRoom(roomID: roomID, authToken: authToken) else {
-            client.sendHTTP(status: 401, reason: "Unauthorized", contentType: "text/plain", body: Data("unauthorized".utf8))
+        guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
             return
         }
 
@@ -1443,11 +2762,31 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
     private func authorizeOrCreateRoom(roomID: String, authToken: String) -> Bool {
         guard isSafeID(roomID), authToken.count >= 16 else { return false }
+        if let paired = pairedRoom {
+            guard roomID == paired.roomID, Self.constantTimeEquals(paired.authToken, authToken) else {
+                return false
+            }
+            if rooms[roomID] == nil {
+                rooms[roomID] = LANRoomState(roomID: roomID, authToken: paired.authToken)
+            }
+            return true
+        }
         if let existing = rooms[roomID] {
             return Self.constantTimeEquals(existing.authToken, authToken)
         }
+        guard rooms.count < Self.maxRooms else { return false }
         rooms[roomID] = LANRoomState(roomID: roomID, authToken: authToken)
         return true
+    }
+
+    /// 严格校验已存在或已配对的房间凭证，严禁通过此路径自动创建新房间（专供局域网直传文件 API 使用）。
+    private func authorizeExistingRoom(roomID: String, authToken: String) -> Bool {
+        guard isSafeID(roomID), authToken.count >= 16 else { return false }
+        if let paired = pairedRoom {
+            return roomID == paired.roomID && Self.constantTimeEquals(paired.authToken, authToken)
+        }
+        guard let existing = rooms[roomID] else { return false }
+        return Self.constantTimeEquals(existing.authToken, authToken)
     }
 
     private func appendEnvelope(roomID: String, envelope: SyncEnvelopeDTO) -> SyncEnvelopeDTO {
@@ -1529,9 +2868,38 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     }
 
     private func isSafeID(_ s: String) -> Bool {
+        Self.isSafeIDStatic(s)
+    }
+
+    private static func isSafeIDStatic(_ s: String) -> Bool {
         guard s.count >= 8 && s.count <= 128 else { return false }
         return s.unicodeScalars.allSatisfy {
             CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-"
+        }
+    }
+
+    private static func isValidDiscoveryNonce(_ s: String) -> Bool {
+        guard s.count >= 8 && s.count <= 64 else { return false }
+        return s.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-"
+        }
+    }
+
+    private static func isLoopbackIP(_ ip: String) -> Bool {
+        ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
+    }
+
+    internal static func extractRemoteIP(from endpoint: NWEndpoint) -> String {
+        switch endpoint {
+        case .hostPort(let host, _):
+            let raw = "\(host)"
+            var clean = ShelfLANNetworkInspector.stripIPv6BracketsAndScope(raw)
+            if clean.lowercased().hasPrefix("::ffff:") {
+                clean = String(clean.dropFirst(7))
+            }
+            return clean.isEmpty ? "unknown" : clean
+        default:
+            return "unknown"
         }
     }
 
@@ -1651,6 +3019,73 @@ private struct LANWSInbound: Decodable {
     let item: SyncEnvelopeDTO?
 }
 
+private struct LANTransferDownloadTicket {
+    let roomID: String
+    let fileID: String?
+    let expiresAt: Date
+}
+
+private struct LANTransferListItemDTO: Encodable {
+    let id: String
+    let name: String
+    let size: Int64
+    let isDirectory: Bool
+    let fileCount: Int
+    let mime: String
+    let createdAtMs: Int64
+    let downloadTicket: String
+}
+
+private struct LANTransferListResponse: Encodable {
+    let ok: Bool
+    let chunkSize: Int
+    let bundleTicket: String
+    let items: [LANTransferListItemDTO]
+}
+
+private final class LANActiveUploadSession {
+    let uploadId: String
+    let roomID: String
+    let fileName: String
+    let tempURL: URL
+    let totalBytes: Int64
+    let lastModifiedMs: Int64
+    var receivedBytes: Int64 = 0
+    var isWritingChunk: Bool = false
+    var lastActivityAt = Date()
+
+    init(
+        uploadId: String,
+        roomID: String,
+        fileName: String,
+        tempURL: URL,
+        totalBytes: Int64,
+        lastModifiedMs: Int64
+    ) {
+        self.uploadId = uploadId
+        self.roomID = roomID
+        self.fileName = fileName
+        self.tempURL = tempURL
+        self.totalBytes = totalBytes
+        self.lastModifiedMs = lastModifiedMs
+    }
+}
+
+private final class LANStreamingUploadContext {
+    let uploadId: String
+    let offset: Int64
+    let expectedBytes: Int64
+    var writtenBytes: Int64 = 0
+    let fileHandle: FileHandle
+
+    init(uploadId: String, offset: Int64, expectedBytes: Int64, fileHandle: FileHandle) {
+        self.uploadId = uploadId
+        self.offset = offset
+        self.expectedBytes = expectedBytes
+        self.fileHandle = fileHandle
+    }
+}
+
 private final class LANConnection: @unchecked Sendable {
     var id: ObjectIdentifier { ObjectIdentifier(self) }
 
@@ -1660,9 +3095,13 @@ private final class LANConnection: @unchecked Sendable {
 
     private var buffer = Data()
     private var isWebSocket = false
-    private var isClosed = false
+    fileprivate private(set) var isClosed = false
     private var fragmentedOpcode: UInt8 = 0
     private var fragmentedPayload = Data()
+    private var streamingUpload: LANStreamingUploadContext?
+    private var activeDownloadHandle: FileHandle?
+    private var activeDownloadCompletion: (() -> Void)?
+    private var idleTimer: DispatchSourceTimer?
 
     var wsRoomID: String?
     var wsAuthToken: String?
@@ -1670,10 +3109,32 @@ private final class LANConnection: @unchecked Sendable {
     var wsDeviceName: String = ""
     var wsPlatform: String = "web"
 
+    /// 提取来源客户端的标准化 IP 地址（兼容 IPv4 / IPv6 与 IPv4-mapped IPv6，供限流器与连接上限使用）。
+    var remoteIP: String {
+        ShelfLANRelayServer.extractRemoteIP(from: connection.endpoint)
+    }
+
     init(connection: NWConnection, server: ShelfLANRelayServer, queue: DispatchQueue) {
         self.connection = connection
         self.server = server
         self.queue = queue
+    }
+
+    private func resetIdleTimer(seconds: TimeInterval = 45) {
+        guard !isClosed, !isWebSocket else { return }
+        idleTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + seconds)
+        timer.setEventHandler { [weak self] in
+            self?.close()
+        }
+        timer.resume()
+        idleTimer = timer
+    }
+
+    private func cancelIdleTimer() {
+        idleTimer?.cancel()
+        idleTimer = nil
     }
 
     func start() {
@@ -1687,12 +3148,26 @@ private final class LANConnection: @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
+        resetIdleTimer(seconds: 45)
         receiveNextChunk()
     }
 
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        cancelIdleTimer()
+        if let upload = streamingUpload {
+            streamingUpload = nil
+            server?.completeStreamingUploadChunk(upload, succeeded: false, on: self)
+        }
+        if let handle = activeDownloadHandle {
+            activeDownloadHandle = nil
+            try? handle.close()
+        }
+        if let onDone = activeDownloadCompletion {
+            activeDownloadCompletion = nil
+            onDone()
+        }
         buffer.removeAll(keepingCapacity: false)
         fragmentedPayload.removeAll(keepingCapacity: false)
         connection.stateUpdateHandler = nil
@@ -1700,8 +3175,167 @@ private final class LANConnection: @unchecked Sendable {
         server?.connectionDidClose(self)
     }
 
+    func sendHTTPHeadOnly(
+        status: Int,
+        reason: String,
+        headers: [String: String]
+    ) {
+        var lines = "HTTP/1.1 \(status) \(reason)\r\n"
+        for (k, v) in headers {
+            lines += "\(k): \(v)\r\n"
+        }
+        lines += "X-Content-Type-Options: nosniff\r\n"
+        lines += "Referrer-Policy: no-referrer\r\n"
+        lines += "Connection: close\r\n\r\n"
+        sendAndClose(Data(lines.utf8))
+    }
+
+    /// 零内存流式文件发送（256 KB 分块顺序驱动，发完一块再读下一块，天然背压）。
+    func sendFileStream(
+        status: Int,
+        reason: String,
+        headers: [String: String],
+        fileHandle: FileHandle,
+        remainingBytes: Int64,
+        onComplete: @escaping () -> Void
+    ) {
+        guard !isClosed else {
+            try? fileHandle.close()
+            onComplete()
+            return
+        }
+        activeDownloadHandle = fileHandle
+        activeDownloadCompletion = onComplete
+        resetIdleTimer(seconds: 45)
+
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        for (k, v) in headers {
+            head += "\(k): \(v)\r\n"
+        }
+        head += "X-Content-Type-Options: nosniff\r\n"
+        head += "Referrer-Policy: no-referrer\r\n"
+        head += "Connection: close\r\n\r\n"
+
+        connection.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
+            guard let self, !self.isClosed else { return }
+            if err != nil {
+                self.close()
+                return
+            }
+            self.resetIdleTimer(seconds: 45)
+            self.pumpNextFileChunk(remaining: remainingBytes)
+        })
+    }
+
+    private func pumpNextFileChunk(remaining: Int64) {
+        guard !isClosed, let handle = activeDownloadHandle else { return }
+        if remaining <= 0 {
+            close()
+            return
+        }
+        let readLen = Int(min(remaining, 256 * 1024))
+        let chunk: Data
+        do {
+            chunk = try handle.read(upToCount: readLen) ?? Data()
+        } catch {
+            close()
+            return
+        }
+        if chunk.isEmpty {
+            close()
+            return
+        }
+        let nextRemaining = remaining - Int64(chunk.count)
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] err in
+            guard let self, !self.isClosed else { return }
+            if err != nil || nextRemaining <= 0 {
+                self.close()
+                return
+            }
+            self.resetIdleTimer(seconds: 45)
+            self.pumpNextFileChunk(remaining: nextRemaining)
+        })
+    }
+
+    /// 零临时磁盘流式 ZIP 分块发送（后台 I/O 队列按 HTTP chunked 帧输出，严格背压防堆积，单块 30s 看门狗防线程挂死）。
+    func sendStreamingZip(
+        headers: [String: String],
+        entries: [LANStreamingZipWriter.EntryInput],
+        ioQueue: DispatchQueue,
+        onComplete: @escaping @Sendable () -> Void
+    ) {
+        guard !isClosed else {
+            onComplete()
+            return
+        }
+        cancelIdleTimer()
+        var head = "HTTP/1.1 200 OK\r\n"
+        for (k, v) in headers {
+            head += "\(k): \(v)\r\n"
+        }
+        head += "X-Content-Type-Options: nosniff\r\n"
+        head += "Referrer-Policy: no-referrer\r\n"
+        head += "Connection: close\r\n\r\n"
+
+        let headData = Data(head.utf8)
+        ioQueue.async { [weak self] in
+            let weakSelf = self
+            defer {
+                onComplete()
+                weakSelf?.queue.async { [weak weakSelf] in weakSelf?.close() }
+            }
+            guard let self = weakSelf else { return }
+
+            func sendBlocking(_ raw: Data) -> Bool {
+                let sema = DispatchSemaphore(value: 0)
+                final class SendResultBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var value = false
+                    func set(_ ok: Bool) {
+                        lock.lock(); value = ok; lock.unlock()
+                    }
+                    func get() -> Bool {
+                        lock.lock(); defer { lock.unlock() }
+                        return value
+                    }
+                }
+                let box = SendResultBox()
+                self.queue.async { [weak self] in
+                    guard let self, !self.isClosed else {
+                        sema.signal()
+                        return
+                    }
+                    self.connection.send(content: raw, completion: .contentProcessed { err in
+                        box.set(err == nil)
+                        sema.signal()
+                    })
+                }
+                if sema.wait(timeout: .now() + .seconds(30)) == .timedOut {
+                    self.queue.async { [weak self] in self?.close() }
+                    return false
+                }
+                return box.get()
+            }
+
+            guard sendBlocking(headData) else { return }
+
+            let writer = LANStreamingZipWriter()
+            let finished = writer.streamArchive(entries: entries, chunkSize: 128 * 1024) { slice in
+                var framed = Data(capacity: slice.count + 16)
+                framed.append(Data("\(String(slice.count, radix: 16))\r\n".utf8))
+                framed.append(slice)
+                framed.append(Data("\r\n".utf8))
+                return sendBlocking(framed)
+            }
+            if finished {
+                _ = sendBlocking(Data("0\r\n\r\n".utf8))
+            }
+        }
+    }
+
     func upgradeToWebSocket(handshakeResponse: Data) {
         isWebSocket = true
+        cancelIdleTimer()
         connection.send(content: handshakeResponse, completion: .contentProcessed { [weak self] err in
             if err != nil { self?.close() }
         })
@@ -1711,6 +3345,8 @@ private final class LANConnection: @unchecked Sendable {
         let raw =
             "HTTP/1.1 302 Found\r\n" +
             "Location: \(location)\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
             "Content-Length: 0\r\n" +
             "Connection: close\r\n\r\n"
         sendAndClose(Data(raw.utf8))
@@ -1736,10 +3372,9 @@ private final class LANConnection: @unchecked Sendable {
             "HTTP/1.1 \(status) \(reason)\r\n" +
             "Content-Type: \(contentType)\r\n" +
             "Content-Length: \(body.count)\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Referrer-Policy: no-referrer\r\n" +
             extraLines +
-            "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n" +
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Sync-Room, X-Device-Id, X-Device-Name, X-Platform, X-Access-Key\r\n" +
             "Connection: close\r\n\r\n"
         var packet = Data(head.utf8)
         packet.append(body)
@@ -1786,11 +3421,16 @@ private final class LANConnection: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self, !self.isClosed else { return }
             if let data, !data.isEmpty {
-                self.buffer.append(data)
-                if self.isWebSocket {
-                    self.drainWebSocketFrames()
+                self.resetIdleTimer(seconds: 45)
+                if self.streamingUpload != nil {
+                    self.consumeStreamingUploadData(data)
                 } else {
-                    self.tryParseHTTPRequest()
+                    self.buffer.append(data)
+                    if self.isWebSocket {
+                        self.drainWebSocketFrames()
+                    } else {
+                        self.tryParseHTTPRequest()
+                    }
                 }
             }
             if isComplete || error != nil {
@@ -1820,10 +3460,17 @@ private final class LANConnection: @unchecked Sendable {
         let rawTarget = String(parts[1])
 
         var headers: [String: String] = [:]
+        var rawContentLengths: [String] = []
+        var hasTransferEncoding = false
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if k == "content-length" {
+                rawContentLengths.append(contentsOf: v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+            } else if k == "transfer-encoding" {
+                hasTransferEncoding = true
+            }
             if let existing = headers[k] {
                 headers[k] = existing + ", " + v
             } else {
@@ -1831,13 +3478,55 @@ private final class LANConnection: @unchecked Sendable {
             }
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLength < 0 || contentLength > 20 * 1024 * 1024 {
-            sendHTTP(status: 413, reason: "Payload Too Large", contentType: "text/plain", body: Data("too large".utf8))
+        if hasTransferEncoding {
+            sendHTTP(status: 501, reason: "Not Implemented", contentType: "text/plain", body: Data("transfer-encoding not supported".utf8))
             return
         }
 
+        var contentLength64: Int64 = 0
+        if !rawContentLengths.isEmpty {
+            let uniqueLengths = Set(rawContentLengths)
+            guard uniqueLengths.count == 1,
+                  let only = uniqueLengths.first,
+                  let parsed = Int64(only),
+                  parsed >= 0
+            else {
+                sendHTTP(status: 400, reason: "Bad Request", contentType: "text/plain", body: Data("invalid content-length".utf8))
+                return
+            }
+            contentLength64 = parsed
+        }
+        let (path, query) = parseTarget(rawTarget)
         let bodyStart = headerEndRange.upperBound
+
+        // 分片上传路由直接切入零内存流式写盘模式，不受常规 20 MB 内存缓冲上限限制
+        if method == "PUT", path == "/api/v1/transfer/upload/chunk" {
+            let headerReq = LANHTTPRequest(method: method, path: path, query: query, headers: headers, body: Data())
+            let prefetched = buffer.subdata(in: bodyStart..<buffer.endIndex)
+            buffer.removeAll(keepingCapacity: false)
+            guard let ctx = server?.prepareStreamingUploadChunk(
+                headerReq: headerReq,
+                contentLength: contentLength64,
+                on: self
+            ) else {
+                return
+            }
+            streamingUpload = ctx
+            if !prefetched.isEmpty {
+                consumeStreamingUploadData(prefetched)
+            } else if ctx.expectedBytes == 0 {
+                streamingUpload = nil
+                server?.completeStreamingUploadChunk(ctx, succeeded: true, on: self)
+            }
+            return
+        }
+
+        if contentLength64 < 0 || contentLength64 > 20 * 1024 * 1024 {
+            sendHTTP(status: 413, reason: "Payload Too Large", contentType: "text/plain", body: Data("too large".utf8))
+            return
+        }
+        let contentLength = Int(contentLength64)
+
         guard buffer.count - bodyStart >= contentLength else {
             return // 等待剩余 HTTP Body
         }
@@ -1845,13 +3534,37 @@ private final class LANConnection: @unchecked Sendable {
         let body = contentLength > 0 ? buffer.subdata(in: bodyStart..<(bodyStart + contentLength)) : Data()
         buffer.removeSubrange(buffer.startIndex..<(bodyStart + contentLength))
 
-        let (path, query) = parseTarget(rawTarget)
         let req = LANHTTPRequest(method: method, path: path, query: query, headers: headers, body: body)
         server?.handleHTTPRequest(req, on: self)
 
         // 若刚刚升级成了 WebSocket 且同包紧跟着客户端 WS 帧，立刻处理
         if isWebSocket, !buffer.isEmpty {
             drainWebSocketFrames()
+        }
+    }
+
+    private func consumeStreamingUploadData(_ incoming: Data) {
+        guard let ctx = streamingUpload else { return }
+        let remaining = ctx.expectedBytes - ctx.writtenBytes
+        if remaining <= 0 {
+            streamingUpload = nil
+            server?.completeStreamingUploadChunk(ctx, succeeded: true, on: self)
+            return
+        }
+        let take = Int(min(Int64(incoming.count), remaining))
+        let slice = take == incoming.count ? incoming : incoming.prefix(take)
+        do {
+            try ctx.fileHandle.write(contentsOf: slice)
+            ctx.writtenBytes += Int64(slice.count)
+        } catch {
+            streamingUpload = nil
+            server?.completeStreamingUploadChunk(ctx, succeeded: false, on: self)
+            sendJSON(status: 500, object: ["ok": false, "error": "disk write error"])
+            return
+        }
+        if ctx.writtenBytes >= ctx.expectedBytes {
+            streamingUpload = nil
+            server?.completeStreamingUploadChunk(ctx, succeeded: true, on: self)
         }
     }
 

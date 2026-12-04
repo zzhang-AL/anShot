@@ -320,6 +320,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onOpenSettings = { [weak self] in
             self?.openSettings(initialPage: .shelf)
         }
+        controller.onShareToLANTransfer = { [weak self] item in
+            self?.shareShelfItemToLANTransfer(item)
+        }
+        controller.onSendViaLocalSend = { [weak self] item in
+            self?.sendShelfItemViaLocalSend(item)
+        }
         topDockShelfControllerStorage = controller
         return controller
     }
@@ -390,6 +396,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             created.onLastSyncChange = { _ in
                 NotificationCenter.default.post(name: Self.shelfSyncStateDidChangeNotification, object: nil)
             }
+            created.onNetworkInterfacesChange = {
+                NotificationCenter.default.post(name: Self.shelfSyncStateDidChangeNotification, object: nil)
+            }
             shelfSyncServiceStorage = created
             service = created
         }
@@ -400,6 +409,90 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             service.applyPreferences()
         }
         NotificationCenter.default.post(name: Self.shelfSyncStateDidChangeNotification, object: nil)
+    }
+
+    /// 将暂存坞中的本地文件、文件夹或原图一键登记到局域网零内存流式直传列表。
+    private func shareShelfItemToLANTransfer(_ item: ShelfClipboardItem) {
+        guard shelfSyncPreferences.isEnabled,
+              shelfSyncPreferences.mode.usesLANRelay,
+              let svc = shelfSyncServiceStorage,
+              svc.activeLANPort > 0
+        else {
+            showPinNotice("请先在「设置 → 多端同步」开启局域网直连")
+            openSettings(initialPage: .sync)
+            return
+        }
+        var sharedCount = 0
+        if item.kind == .file {
+            for path in item.fileURLs {
+                if svc.shareFileForLANTransfer(URL(fileURLWithPath: path)) != nil {
+                    sharedCount += 1
+                }
+            }
+        } else if item.kind == .image, let path = item.imagePath {
+            if svc.shareFileForLANTransfer(URL(fileURLWithPath: path)) != nil {
+                sharedCount += 1
+            }
+        }
+        if sharedCount > 0 {
+            showPinNotice("已加入局域网直传（\(sharedCount) 项），手机扫码网页即可高速下载")
+        } else {
+            showPinNotice("未找到可直传的本地文件")
+        }
+    }
+
+    /// 按需瞬时扫描附近 LocalSend 设备并发送选中的暂存坞文本、原图或文件（绝不常驻监听）。
+    private func sendShelfItemViaLocalSend(_ item: ShelfClipboardItem) {
+        let alias = shelfSyncPreferences.deviceName
+        showPinNotice("正在搜索附近 LocalSend 设备…")
+        Task { @MainActor [weak self] in
+            let client = LocalSendClient(deviceAlias: alias)
+            let peers = await client.discoverPeers(timeoutSeconds: 2.4)
+            guard let self else { return }
+            guard !peers.isEmpty else {
+                self.showPinNotice("未在当前局域网发现运行中的 LocalSend 设备")
+                return
+            }
+
+            let targetPeer: LocalSendPeer?
+            if peers.count == 1 {
+                targetPeer = peers[0]
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "选择要发送到的 LocalSend 设备"
+                alert.informativeText = "已发现 \(peers.count) 台局域网设备，请选择接收目标："
+                let popUp = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
+                for p in peers {
+                    popUp.addItem(withTitle: p.displayTitle)
+                }
+                alert.accessoryView = popUp
+                alert.addButton(withTitle: "发送")
+                alert.addButton(withTitle: "取消")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    let idx = popUp.indexOfSelectedItem
+                    targetPeer = peers.indices.contains(idx) ? peers[idx] : nil
+                } else {
+                    targetPeer = nil
+                }
+            }
+
+            guard let chosen = targetPeer else { return }
+            self.showPinNotice("正在发送到 \(chosen.alias)…")
+            do {
+                if item.kind == .file, !item.fileURLs.isEmpty {
+                    let urls = item.fileURLs.map { URL(fileURLWithPath: $0) }
+                    try await client.sendFiles(urls, to: chosen)
+                } else if item.kind == .image, let path = item.imagePath {
+                    try await client.sendFiles([URL(fileURLWithPath: path)], to: chosen)
+                } else {
+                    let text = item.textContent ?? item.title
+                    try await client.sendText(text, to: chosen)
+                }
+                self.showPinNotice("已成功发送至 \(chosen.alias)")
+            } catch {
+                self.showPinNotice("LocalSend 发送失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     /// 录制会话的界面层控制器（长生命周期，负责状态机）。

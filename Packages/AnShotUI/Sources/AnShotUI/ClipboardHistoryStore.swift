@@ -1364,6 +1364,57 @@ public final class ClipboardHistoryStore {
         return record(item)
     }
 
+    /// 登记一组本地文件路径引用到暂存坞（仅记路径，不拷贝文件内容）。
+    @discardableResult
+    public func addFiles(
+        paths: [String],
+        sourceAppName: String? = nil,
+        tags: [String] = []
+    ) -> ShelfClipboardItem? {
+        let cleaned = paths.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = cleaned.first else { return nil }
+        let title = cleaned.count == 1
+            ? URL(fileURLWithPath: first).lastPathComponent
+            : "\(URL(fileURLWithPath: first).lastPathComponent) 等 \(cleaned.count) 项"
+        let item = ShelfClipboardItem(
+            kind: .file,
+            createdAt: clock(),
+            title: title,
+            fileURLs: cleaned,
+            sourceAppName: sourceAppName,
+            tags: tags
+        )
+        return record(item)
+    }
+
+    /// 注入一组脱敏的演示数据（供文档截图与界面展示使用，绝不包含用户真实剪贴板隐私）。
+    @discardableResult
+    public func seedDemoItems() -> [ShelfClipboardItem] {
+        var seeded: [ShelfClipboardItem] = []
+        if let link = addText(
+            "https://github.com/zzhang-AL/anShot/releases/latest",
+            sourceAppName: "Safari",
+            tags: ["演示"]
+        ) {
+            seeded.append(link)
+        }
+        if let snippet = addText(
+            "swift test --package-path Packages/AnShotUI --no-parallel",
+            sourceAppName: "Terminal",
+            tags: ["开发"]
+        ) {
+            seeded.append(snippet)
+        }
+        if let color = addText(
+            "#007AFF",
+            sourceAppName: "取色器",
+            tags: ["设计"]
+        ) {
+            seeded.append(color)
+        }
+        return seeded
+    }
+
     /// 插入 / 去重置顶一条条目。
     ///
     /// 相同内容（按规范化 `contentSignature` / 图片 SHA-256 内容哈希）不会产生第二条：

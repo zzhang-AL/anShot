@@ -731,6 +731,7 @@ private final class SettingsViewController: NSViewController {
     /// 多端加密同步偏好与页面控件引用（按模式动态切换专属引导，互不干扰）。
     private let shelfSyncPreferences = ShelfSyncPreferences()
     private var detectedLANInterfaces: [ShelfLANInterface] = []
+    private var detectedGlobalIPv6Interfaces: [ShelfLANInterface] = []
     private var detectedTailscaleInterfaces: [ShelfLANInterface] = []
     private var isSyncAdvancedExpanded = false
     private var syncEnabledRow: SettingsToggleRow?
@@ -788,6 +789,7 @@ private final class SettingsViewController: NSViewController {
     private var syncPassphraseRow: SettingsFieldRow?
     private var syncAccessKeyRow: SettingsFieldRow?
     private var syncLANPortRow: SettingsFieldRow?
+    private var syncIPv6FallbackRow: SettingsToggleRow?
     private var syncDeviceNameRow: SettingsFieldRow?
     private var syncImagesRow: SettingsToggleRow?
     private var syncAutoCopyRow: SettingsToggleRow?
@@ -4705,6 +4707,11 @@ private final class SettingsViewController: NSViewController {
         lanPortRow.field.action = #selector(syncFieldsEdited)
         syncLANPortRow = lanPortRow
 
+        let ipv6FallbackRow = SettingsToggleRow(title: "附带公网 IPv6 跨网直连兜底（免服务器）")
+        ipv6FallbackRow.toggle.target = self
+        ipv6FallbackRow.toggle.action = #selector(syncPolicyToggled)
+        syncIPv6FallbackRow = ipv6FallbackRow
+
         let sep = NSBox()
         sep.boxType = .separator
         sep.translatesAutoresizingMaskIntoConstraints = false
@@ -4726,7 +4733,7 @@ private final class SettingsViewController: NSViewController {
         shortcutBtnBar.spacing = 8
 
         let advStack = NSStackView(views: [
-            passRow, passActions, deviceRow, lanPortRow,
+            passRow, passActions, deviceRow, lanPortRow, ipv6FallbackRow,
             sep, summaryLabel, shortcutBtnBar,
         ])
         advStack.orientation = .vertical
@@ -4739,6 +4746,7 @@ private final class SettingsViewController: NSViewController {
             passActions.widthAnchor.constraint(equalTo: advStack.widthAnchor),
             deviceRow.widthAnchor.constraint(equalTo: advStack.widthAnchor),
             lanPortRow.widthAnchor.constraint(equalTo: advStack.widthAnchor),
+            ipv6FallbackRow.widthAnchor.constraint(equalTo: advStack.widthAnchor),
             sep.widthAnchor.constraint(equalTo: advStack.widthAnchor),
             summaryLabel.widthAnchor.constraint(equalTo: advStack.widthAnchor),
         ])
@@ -4774,7 +4782,8 @@ private final class SettingsViewController: NSViewController {
     }
 
     private func reloadLANInterfacePopUp() {
-        detectedLANInterfaces = ShelfLANNetworkInspector.detectLocalIPv4Interfaces()
+        detectedLANInterfaces = ShelfLANNetworkInspector.detectSelectableLANInterfaces()
+        detectedGlobalIPv6Interfaces = detectedLANInterfaces.filter(\.isIPv6)
         detectedTailscaleInterfaces = ShelfLANNetworkInspector.detectTailscaleInterfaces()
         guard let popUp = syncLANInterfacePopUp else { return }
         popUp.removeAllItems()
@@ -4785,9 +4794,10 @@ private final class SettingsViewController: NSViewController {
         }
         popUp.isEnabled = true
         for iface in detectedLANInterfaces {
-            popUp.addItem(withTitle: "\(iface.displayName) · \(iface.ipAddress)")
+            popUp.addItem(withTitle: "\(iface.displayName) [\(iface.kind.badgeText)] · \(iface.ipAddress)")
         }
-        if let idx = detectedLANInterfaces.firstIndex(where: { $0.name == shelfSyncPreferences.lanPreferredInterface }) {
+        let pref = shelfSyncPreferences.lanPreferredInterface
+        if let idx = detectedLANInterfaces.firstIndex(where: { $0.selectionIdentifier == pref || $0.name == pref }) {
             popUp.selectItem(at: idx)
         } else {
             popUp.selectItem(at: 0)
@@ -4847,6 +4857,8 @@ private final class SettingsViewController: NSViewController {
         syncSelfHostedGuideContainer?.isHidden = !showSelfHostedContainer
         syncTailscaleConfigBox?.isHidden = (mode != .lanWithTailscale)
         syncLANPortRow?.isHidden = !mode.usesLANRelay
+        syncIPv6FallbackRow?.isHidden = (mode != .lan)
+        syncIPv6FallbackRow?.isOn = shelfSyncPreferences.enableIPv6Fallback
         updateSyncAdvancedToggleTitle()
 
         if mode.usesLANRelay {
@@ -5035,24 +5047,43 @@ private final class SettingsViewController: NSViewController {
         } else {
             syncLANHeaderLabel?.stringValue = "局域网直连 · 两步即可同步（免服务器）"
             syncLANStep1Label?.stringValue = enabled
-                ? "① 已就绪：确保手机与 Mac 连接同一个 Wi-Fi"
+                ? "① 已就绪：确保手机与 Mac 连接同一个 Wi-Fi（也可直连网页临时收发）"
                 : "① 打开上方总开关，确保手机与 Mac 连接同一个 Wi-Fi"
-            syncLANStep2Label?.stringValue = "② 手机扫码配对：Android 安装客户端，iPhone 添加「anShot 同步」快捷指令"
-            syncLANFallbackAddressLabel?.isHidden = true
+            syncLANStep2Label?.stringValue = "② 手机扫码配对：Android 客户端 / iPhone 快捷指令，或直接在浏览器临时收发"
+
+            let ipv6FallbackURL: String? = {
+                guard shelfSyncPreferences.enableIPv6Fallback else { return nil }
+                let candidate = shelfSyncPreferences.resolveGlobalIPv6ServerURL(
+                    activeLANPort: effectivePort,
+                    ipv6Interfaces: detectedGlobalIPv6Interfaces
+                )
+                return (candidate != nil && candidate != lanServerURL) ? candidate : nil
+            }()
 
             if let lanServerURL,
-               let pairURL = ShelfSyncCrypto.smartPairingURL(serverURL: lanServerURL, passphrase: shelfSyncPreferences.passphrase)
+               let pairURL = ShelfSyncCrypto.smartPairingURL(
+                   serverURL: lanServerURL,
+                   passphrase: shelfSyncPreferences.passphrase,
+                   fallbackServerURL: ipv6FallbackURL
+               )
             {
                 let appURL = ShelfSyncCrypto.appPairingURL(
                     serverURL: lanServerURL,
-                    passphrase: shelfSyncPreferences.passphrase
+                    passphrase: shelfSyncPreferences.passphrase,
+                    fallbackServerURL: ipv6FallbackURL
                 )?.absoluteString ?? pairURL.absoluteString
+                var addrLines = ["局域网地址：\(lanServerURL)/pair"]
+                if let ipv6FallbackURL {
+                    addrLines.append("公网 IPv6 兜底：\(ipv6FallbackURL)")
+                }
                 syncLANQRPreviewInfo = SyncQRPreviewInfo(
-                    title: "扫码配对 · 局域网直连",
-                    subtitle: "同一 Wi-Fi 下免服务器直连，手机扫码 1 秒完成端到端加密配对",
+                    title: ipv6FallbackURL != nil ? "扫码配对 · 局域网 + 公网 IPv6 双栈" : "扫码配对 · 局域网直连",
+                    subtitle: ipv6FallbackURL != nil
+                        ? "同 Wi-Fi 走局域网直连，5G/异地自动走公网 IPv6 免服务器直连"
+                        : "同一 Wi-Fi 下免服务器直连，手机扫码 1 秒完成端到端加密配对或网页临时收发",
                     smartURL: pairURL.absoluteString,
                     appPairingURL: appURL,
-                    addressLines: ["局域网地址：\(lanServerURL)/pair"]
+                    addressLines: addrLines
                 )
                 syncLANQRContainer?.isInteractive = enabled
                 syncLANQRImageView?.image = ShelfSyncCrypto.generateQRCodeImage(for: pairURL.absoluteString, size: 132)
@@ -5060,6 +5091,24 @@ private final class SettingsViewController: NSViewController {
                 syncLANQROverlayView?.isHidden = enabled
                 syncLANAddressLabel?.textColor = enabled ? SettingsPage.sync.badgeColor : .secondaryLabelColor
                 syncLANAddressLabel?.stringValue = enabled ? "扫码安装/配对：\(lanServerURL)/pair" : "开启后可扫码：\(lanServerURL)/pair"
+                if let ipv6FallbackURL {
+                    syncLANFallbackAddressLabel?.isHidden = false
+                    syncLANFallbackAddressLabel?.textColor = .secondaryLabelColor
+                    syncLANFallbackAddressLabel?.stringValue = "公网 IPv6 兜底：\(ipv6FallbackURL)"
+                } else if shelfSyncPreferences.enableIPv6Fallback {
+                    syncLANFallbackAddressLabel?.isHidden = false
+                    if !detectedGlobalIPv6Interfaces.isEmpty,
+                       shelfSyncPreferences.lanPreferredInterface.hasSuffix("#v6") || (lanServerURL.contains("[") && lanServerURL.contains("]"))
+                    {
+                        syncLANFallbackAddressLabel?.textColor = .secondaryLabelColor
+                        syncLANFallbackAddressLabel?.stringValue = "公网 IPv6：当前主地址已直接使用公网 IPv6"
+                    } else {
+                        syncLANFallbackAddressLabel?.textColor = .systemOrange
+                        syncLANFallbackAddressLabel?.stringValue = "公网 IPv6 兜底：当前网络未分配公网 IPv6（2000::/3）"
+                    }
+                } else {
+                    syncLANFallbackAddressLabel?.isHidden = true
+                }
                 syncLANZoomQRButton?.isEnabled = enabled
                 syncLANCopyLinkButton?.isEnabled = enabled
                 syncLANSyncNowButton?.isEnabled = enabled
@@ -5071,6 +5120,7 @@ private final class SettingsViewController: NSViewController {
                 syncLANQROverlayView?.isHidden = true
                 syncLANAddressLabel?.textColor = .secondaryLabelColor
                 syncLANAddressLabel?.stringValue = "未检测到局域网 Wi-Fi，请联网后点刷新 IP"
+                syncLANFallbackAddressLabel?.isHidden = true
                 syncLANZoomQRButton?.isEnabled = false
                 syncLANCopyLinkButton?.isEnabled = false
                 syncLANSyncNowButton?.isEnabled = false
@@ -5163,7 +5213,8 @@ private final class SettingsViewController: NSViewController {
         let endpoints = shelfSyncPreferences.resolvePairingEndpoints(
             activeLANPort: effectivePort,
             interfaces: detectedLANInterfaces,
-            tailscaleInterfaces: detectedTailscaleInterfaces
+            tailscaleInterfaces: detectedTailscaleInterfaces,
+            ipv6Interfaces: detectedGlobalIPv6Interfaces
         )
         let activeBase = endpoints?.fallbackURL ?? endpoints?.primaryURL
             ?? (mode.usesLANRelay ? "http://<Mac局域网IP>:8787" : "https://<你的服务器域名>")
@@ -5248,7 +5299,8 @@ private final class SettingsViewController: NSViewController {
         guard let popUp = syncLANInterfacePopUp else { return }
         let idx = popUp.indexOfSelectedItem
         guard detectedLANInterfaces.indices.contains(idx) else { return }
-        shelfSyncPreferences.lanPreferredInterface = detectedLANInterfaces[idx].name
+        shelfSyncPreferences.lanPreferredInterface = detectedLANInterfaces[idx].selectionIdentifier
+        shelfSyncServiceProvider?()?.syncLANPublicIPv6AccessPolicy()
         refreshSyncPageIfLoaded()
     }
 
@@ -5470,8 +5522,13 @@ private final class SettingsViewController: NSViewController {
     @objc private func copySyncPairingLink() {
         persistSyncTextFields(restartIfChanged: false)
         let activePort = shelfSyncServiceProvider?()?.activeLANPort ?? 0
+        let lanIfs = detectedLANInterfaces.isEmpty ? ShelfLANNetworkInspector.detectSelectableLANInterfaces() : detectedLANInterfaces
+        let v6Ifs = lanIfs.filter(\.isIPv6)
         guard let endpoints = shelfSyncPreferences.resolvePairingEndpoints(
-            activeLANPort: activePort > 0 ? activePort : nil
+            activeLANPort: activePort > 0 ? activePort : nil,
+            interfaces: lanIfs,
+            tailscaleInterfaces: detectedTailscaleInterfaces.isEmpty ? ShelfLANNetworkInspector.detectTailscaleInterfaces() : detectedTailscaleInterfaces,
+            ipv6Interfaces: v6Ifs
         ),
         let url = ShelfSyncCrypto.appPairingURL(
             serverURL: endpoints.primaryURL,
@@ -5491,8 +5548,13 @@ private final class SettingsViewController: NSViewController {
     @objc private func exportSignedIOSShortcut() {
         persistSyncTextFields(restartIfChanged: false)
         let activePort = shelfSyncServiceProvider?()?.activeLANPort ?? 0
+        let lanIfs = detectedLANInterfaces.isEmpty ? ShelfLANNetworkInspector.detectSelectableLANInterfaces() : detectedLANInterfaces
+        let v6Ifs = lanIfs.filter(\.isIPv6)
         guard let endpoints = shelfSyncPreferences.resolvePairingEndpoints(
-            activeLANPort: activePort > 0 ? activePort : nil
+            activeLANPort: activePort > 0 ? activePort : nil,
+            interfaces: lanIfs,
+            tailscaleInterfaces: detectedTailscaleInterfaces.isEmpty ? ShelfLANNetworkInspector.detectTailscaleInterfaces() : detectedTailscaleInterfaces,
+            ipv6Interfaces: v6Ifs
         ),
         let keys = shelfSyncPreferences.derivedKeys else {
             presentFeedback(shelfSyncPreferences.mode.usesSelfHostedServer ? "请先填写服务器地址与口令" : "未检测到可用局域网或 Tailscale 地址", style: .warning)
@@ -5534,6 +5596,8 @@ private final class SettingsViewController: NSViewController {
         if let row = syncAutoCopyRow { shelfSyncPreferences.autoCopyRemoteToPasteboard = row.isOn }
         if let row = syncPinFavRow { shelfSyncPreferences.syncPinnedAndFavorites = row.isOn }
         if let row = syncShortcutsRow { shelfSyncPreferences.allowPlaintextShortcuts = row.isOn }
+        if let row = syncIPv6FallbackRow { shelfSyncPreferences.enableIPv6Fallback = row.isOn }
+        shelfSyncServiceProvider?()?.syncLANPublicIPv6AccessPolicy()
         refreshSyncPageIfLoaded()
     }
 
