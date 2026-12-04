@@ -439,6 +439,187 @@ final class SettingsDetailSheetPanel: NSPanel {
         )
     }
 
+    /// 构造「配对二维码高清放大」同源 Sheet（大尺寸纯白静区 + 锐利整数倍像素缩放，暗黑模式同样秒扫）。
+    static func makeQRCodePreviewSheet(
+        title: String,
+        subtitle: String,
+        qrPayload: String,
+        addressLines: [String],
+        primaryButtonTitle: String = "复制配对码",
+        secondaryButtonTitle: String? = "复制网页引导链接",
+        onCopyPrimary: @escaping () -> Void,
+        onCopySecondary: (() -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) -> SettingsDetailSheetPanel {
+        let body = NSView()
+        body.translatesAutoresizingMaskIntoConstraints = false
+
+        // 纯白高对比静区卡片（深色模式下保持纯白底确保手机相机快速稳定对焦）
+        let qrCard = NSView()
+        qrCard.wantsLayer = true
+        qrCard.layer?.backgroundColor = NSColor.white.cgColor
+        qrCard.layer?.cornerRadius = 16
+        qrCard.layer?.cornerCurve = .continuous
+        qrCard.layer?.borderWidth = 1
+        qrCard.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
+        qrCard.translatesAutoresizingMaskIntoConstraints = false
+
+        let qrImageView = NSImageView()
+        qrImageView.imageScaling = .scaleProportionallyUpOrDown
+        qrImageView.image = ShelfSyncCrypto.generateQRCodeImage(for: qrPayload, size: 300)
+        qrImageView.translatesAutoresizingMaskIntoConstraints = false
+        qrCard.addSubview(qrImageView)
+
+        let infoStack = NSStackView()
+        infoStack.orientation = .vertical
+        infoStack.alignment = .centerX
+        infoStack.spacing = 4
+        infoStack.translatesAutoresizingMaskIntoConstraints = false
+
+        for (index, line) in addressLines.enumerated() where !line.isEmpty {
+            let label = NSTextField(labelWithString: line)
+            label.font = .monospacedSystemFont(ofSize: index == 0 ? 11.5 : 11, weight: index == 0 ? .medium : .regular)
+            label.textColor = index == 0 ? .labelColor : .secondaryLabelColor
+            label.lineBreakMode = .byTruncatingMiddle
+            label.alignment = .center
+            label.isSelectable = true
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            infoStack.addArrangedSubview(label)
+        }
+
+        let tipLabel = NSTextField(labelWithString: "Android 客户端 / 手机系统相机 / iPhone 均可直接扫码连接")
+        tipLabel.font = .systemFont(ofSize: 11.5)
+        tipLabel.textColor = .tertiaryLabelColor
+        tipLabel.alignment = .center
+        infoStack.addArrangedSubview(tipLabel)
+
+        let centerStack = NSStackView(views: [qrCard, infoStack])
+        centerStack.orientation = .vertical
+        centerStack.alignment = .centerX
+        centerStack.spacing = 14
+        centerStack.translatesAutoresizingMaskIntoConstraints = false
+        body.addSubview(centerStack)
+
+        NSLayoutConstraint.activate([
+            qrCard.widthAnchor.constraint(equalToConstant: 320),
+            qrCard.heightAnchor.constraint(equalToConstant: 320),
+            qrImageView.topAnchor.constraint(equalTo: qrCard.topAnchor, constant: 10),
+            qrImageView.bottomAnchor.constraint(equalTo: qrCard.bottomAnchor, constant: -10),
+            qrImageView.leadingAnchor.constraint(equalTo: qrCard.leadingAnchor, constant: 10),
+            qrImageView.trailingAnchor.constraint(equalTo: qrCard.trailingAnchor, constant: -10),
+
+            infoStack.widthAnchor.constraint(lessThanOrEqualTo: body.widthAnchor),
+            centerStack.centerXAnchor.constraint(equalTo: body.centerXAnchor),
+            centerStack.centerYAnchor.constraint(equalTo: body.centerYAnchor),
+            centerStack.widthAnchor.constraint(lessThanOrEqualTo: body.widthAnchor),
+        ])
+
+        var leftButtons: [(title: String, emphasis: SettingsPushButton.Emphasis, action: () -> Void)] = []
+        if let secondaryButtonTitle, let onCopySecondary {
+            leftButtons.append((title: secondaryButtonTitle, emphasis: .secondary, action: onCopySecondary))
+        }
+
+        return SettingsDetailSheetPanel(
+            size: NSSize(width: 460, height: 526),
+            symbolName: "qrcode",
+            title: title,
+            subtitle: subtitle,
+            bodyView: body,
+            leftFooterButtons: leftButtons,
+            rightFooterButtons: [
+                (title: "完成", emphasis: .secondary, action: onClose),
+                (title: primaryButtonTitle, emphasis: .primary, action: onCopyPrimary),
+            ],
+            onClose: onClose
+        )
+    }
+
+    /// 构造「导入其他设备配对码」同源 Sheet（支持手机端建房后反向接入 Mac）。
+    static func makeImportPairingSheet(
+        initialValue: String = "",
+        onImport: @escaping (String) -> Void,
+        onClose: @escaping () -> Void
+    ) -> SettingsDetailSheetPanel {
+        let body = NSView()
+        body.translatesAutoresizingMaskIntoConstraints = false
+
+        let hintLabel = NSTextField(wrappingLabelWithString: "粘贴手机端或其他设备复制的配对码（anshot-sync://pair?s=...）或网页引导链接（.../pair#s=...），自动写入服务器地址与端到端加密口令。")
+        hintLabel.font = .systemFont(ofSize: 12)
+        hintLabel.textColor = .secondaryLabelColor
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let inputCard = SheetDynamicSurfaceView(
+            cornerRadius: SettingsTheme.cardRadius,
+            fill: { SettingsTheme.cardBackground },
+            border: { SettingsTheme.cardBorder }
+        )
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let textView = NSTextView()
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.drawsBackground = false
+        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: 10, height: 10)
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.string = initialValue
+        scroll.documentView = textView
+        inputCard.addSubview(scroll)
+
+        body.addSubview(hintLabel)
+        body.addSubview(inputCard)
+
+        NSLayoutConstraint.activate([
+            hintLabel.topAnchor.constraint(equalTo: body.topAnchor),
+            hintLabel.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            hintLabel.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+
+            inputCard.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 10),
+            inputCard.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            inputCard.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            inputCard.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+
+            scroll.topAnchor.constraint(equalTo: inputCard.topAnchor, constant: 2),
+            scroll.leadingAnchor.constraint(equalTo: inputCard.leadingAnchor, constant: 2),
+            scroll.trailingAnchor.constraint(equalTo: inputCard.trailingAnchor, constant: -2),
+            scroll.bottomAnchor.constraint(equalTo: inputCard.bottomAnchor, constant: -2),
+        ])
+
+        return SettingsDetailSheetPanel(
+            size: NSSize(width: 500, height: 280),
+            symbolName: "qrcode.viewfinder",
+            title: "导入同步配对码",
+            subtitle: "手机端或自部署房间建好后，可一键将 Mac 加入同一剪贴板同步组",
+            bodyView: body,
+            leftFooterButtons: [
+                (title: "从剪贴板粘贴", emphasis: .secondary, action: {
+                    if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !clip.isEmpty
+                    {
+                        textView.string = clip
+                    }
+                }),
+            ],
+            rightFooterButtons: [
+                (title: "取消", emphasis: .secondary, action: onClose),
+                (title: "导入并连接", emphasis: .primary, action: {
+                    onImport(textView.string)
+                }),
+            ],
+            onClose: onClose
+        )
+    }
+
     // MARK: - 卡片行构建辅助
 
     private static func makeSectionCard(title: String, rows: [NSView]) -> NSView {
@@ -508,5 +689,122 @@ final class SettingsDetailSheetPanel: NSPanel {
         row.spacing = 10
         row.translatesAutoresizingMaskIntoConstraints = false
         return row
+    }
+}
+
+/// 可点击放大的二维码承载容器：悬停切换手型光标并展示右下角精致放大角标，点击触发高清预览。
+@MainActor
+final class SyncQRInteractiveContainerView: NSView {
+
+    var isInteractive: Bool = false {
+        didSet {
+            zoomBadge.isHidden = !isInteractive
+            toolTip = isInteractive ? "点击放大二维码" : nil
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    var onClick: (() -> Void)?
+
+    private let zoomBadge = NSView()
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet { updateZoomBadgeAppearance() }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+
+        zoomBadge.wantsLayer = true
+        zoomBadge.layer?.cornerRadius = 6
+        zoomBadge.layer?.cornerCurve = .continuous
+        zoomBadge.translatesAutoresizingMaskIntoConstraints = false
+        zoomBadge.isHidden = true
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "放大二维码")?
+            .withSymbolConfiguration(cfg)
+        iconView.contentTintColor = .white
+        zoomBadge.addSubview(iconView)
+
+        NSLayoutConstraint.activate([
+            zoomBadge.widthAnchor.constraint(equalToConstant: 22),
+            zoomBadge.heightAnchor.constraint(equalToConstant: 22),
+            iconView.centerXAnchor.constraint(equalTo: zoomBadge.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: zoomBadge.centerYAnchor),
+        ])
+        updateZoomBadgeAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("不支持从 nib 构造")
+    }
+
+    /// 将放大角标固定置顶于二维码容器右下角（在添加二维码图像与遮罩后调用）。
+    func attachZoomBadgeOnTop() {
+        if zoomBadge.superview == nil {
+            addSubview(zoomBadge)
+            NSLayoutConstraint.activate([
+                zoomBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                zoomBadge.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            ])
+        } else {
+            addSubview(zoomBadge, positioned: .above, relativeTo: nil)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isInteractive {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if isInteractive {
+            isHovered = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        let localPoint = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(localPoint) else { return }
+        onClick?()
+    }
+
+    private func updateZoomBadgeAppearance() {
+        let alpha: CGFloat = isHovered ? 0.84 : 0.62
+        zoomBadge.layer?.backgroundColor = NSColor.black.withAlphaComponent(alpha).cgColor
     }
 }

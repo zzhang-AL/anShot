@@ -339,6 +339,20 @@ final class SettingsWindowController: NSWindowController {
         contentController.isSyncSelfHostedGuideVisibleForTesting
     }
 
+    var isDetailSheetPresentedForTesting: Bool {
+        contentController.isDetailSheetPresentedForTesting
+    }
+
+    @discardableResult
+    func presentSyncQRPreviewForTesting(selfHosted: Bool) -> Bool {
+        contentController.presentSyncQRPreviewForTesting(selfHosted: selfHosted)
+    }
+
+    @discardableResult
+    func importSyncPairingStringForTesting(_ raw: String) -> Bool {
+        contentController.importSyncPairingStringForTesting(raw)
+    }
+
     func showFeedbackBubbleForTesting(
         _ message: String,
         style: SettingsFeedbackBubbleView.Style = .info
@@ -724,17 +738,28 @@ private final class SettingsViewController: NSViewController {
     private var syncStatusLabel: NSTextField?
     private var syncModeControl: NSSegmentedControl?
     private var syncModeSubtitleLabel: NSTextField?
+    private struct SyncQRPreviewInfo {
+        let title: String
+        let subtitle: String
+        let smartURL: String
+        let appPairingURL: String
+        let addressLines: [String]
+    }
+
     // 局域网 / Tailscale 专属引导区控件
     private var syncLANGuideContainer: NSStackView?
     private var syncLANHeaderLabel: NSTextField?
+    private var syncLANQRContainer: SyncQRInteractiveContainerView?
     private var syncLANQRImageView: NSImageView?
     private var syncLANQROverlayView: NSView?
+    private var syncLANQRPreviewInfo: SyncQRPreviewInfo?
     private var syncLANStep1Label: NSTextField?
     private var syncLANStep2Label: NSTextField?
     private var syncLANAddressLabel: NSTextField?
     private var syncLANFallbackAddressLabel: NSTextField?
     private var syncLANInterfaceBar: NSStackView?
     private var syncLANInterfacePopUp: NSPopUpButton?
+    private var syncLANZoomQRButton: SettingsPushButton?
     private var syncLANCopyLinkButton: SettingsPushButton?
     private var syncLANSyncNowButton: SettingsPushButton?
     private var syncTailscaleConfigBox: NSStackView?
@@ -749,10 +774,13 @@ private final class SettingsViewController: NSViewController {
     private var syncOneLineCmdLabel: NSTextField?
     private var syncServerURLRow: SettingsFieldRow?
     private var syncTestButton: SettingsPushButton?
+    private var syncSelfHostedQRContainer: SyncQRInteractiveContainerView?
     private var syncSelfHostedQRImageView: NSImageView?
     private var syncSelfHostedQROverlayView: NSView?
+    private var syncSelfHostedQRPreviewInfo: SyncQRPreviewInfo?
     private var syncSelfHostedAddressLabel: NSTextField?
     private var syncSelfHostedPrimaryLANLabel: NSTextField?
+    private var syncSelfHostedZoomQRButton: SettingsPushButton?
     private var syncSelfHostedCopyLinkButton: SettingsPushButton?
     private var syncSelfHostedSyncNowButton: SettingsPushButton?
     // 共用偏好与高级折叠区控件
@@ -4168,14 +4196,11 @@ private final class SettingsViewController: NSViewController {
     private static let syncInstallScriptURL = "https://raw.githubusercontent.com/zzhang-AL/anShot/main/sync-server/install.sh"
     private static let syncDockerImage = "ghcr.io/zzhang-al/anshot-sync-server:latest"
 
-    private func makeSyncQRContainer() -> (container: NSView, imageView: NSImageView, overlay: NSView) {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 10
-        box.layer?.masksToBounds = true
-        box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
-        box.translatesAutoresizingMaskIntoConstraints = false
+    private func makeSyncQRContainer(
+        onTap: @escaping () -> Void
+    ) -> (container: SyncQRInteractiveContainerView, imageView: NSImageView, overlay: NSView) {
+        let box = SyncQRInteractiveContainerView()
+        box.onClick = onTap
 
         let qrView = NSImageView()
         qrView.imageScaling = .scaleProportionallyUpOrDown
@@ -4197,6 +4222,7 @@ private final class SettingsViewController: NSViewController {
         badge.addSubview(badgeLabel)
         overlay.addSubview(badge)
         box.addSubview(overlay)
+        box.attachZoomBadgeOnTop()
 
         NSLayoutConstraint.activate([
             box.widthAnchor.constraint(equalToConstant: 132),
@@ -4341,7 +4367,10 @@ private final class SettingsViewController: NSViewController {
         ])
         syncTailscaleConfigBox = tsConfigBox
 
-        let (lanQRBox, lanQR, lanOverlay) = makeSyncQRContainer()
+        let (lanQRBox, lanQR, lanOverlay) = makeSyncQRContainer { [weak self] in
+            self?.presentSyncQRCodeEnlargedSheet(forSelfHosted: false)
+        }
+        syncLANQRContainer = lanQRBox
         syncLANQRImageView = lanQR
         syncLANQROverlayView = lanOverlay
 
@@ -4389,12 +4418,14 @@ private final class SettingsViewController: NSViewController {
         lanIfaceBar.spacing = 6
         syncLANInterfaceBar = lanIfaceBar
 
+        let lanZoomBtn = SettingsPushButton(title: "放大二维码", target: self, action: #selector(enlargeLANQRCodeClicked))
+        syncLANZoomQRButton = lanZoomBtn
         let lanCopyBtn = SettingsPushButton(title: "复制配对链接", target: self, action: #selector(copySyncPairingLink))
         syncLANCopyLinkButton = lanCopyBtn
         let lanSyncNowBtn = SettingsPushButton(title: "立即同步", target: self, action: #selector(triggerSyncNow))
         syncLANSyncNowButton = lanSyncNowBtn
 
-        let lanBtnRow = NSStackView(views: [lanCopyBtn, lanSyncNowBtn])
+        let lanBtnRow = NSStackView(views: [lanZoomBtn, lanCopyBtn, lanSyncNowBtn])
         lanBtnRow.orientation = .horizontal
         lanBtnRow.alignment = .centerY
         lanBtnRow.spacing = 8
@@ -4485,7 +4516,10 @@ private final class SettingsViewController: NSViewController {
         shStep3Title.textColor = .labelColor
         syncSHStep3TitleLabel = shStep3Title
 
-        let (shQRBox, shQR, shOverlay) = makeSyncQRContainer()
+        let (shQRBox, shQR, shOverlay) = makeSyncQRContainer { [weak self] in
+            self?.presentSyncQRCodeEnlargedSheet(forSelfHosted: true)
+        }
+        syncSelfHostedQRContainer = shQRBox
         syncSelfHostedQRImageView = shQR
         syncSelfHostedQROverlayView = shOverlay
 
@@ -4513,12 +4547,14 @@ private final class SettingsViewController: NSViewController {
         shAddr.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         syncSelfHostedAddressLabel = shAddr
 
+        let shZoomBtn = SettingsPushButton(title: "放大二维码", target: self, action: #selector(enlargeSelfHostedQRCodeClicked))
+        syncSelfHostedZoomQRButton = shZoomBtn
         let shCopyBtn = SettingsPushButton(title: "复制配对链接", target: self, action: #selector(copySyncPairingLink))
         syncSelfHostedCopyLinkButton = shCopyBtn
         let shSyncNowBtn = SettingsPushButton(title: "立即同步", target: self, action: #selector(triggerSyncNow))
         syncSelfHostedSyncNowButton = shSyncNowBtn
 
-        let shBtnRow = NSStackView(views: [shCopyBtn, shSyncNowBtn])
+        let shBtnRow = NSStackView(views: [shZoomBtn, shCopyBtn, shSyncNowBtn])
         shBtnRow.orientation = .horizontal
         shBtnRow.alignment = .centerY
         shBtnRow.spacing = 8
@@ -4641,11 +4677,12 @@ private final class SettingsViewController: NSViewController {
 
         let genPassBtn = SettingsPushButton(title: "更换口令", target: self, action: #selector(regenerateSyncPassphrase))
         let copyPassBtn = SettingsPushButton(title: "复制口令", target: self, action: #selector(copySyncPassphrase))
+        let importPairBtn = SettingsPushButton(title: "导入配对码", target: self, action: #selector(showImportSyncPairingSheet))
         let passNote = NSTextField(labelWithString: "仅保存在本机，端到端 AES-256-GCM 加密")
         passNote.font = .systemFont(ofSize: 11)
         passNote.textColor = .tertiaryLabelColor
         passNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let passActions = NSStackView(views: [passNote, genPassBtn, copyPassBtn])
+        let passActions = NSStackView(views: [passNote, importPairBtn, genPassBtn, copyPassBtn])
         passActions.orientation = .horizontal
         passActions.alignment = .centerY
         passActions.spacing = 8
@@ -4949,6 +4986,23 @@ private final class SettingsViewController: NSViewController {
                    fallbackServerURL: pairFallback
                )
             {
+                let appURL = ShelfSyncCrypto.appPairingURL(
+                    serverURL: pairPrimary,
+                    passphrase: shelfSyncPreferences.passphrase,
+                    fallbackServerURL: pairFallback
+                )?.absoluteString ?? pairURL.absoluteString
+                let lines = [
+                    lanServerURL.map { "优先局域网：\($0)" } ?? "主通道：\(pairPrimary)",
+                    tailscaleServerURL.map { "兜底 Tailscale：\($0)" } ?? "兜底 Tailscale：待检测",
+                ]
+                syncLANQRPreviewInfo = SyncQRPreviewInfo(
+                    title: "扫码配对 · 局域网 + Tailscale 兜底",
+                    subtitle: "同 Wi-Fi 自动走局域网，外出 5G 自动走 Tailscale 虚拟内网直连",
+                    smartURL: pairURL.absoluteString,
+                    appPairingURL: appURL,
+                    addressLines: lines
+                )
+                syncLANQRContainer?.isInteractive = enabled
                 syncLANQRImageView?.image = ShelfSyncCrypto.generateQRCodeImage(for: pairURL.absoluteString, size: 132)
                 syncLANQRImageView?.alphaValue = enabled ? 1.0 : 0.42
                 syncLANQROverlayView?.isHidden = enabled
@@ -4962,15 +5016,19 @@ private final class SettingsViewController: NSViewController {
                     syncLANFallbackAddressLabel?.textColor = .systemOrange
                     syncLANFallbackAddressLabel?.stringValue = "兜底 Tailscale：待检测（启动 Tailscale 后自动生效）"
                 }
+                syncLANZoomQRButton?.isEnabled = enabled
                 syncLANCopyLinkButton?.isEnabled = enabled
                 syncLANSyncNowButton?.isEnabled = enabled
             } else {
+                syncLANQRPreviewInfo = nil
+                syncLANQRContainer?.isInteractive = false
                 syncLANQRImageView?.image = NSImage(systemSymbolName: "wifi.exclamationmark", accessibilityDescription: "未检测到可用网络")
                 syncLANQRImageView?.alphaValue = 0.35
                 syncLANQROverlayView?.isHidden = true
                 syncLANAddressLabel?.textColor = .secondaryLabelColor
                 syncLANAddressLabel?.stringValue = "未检测到局域网或 Tailscale 地址，请联网后点刷新检测"
                 syncLANFallbackAddressLabel?.isHidden = true
+                syncLANZoomQRButton?.isEnabled = false
                 syncLANCopyLinkButton?.isEnabled = false
                 syncLANSyncNowButton?.isEnabled = false
             }
@@ -4985,19 +5043,35 @@ private final class SettingsViewController: NSViewController {
             if let lanServerURL,
                let pairURL = ShelfSyncCrypto.smartPairingURL(serverURL: lanServerURL, passphrase: shelfSyncPreferences.passphrase)
             {
+                let appURL = ShelfSyncCrypto.appPairingURL(
+                    serverURL: lanServerURL,
+                    passphrase: shelfSyncPreferences.passphrase
+                )?.absoluteString ?? pairURL.absoluteString
+                syncLANQRPreviewInfo = SyncQRPreviewInfo(
+                    title: "扫码配对 · 局域网直连",
+                    subtitle: "同一 Wi-Fi 下免服务器直连，手机扫码 1 秒完成端到端加密配对",
+                    smartURL: pairURL.absoluteString,
+                    appPairingURL: appURL,
+                    addressLines: ["局域网地址：\(lanServerURL)/pair"]
+                )
+                syncLANQRContainer?.isInteractive = enabled
                 syncLANQRImageView?.image = ShelfSyncCrypto.generateQRCodeImage(for: pairURL.absoluteString, size: 132)
                 syncLANQRImageView?.alphaValue = enabled ? 1.0 : 0.42
                 syncLANQROverlayView?.isHidden = enabled
                 syncLANAddressLabel?.textColor = enabled ? SettingsPage.sync.badgeColor : .secondaryLabelColor
                 syncLANAddressLabel?.stringValue = enabled ? "扫码安装/配对：\(lanServerURL)/pair" : "开启后可扫码：\(lanServerURL)/pair"
+                syncLANZoomQRButton?.isEnabled = enabled
                 syncLANCopyLinkButton?.isEnabled = enabled
                 syncLANSyncNowButton?.isEnabled = enabled
             } else {
+                syncLANQRPreviewInfo = nil
+                syncLANQRContainer?.isInteractive = false
                 syncLANQRImageView?.image = NSImage(systemSymbolName: "wifi.exclamationmark", accessibilityDescription: "未检测到局域网")
                 syncLANQRImageView?.alphaValue = 0.35
                 syncLANQROverlayView?.isHidden = true
                 syncLANAddressLabel?.textColor = .secondaryLabelColor
                 syncLANAddressLabel?.stringValue = "未检测到局域网 Wi-Fi，请联网后点刷新 IP"
+                syncLANZoomQRButton?.isEnabled = false
                 syncLANCopyLinkButton?.isEnabled = false
                 syncLANSyncNowButton?.isEnabled = false
             }
@@ -5030,6 +5104,29 @@ private final class SettingsViewController: NSViewController {
                 fallbackServerURL: pairFallback,
                 fallbackAccessKey: pairFallbackKey
             ) {
+                let appURL = ShelfSyncCrypto.appPairingURL(
+                    serverURL: pairPrimary,
+                    passphrase: shelfSyncPreferences.passphrase,
+                    accessKey: pairPrimaryKey,
+                    fallbackServerURL: pairFallback,
+                    fallbackAccessKey: pairFallbackKey
+                )?.absoluteString ?? pairURL.absoluteString
+                let lines = isHybridSelfHosted
+                    ? [
+                        lanServerURL.map { "优先局域网：\($0)" } ?? "优先局域网：暂未检测到 Wi-Fi",
+                        "兜底服务器：\(shServerURL)",
+                    ]
+                    : ["服务器地址：\(shServerURL)/pair"]
+                syncSelfHostedQRPreviewInfo = SyncQRPreviewInfo(
+                    title: isHybridSelfHosted ? "扫码配对 · 局域网 + 自部署兜底" : "扫码配对 · 自部署服务器",
+                    subtitle: isHybridSelfHosted
+                        ? "同 Wi-Fi 自动走局域网，外出 5G 自动切自部署服务器不断连"
+                        : "任意 Wi-Fi / 5G 网络扫码即连，支持 Android、iPhone 与多端剪贴板互通",
+                    smartURL: pairURL.absoluteString,
+                    appPairingURL: appURL,
+                    addressLines: lines
+                )
+                syncSelfHostedQRContainer?.isInteractive = enabled
                 syncSelfHostedQRImageView?.image = ShelfSyncCrypto.generateQRCodeImage(for: pairURL.absoluteString, size: 132)
                 syncSelfHostedQRImageView?.alphaValue = enabled ? 1.0 : 0.42
                 syncSelfHostedQROverlayView?.isHidden = enabled
@@ -5044,16 +5141,20 @@ private final class SettingsViewController: NSViewController {
                     syncSelfHostedAddressLabel?.textColor = enabled ? SettingsPage.sync.badgeColor : .secondaryLabelColor
                     syncSelfHostedAddressLabel?.stringValue = enabled ? "扫码安装/配对：\(shServerURL)/pair" : "开启后可扫码：\(shServerURL)/pair"
                 }
+                syncSelfHostedZoomQRButton?.isEnabled = enabled
                 syncSelfHostedCopyLinkButton?.isEnabled = enabled
                 syncSelfHostedSyncNowButton?.isEnabled = enabled
             }
         } else {
+            syncSelfHostedQRPreviewInfo = nil
+            syncSelfHostedQRContainer?.isInteractive = false
             syncSelfHostedPrimaryLANLabel?.isHidden = true
             syncSelfHostedQRImageView?.image = NSImage(systemSymbolName: "qrcode", accessibilityDescription: "填写服务器地址后生成二维码")
             syncSelfHostedQRImageView?.alphaValue = 0.35
             syncSelfHostedQROverlayView?.isHidden = true
             syncSelfHostedAddressLabel?.textColor = .secondaryLabelColor
             syncSelfHostedAddressLabel?.stringValue = "先完成第 ② 步填写服务器地址，此处自动生成二维码"
+            syncSelfHostedZoomQRButton?.isEnabled = false
             syncSelfHostedCopyLinkButton?.isEnabled = false
             syncSelfHostedSyncNowButton?.isEnabled = false
         }
@@ -5200,6 +5301,104 @@ private final class SettingsViewController: NSViewController {
 
     var isSyncSelfHostedGuideVisibleForTesting: Bool {
         syncSelfHostedGuideContainer?.isHidden == false
+    }
+
+    var isDetailSheetPresentedForTesting: Bool {
+        activeDetailSheet != nil
+    }
+
+    @discardableResult
+    func presentSyncQRPreviewForTesting(selfHosted: Bool) -> Bool {
+        presentSyncQRCodeEnlargedSheet(forSelfHosted: selfHosted)
+    }
+
+    @discardableResult
+    func importSyncPairingStringForTesting(_ raw: String) -> Bool {
+        applyImportedSyncPairing(raw)
+    }
+
+    @objc private func enlargeLANQRCodeClicked() {
+        presentSyncQRCodeEnlargedSheet(forSelfHosted: false)
+    }
+
+    @objc private func enlargeSelfHostedQRCodeClicked() {
+        presentSyncQRCodeEnlargedSheet(forSelfHosted: true)
+    }
+
+    @discardableResult
+    private func presentSyncQRCodeEnlargedSheet(forSelfHosted: Bool) -> Bool {
+        persistSyncTextFields(restartIfChanged: false)
+        guard shelfSyncPreferences.isEnabled else {
+            presentFeedback("请先开启「开启多端实时同步」后再放大扫码", style: .info)
+            return false
+        }
+        let info = forSelfHosted ? syncSelfHostedQRPreviewInfo : syncLANQRPreviewInfo
+        guard let info else {
+            presentFeedback(
+                forSelfHosted ? "请先填写服务器地址后再查看二维码" : "未检测到可用网络地址，请联网后刷新",
+                style: .warning
+            )
+            return false
+        }
+        let sheet = SettingsDetailSheetPanel.makeQRCodePreviewSheet(
+            title: info.title,
+            subtitle: info.subtitle,
+            qrPayload: info.smartURL,
+            addressLines: info.addressLines,
+            primaryButtonTitle: "复制配对码",
+            secondaryButtonTitle: "复制网页引导链接",
+            onCopyPrimary: { [weak self] in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(info.appPairingURL, forType: .string)
+                self?.presentFeedback("已复制配对码", style: .success)
+            },
+            onCopySecondary: { [weak self] in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(info.smartURL, forType: .string)
+                self?.presentFeedback("已复制网页引导链接", style: .success)
+            },
+            onClose: { [weak self] in
+                self?.dismissActiveDetailSheet()
+            }
+        )
+        presentDetailSheet(sheet)
+        return true
+    }
+
+    @objc private func showImportSyncPairingSheet() {
+        let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prefill = ShelfSyncCrypto.parsePairingString(clip) != nil ? clip : ""
+        let sheet = SettingsDetailSheetPanel.makeImportPairingSheet(
+            initialValue: prefill,
+            onImport: { [weak self] raw in
+                guard let self else { return }
+                if self.applyImportedSyncPairing(raw) {
+                    self.dismissActiveDetailSheet()
+                }
+            },
+            onClose: { [weak self] in
+                self?.dismissActiveDetailSheet()
+            }
+        )
+        presentDetailSheet(sheet)
+    }
+
+    @discardableResult
+    private func applyImportedSyncPairing(_ raw: String) -> Bool {
+        guard let cfg = ShelfSyncCrypto.parsePairingString(raw) else {
+            presentFeedback("未识别有效配对码或链接，请检查后重试", style: .warning)
+            return false
+        }
+        // 优先使用非空主地址；若来源为外部手机/自部署房间，切换至服务器直连模式即刻接入同一加密房间。
+        shelfSyncPreferences.mode = .selfHosted
+        shelfSyncPreferences.serverURL = cfg.serverURL
+        shelfSyncPreferences.serverAccessKey = cfg.accessKey
+        shelfSyncPreferences.passphrase = cfg.passphrase
+        shelfSyncPreferences.isEnabled = true
+        refreshSyncPageIfLoaded()
+        notifyShelfSyncChanged(restart: true)
+        presentFeedback("已导入配对配置并开始连接", style: .success)
+        return true
     }
 
     @objc private func syncFieldsEdited() {

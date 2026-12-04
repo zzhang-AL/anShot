@@ -199,6 +199,102 @@ public enum ShelfSyncCrypto: Sendable {
             .replacingOccurrences(of: "=", with: "")
     }
 
+    /// 从配对二维码或配对链接中解析出的同步参数（与 Android `AnShotCrypto.PairingConfig` 100% 互通）。
+    public struct ParsedPairingConfig: Equatable, Sendable {
+        public let serverURL: String
+        public let passphrase: String
+        public let accessKey: String
+        public let fallbackServerURL: String
+        public let fallbackAccessKey: String
+
+        public init(
+            serverURL: String,
+            passphrase: String,
+            accessKey: String = "",
+            fallbackServerURL: String = "",
+            fallbackAccessKey: String = ""
+        ) {
+            self.serverURL = serverURL
+            self.passphrase = passphrase
+            self.accessKey = accessKey
+            self.fallbackServerURL = fallbackServerURL
+            self.fallbackAccessKey = fallbackAccessKey
+        }
+    }
+
+    /// 解析来自其他设备（Android / macOS / Web）的配对串：
+    /// - 原生客户端协议：`anshot-sync://pair?s=<base64url(JSON)>`
+    /// - 智能引导链接：`http(s)://<host>/pair#s=<base64url(JSON)>`
+    /// - 兼容历史链接：`http(s)://<host>/m/#s=<base64url(JSON)>`
+    public static func parsePairingString(_ raw: String) -> ParsedPairingConfig? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let sParam = extractPairingParam(from: trimmed) else {
+            return nil
+        }
+        var b64 = sParam
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 {
+            b64.append("=")
+        }
+        guard let jsonData = Data(base64Encoded: b64),
+              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+        else {
+            return nil
+        }
+        let rawURL = (obj["u"] as? String) ?? ""
+        let serverURL = normalizeServerURLString(rawURL)
+        let passphrase = ((obj["p"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !serverURL.isEmpty, !passphrase.isEmpty, URL(string: serverURL) != nil else {
+            return nil
+        }
+        let accessKey = ((obj["k"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFallback = normalizeServerURLString((obj["f"] as? String) ?? "")
+        let fallbackServerURL = (!rawFallback.isEmpty && rawFallback != serverURL && URL(string: rawFallback) != nil)
+            ? rawFallback
+            : ""
+        let fallbackAccessKey = fallbackServerURL.isEmpty
+            ? ""
+            : (((obj["fk"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        return ParsedPairingConfig(
+            serverURL: serverURL,
+            passphrase: passphrase,
+            accessKey: accessKey,
+            fallbackServerURL: fallbackServerURL,
+            fallbackAccessKey: fallbackAccessKey
+        )
+    }
+
+    private static func extractPairingParam(from input: String) -> String? {
+        if let comps = URLComponents(string: input) {
+            if let value = comps.queryItems?.first(where: { $0.name == "s" })?.value, !value.isEmpty {
+                return value
+            }
+            if let fragment = comps.fragment, !fragment.isEmpty {
+                for part in fragment.split(separator: "&") {
+                    if let eq = part.firstIndex(of: "=") {
+                        let key = String(part[..<eq])
+                        let val = String(part[part.index(after: eq)...])
+                        if key == "s", !val.isEmpty {
+                            return val.removingPercentEncoding ?? val
+                        }
+                    }
+                }
+            }
+        }
+        guard let regex = try? NSRegularExpression(pattern: #"[?#&]s=([A-Za-z0-9\-_]+)"#) else {
+            return nil
+        }
+        let nsRange = NSRange(input.startIndex..<input.endIndex, in: input)
+        guard let match = regex.firstMatch(in: input, range: nsRange),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: input)
+        else {
+            return nil
+        }
+        return String(input[range])
+    }
+
     /// 规范化服务器地址（去末尾斜杠，缺协议时默认补 `http://`）。
     public static func normalizeServerURLString(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -226,7 +322,7 @@ public enum ShelfSyncCrypto: Sendable {
         let extent = output.extent.integral
         guard extent.width > 0, extent.height > 0 else { return nil }
 
-        let padding: CGFloat = 12
+        let padding: CGFloat = max(12, floor(size * 0.06))
         let drawSize = max(64, size - padding * 2)
         let scale = max(1, floor(drawSize / max(extent.width, extent.height)))
         let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))

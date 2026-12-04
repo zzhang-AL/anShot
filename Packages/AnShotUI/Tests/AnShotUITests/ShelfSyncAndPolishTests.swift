@@ -1273,4 +1273,80 @@ struct ShelfSyncAndPolishTests {
         _ = store.applyRemoteSyncedItem(toggled, copyToPasteboard: true)
         #expect(pb.string(forType: .string) == "用户当前剪贴板正文", "远端仅变更置顶/收藏不得覆盖本机系统剪贴板")
     }
+
+    @Test("macOS 配对二维码支持高清放大 Sheet、Esc 关闭，以及反向解析导入移动端配对码")
+    func macOSQRCodeZoomSheetAndPairingImport() throws {
+        _ = NSApplication.shared
+
+        // 1. 跨端配对码解析（同时兼容原生 anshot-sync://pair?s= 与网页 /pair#s=，含双通道字段）
+        let appURL = try #require(
+            ShelfSyncCrypto.appPairingURL(
+                serverURL: "https://sync.example.com/",
+                passphrase: "abcd-efgh-2345-6789-mnpq",
+                accessKey: "ak-main",
+                fallbackServerURL: "http://100.88.12.34:8787",
+                fallbackAccessKey: "ak-fb"
+            )
+        )
+        let parsedApp = try #require(ShelfSyncCrypto.parsePairingString(appURL.absoluteString))
+        #expect(parsedApp.serverURL == "https://sync.example.com")
+        #expect(parsedApp.passphrase == "abcd-efgh-2345-6789-mnpq")
+        #expect(parsedApp.accessKey == "ak-main")
+        #expect(parsedApp.fallbackServerURL == "http://100.88.12.34:8787")
+        #expect(parsedApp.fallbackAccessKey == "ak-fb")
+
+        let smartURL = try #require(
+            ShelfSyncCrypto.smartPairingURL(
+                serverURL: "http://192.168.31.66:8787",
+                passphrase: "wxyz-2345-6789-abcd-efgh"
+            )
+        )
+        let parsedSmart = try #require(ShelfSyncCrypto.parsePairingString(smartURL.absoluteString))
+        #expect(parsedSmart.serverURL == "http://192.168.31.66:8787")
+        #expect(parsedSmart.passphrase == "wxyz-2345-6789-abcd-efgh")
+        #expect(ShelfSyncCrypto.parsePairingString("not-a-valid-code") == nil)
+
+        // 2. 二维码高清放大 Sheet 与导入配对码 Sheet 均正常构造并响应 Esc 关闭
+        var qrClosed = false
+        let qrSheet = SettingsDetailSheetPanel.makeQRCodePreviewSheet(
+            title: "扫码配对 · 自部署服务器",
+            subtitle: "手机扫码 1 秒连接",
+            qrPayload: smartURL.absoluteString,
+            addressLines: ["服务器地址：http://192.168.31.66:8787/pair"],
+            onCopyPrimary: {},
+            onCopySecondary: {},
+            onClose: { qrClosed = true }
+        )
+        qrSheet.cancelOperation(nil)
+        #expect(qrClosed == true)
+
+        var importClosed = false
+        let importSheet = SettingsDetailSheetPanel.makeImportPairingSheet(
+            initialValue: appURL.absoluteString,
+            onImport: { _ in },
+            onClose: { importClosed = true }
+        )
+        importSheet.cancelOperation(nil)
+        #expect(importClosed == true)
+
+        // 3. SettingsWindowController 集成验证：未开启同步时阻止放大，导入移动端配对码后自动启用并允许弹出高清放大 Sheet
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(store: defaults)
+        let host = SyncTestShortcutHost()
+        let controller = SettingsWindowController(settings: settings, shortcutHost: host)
+        let window = try #require(controller.window)
+        defer { window.close() }
+
+        controller.showPageForDiagnostics(.sync)
+        controller.simulateSyncToggleForTesting(enabled: false)
+        #expect(controller.presentSyncQRPreviewForTesting(selfHosted: true) == false)
+
+        #expect(controller.importSyncPairingStringForTesting(appURL.absoluteString) == true)
+        #expect(controller.isSyncToggleOnForTesting == true)
+        #expect(controller.isSyncSelfHostedGuideVisibleForTesting == true)
+        #expect(controller.presentSyncQRPreviewForTesting(selfHosted: true) == true)
+        #expect(controller.isDetailSheetPresentedForTesting == true)
+    }
 }
