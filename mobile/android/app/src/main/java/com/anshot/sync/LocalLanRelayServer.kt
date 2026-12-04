@@ -87,6 +87,8 @@ internal class LocalLanRelayServer(
                         name.startsWith("ppp") ||
                         name.startsWith("dummy") ||
                         name.startsWith("v4-rmnet") ||
+                        name.startsWith("vmnet") ||
+                        name.startsWith("vnic") ||
                         name.startsWith("lo")
                     ) {
                         continue
@@ -94,7 +96,7 @@ internal class LocalLanRelayServer(
                     for (addr in Collections.list(ni.inetAddresses)) {
                         if (addr !is Inet4Address || addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
                         val ip = addr.hostAddress ?: continue
-                        if (ip.isBlank() || ip.startsWith("169.254.") || !seen.add(ip)) continue
+                        if (ip.isBlank() || ip.startsWith("169.254.") || isNonRoutableOrVirtualIp(ip) || !seen.add(ip)) continue
                         if (!isPrivateLanIp(ip)) continue
                         val priority = when {
                             name.startsWith("wlan") || name.startsWith("en") -> 0
@@ -114,6 +116,19 @@ internal class LocalLanRelayServer(
             if (port !in 1..65535) return ""
             val ip = detectLocalLanAddresses().firstOrNull()?.ipAddress ?: return ""
             return "http://$ip:$port"
+        }
+
+        private fun isNonRoutableOrVirtualIp(ip: String): Boolean {
+            val parts = ip.split('.')
+            if (parts.size != 4) return true
+            val a = parts[0].toIntOrNull() ?: return true
+            val b = parts[1].toIntOrNull() ?: return true
+            val c = parts[2].toIntOrNull() ?: return true
+            val d = parts[3].toIntOrNull() ?: return true
+            // 代理软件常见 Fake-IP 基准段 198.18.0.0/15 与 VirtualBox 默认 Host-Only 地址
+            if (a == 198 && (b == 18 || b == 19)) return true
+            if (a == 192 && b == 168 && c == 56 && d == 1) return true
+            return false
         }
 
         private fun isPrivateLanIp(ip: String): Boolean {
@@ -535,20 +550,46 @@ internal class LocalLanRelayServer(
     }
 
     private fun authorizeRoom(roomId: String, authToken: String): RoomState? {
-        if (roomId.length < 8 || authToken.length < 16) return null
-        if (primaryRoomId.isNotEmpty() && roomId == primaryRoomId && authToken != primaryAuthToken) {
-            return null
+        if (roomId.length < 8 || roomId.length > 128 || authToken.length < 16) return null
+        if (primaryRoomId.isNotEmpty() && primaryAuthToken.isNotEmpty()) {
+            // 本机主机模式已显式绑定房间时，严格仅放行该房间，杜绝局域网陌生设备自建房占用资源
+            if (roomId != primaryRoomId || !AnShotCrypto.constantTimeEquals(authToken, primaryAuthToken)) {
+                return null
+            }
+            return rooms.computeIfAbsent(primaryRoomId) { RoomState(primaryRoomId, primaryAuthToken) }
         }
-        val state = rooms.computeIfAbsent(roomId) { RoomState(roomId, authToken) }
-        return if (state.authToken == authToken) state else null
+        val existing = rooms[roomId]
+        if (existing != null) {
+            return if (AnShotCrypto.constantTimeEquals(existing.authToken, authToken)) existing else null
+        }
+        if (rooms.size >= 16) return null
+        val created = rooms.computeIfAbsent(roomId) { RoomState(roomId, authToken) }
+        return if (AnShotCrypto.constantTimeEquals(created.authToken, authToken)) created else null
+    }
+
+    private fun isValidDiscoveryNonce(nonce: String): Boolean {
+        if (nonce.length !in 8..64) return false
+        return nonce.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
     }
 
     private fun handleHealth(out: OutputStream, req: HttpRequest) {
         val qRoom = req.query["room"]?.trim().orEmpty()
+        var tokenForProof = ""
         val roomActive = when {
             qRoom.isEmpty() -> true
-            primaryRoomId.isNotEmpty() && qRoom == primaryRoomId -> true
-            else -> rooms.containsKey(qRoom)
+            primaryRoomId.isNotEmpty() && qRoom == primaryRoomId -> {
+                tokenForProof = primaryAuthToken
+                true
+            }
+            else -> {
+                val st = rooms[qRoom]
+                if (st != null) {
+                    tokenForProof = st.authToken
+                    true
+                } else {
+                    false
+                }
+            }
         }
         val json = JSONObject()
             .put("ok", true)
@@ -556,6 +597,10 @@ internal class LocalLanRelayServer(
             .put("version", "1.0.0")
             .put("roomActive", roomActive)
             .put("uptimeMs", System.currentTimeMillis() - startedAtMs)
+        val nonce = req.query["nonce"]?.trim().orEmpty()
+        if (qRoom.isNotEmpty() && tokenForProof.isNotEmpty() && isValidDiscoveryNonce(nonce)) {
+            json.put("roomProof", AnShotCrypto.computeDiscoveryProof(qRoom, tokenForProof, nonce))
+        }
         writeJson(out, 200, json)
     }
 

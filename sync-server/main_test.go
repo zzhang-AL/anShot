@@ -234,6 +234,42 @@ func TestHealthAndPWAStaticRoutes(t *testing.T) {
 	if !strings.Contains(scResp.Header.Get("Content-Disposition"), "anShot-Sync.shortcut") {
 		t.Fatalf("快捷指令响应缺少 attachment 头: %q", scResp.Header.Get("Content-Disposition"))
 	}
+
+	// 验证 /healthz 挑战-响应发现证明（不泄露给未创建房间，对已建房返回精确 HMAC-SHA256）
+	const roomID = "room_health_proof_01"
+	const authTok = "tok_health_proof_secret_123456"
+	const nonce = "a1b2c3d4e5f60708"
+	unpairedHealth, err := http.Get(ts.URL + "/healthz?room=" + roomID + "&nonce=" + nonce)
+	if err != nil {
+		t.Fatalf("请求未建房 /healthz 失败: %v", err)
+	}
+	defer unpairedHealth.Body.Close()
+	var unpairedObj map[string]any
+	_ = json.NewDecoder(unpairedHealth.Body).Decode(&unpairedObj)
+	if unpairedObj["roomActive"] != false || unpairedObj["roomProof"] != nil {
+		t.Fatalf("未创建房间不应返回 roomProof: %+v", unpairedObj)
+	}
+
+	initReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/items", nil)
+	initReq.Header.Set("X-Sync-Room", roomID)
+	initReq.Header.Set("Authorization", "Bearer "+authTok)
+	initResp, err := http.DefaultClient.Do(initReq)
+	if err != nil {
+		t.Fatalf("初始化房间失败: %v", err)
+	}
+	initResp.Body.Close()
+
+	pairedHealth, err := http.Get(ts.URL + "/healthz?room=" + roomID + "&nonce=" + nonce)
+	if err != nil {
+		t.Fatalf("请求已建房 /healthz 失败: %v", err)
+	}
+	defer pairedHealth.Body.Close()
+	var pairedObj map[string]any
+	_ = json.NewDecoder(pairedHealth.Body).Decode(&pairedObj)
+	wantProof := computeDiscoveryProof(roomID, authTok, nonce)
+	if pairedObj["roomActive"] != true || pairedObj["roomProof"] != wantProof {
+		t.Fatalf("/healthz roomProof 校验失败: got=%+v want=%s", pairedObj, wantProof)
+	}
 }
 
 func TestRoomAuthAndAccessKeyEnforcement(t *testing.T) {

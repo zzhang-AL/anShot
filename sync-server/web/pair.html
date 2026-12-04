@@ -21,6 +21,8 @@
       --green-soft: rgba(22, 163, 74, 0.11);
       --amber: #d97706;
       --amber-soft: rgba(217, 119, 6, 0.12);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.11);
       --shadow: 0 2px 14px rgba(15, 23, 42, 0.05);
       --radius: 20px;
       --safe-top: env(safe-area-inset-top, 0px);
@@ -31,7 +33,7 @@
         --bg: #0c0f14;
         --surface: #161b22;
         --surface-2: #1f2630;
-        --border: rgba(255, 255, 255, 0.08);
+        --border: rgba(255, 255, 255, 0.09);
         --text: #f3f4f6;
         --muted: #9ca3af;
         --accent: #3b82f6;
@@ -41,6 +43,8 @@
         --green-soft: rgba(34, 197, 94, 0.16);
         --amber: #f59e0b;
         --amber-soft: rgba(245, 158, 11, 0.16);
+        --red: #f87171;
+        --red-soft: rgba(248, 113, 113, 0.16);
         --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
       }
     }
@@ -53,16 +57,16 @@
       min-height: 100%;
     }
     .wrap {
-      max-width: 460px;
+      max-width: 520px;
       margin: 0 auto;
-      padding: calc(var(--safe-top) + 22px) 18px calc(var(--safe-bottom) + 30px);
+      padding: calc(var(--safe-top) + 20px) 16px calc(var(--safe-bottom) + 34px);
     }
     .header {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
     .brand {
-      display: flex; align-items: center; gap: 11px;
+      display: flex; align-items: center; gap: 11px; min-width: 0;
     }
     .logo {
       width: 42px; height: 42px; border-radius: 12px;
@@ -87,16 +91,16 @@
     .dot {
       width: 6px; height: 6px; border-radius: 50%; background: currentColor;
     }
-    .platform-tabs {
+    .mode-tabs, .platform-tabs {
       display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
       background: var(--surface-2);
-      border-radius: 12px; padding: 4px;
+      border-radius: 13px; padding: 4px;
       margin-bottom: 14px;
     }
     .tab-btn {
       border: 0; background: transparent; color: var(--muted);
       font: inherit; font-size: 13.5px; font-weight: 600;
-      padding: 7px 10px; border-radius: 9px; cursor: pointer;
+      padding: 8px 10px; border-radius: 9px; cursor: pointer;
       transition: background .15s ease, color .15s ease;
     }
     .tab-btn.active {
@@ -108,45 +112,52 @@
       border: 1px solid var(--border);
       border-radius: var(--radius);
       box-shadow: var(--shadow);
-      padding: 20px 18px;
+      padding: 18px;
       margin-bottom: 12px;
     }
+    .card-hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 10px;
+    }
     .card-title {
-      font-size: 17px; font-weight: 700; margin: 0 0 6px;
+      font-size: 16.5px; font-weight: 700; margin: 0 0 6px;
     }
+    .card-hdr .card-title { margin: 0; }
     .desc {
-      margin: 0 0 16px; font-size: 13.5px; color: var(--muted);
+      margin: 0 0 14px; font-size: 13.5px; color: var(--muted);
     }
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .badge.green { background: var(--green-soft); color: var(--green); }
+    .badge.amber { background: var(--amber-soft); color: var(--amber); }
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 7px;
       width: 100%; border: 0; border-radius: 13px;
-      padding: 13px 16px; font: inherit; font-size: 15px; font-weight: 600;
+      padding: 12px 15px; font: inherit; font-size: 14.5px; font-weight: 600;
       text-decoration: none; cursor: pointer;
       transition: transform .08s ease, opacity .15s ease, background .15s ease;
     }
     .btn:active { transform: scale(0.985); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .btn-primary { background: var(--accent); color: #fff; }
     .btn-primary:hover { background: var(--accent-hover); }
-    .btn-secondary {
-      background: var(--surface-2); color: var(--text);
-    }
-    .btn-stack {
-      display: flex; flex-direction: column; gap: 10px;
-    }
-    .step-list {
-      display: flex; flex-direction: column; gap: 12px;
-    }
+    .btn-success { background: var(--green); color: #fff; }
+    .btn-secondary { background: var(--surface-2); color: var(--text); }
+    .btn-inline { width: auto; padding: 7px 12px; font-size: 12.5px; border-radius: 9px; }
+    .btn-stack { display: flex; flex-direction: column; gap: 10px; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .step-list { display: flex; flex-direction: column; gap: 12px; }
     .step-item {
       background: var(--surface-2);
       border-radius: 14px;
       padding: 13px 14px;
     }
-    .step-label {
-      font-size: 13px; font-weight: 600; margin: 0 0 9px; color: var(--text);
-    }
-    .hint {
-      font-size: 12.5px; color: var(--muted); margin: 8px 0 0;
-    }
+    .step-label { font-size: 13px; font-weight: 600; margin: 0 0 9px; color: var(--text); }
+    .hint { font-size: 12.5px; color: var(--muted); margin: 8px 0 0; }
     .auto-card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -154,9 +165,7 @@
       padding: 16px 18px;
       margin-bottom: 12px;
     }
-    .auto-title {
-      font-size: 14.5px; font-weight: 700; margin: 0 0 10px;
-    }
+    .auto-title { font-size: 14.5px; font-weight: 700; margin: 0 0 10px; }
     .auto-list {
       margin: 0; padding: 0; list-style: none;
       display: flex; flex-direction: column; gap: 10px;
@@ -169,15 +178,10 @@
       line-height: 1.5;
     }
     .auto-list strong {
-      color: var(--text);
-      display: block;
-      margin-bottom: 2px;
-      font-size: 13.5px;
+      color: var(--text); display: block; margin-bottom: 2px; font-size: 13.5px;
     }
     details {
-      margin-top: 14px;
-      border-top: 1px solid var(--border);
-      padding-top: 12px;
+      margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px;
     }
     summary {
       cursor: pointer; font-size: 13px; color: var(--muted); font-weight: 500;
@@ -187,20 +191,100 @@
     summary::after { content: "▾"; font-size: 12px; opacity: 0.7; }
     details[open] summary::after { content: "▴"; }
     .more-actions {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
-      margin-top: 10px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px;
     }
-    .btn-sm {
-      padding: 9px 12px; font-size: 13px; border-radius: 10px;
-    }
-    .footer-switch {
-      text-align: center; margin-top: 8px;
-    }
+    .btn-sm { padding: 9px 12px; font-size: 13px; border-radius: 10px; }
+    .footer-switch { text-align: center; margin-top: 8px; }
     .link-btn {
       border: 0; background: transparent; color: var(--muted);
       font: inherit; font-size: 13px; padding: 6px 10px; cursor: pointer;
     }
     .link-btn:hover { color: var(--text); }
+    .quick-web-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(0, 122, 255, 0.18);
+      border-radius: 16px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .quick-web-banner strong { display: block; font-size: 13.5px; }
+    .quick-web-banner span { font-size: 12px; color: var(--muted); }
+
+    /* 网页临时收发工作台样式 */
+    .composer-box {
+      width: 100%; min-height: 82px;
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 13px;
+      padding: 11px 12px; font: inherit; font-size: 14px;
+      resize: vertical; outline: none;
+    }
+    .composer-box:focus { border-color: var(--accent); }
+    .drop-area {
+      border: 1.5px dashed var(--border);
+      background: var(--surface-2);
+      border-radius: 14px;
+      padding: 16px 12px;
+      text-align: center;
+      transition: border-color .15s ease, background .15s ease;
+    }
+    .drop-area.drag { border-color: var(--accent); background: var(--accent-soft); }
+    .drop-title { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
+    .drop-sub { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+    .feed-list { display: flex; flex-direction: column; gap: 9px; margin-top: 10px; }
+    .feed-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 11px 12px;
+    }
+    .feed-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11.5px; color: var(--muted); margin-bottom: 6px;
+    }
+    .feed-text {
+      margin: 0 0 8px; font-size: 13.5px; line-height: 1.5;
+      white-space: pre-wrap; word-break: break-word;
+      max-height: 180px; overflow-y: auto;
+    }
+    .feed-thumb {
+      max-width: 100%; max-height: 220px; border-radius: 10px;
+      display: block; margin-bottom: 8px; cursor: pointer;
+      background: rgba(15, 23, 42, 0.06);
+    }
+    .file-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 10px 12px;
+    }
+    .file-info { min-width: 0; flex: 1; }
+    .file-name { font-weight: 600; font-size: 13.5px; word-break: break-all; }
+    .file-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .progress-track {
+      height: 6px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.25);
+      overflow: hidden; margin-top: 8px;
+    }
+    .progress-fill {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width .12s ease;
+    }
+    .empty-state {
+      text-align: center; color: var(--muted);
+      font-size: 13px; padding: 18px 8px;
+    }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 90;
+      background: rgba(6, 10, 18, 0.86);
+      display: flex; align-items: center; justify-content: center;
+      padding: 20px;
+    }
+    .modal-img {
+      max-width: 94vw; max-height: 76vh; border-radius: 12px; display: block;
+    }
     .hidden { display: none !important; }
     .toast {
       position: fixed; left: 50%; bottom: calc(var(--safe-bottom) + 24px);
@@ -210,8 +294,7 @@
       font-size: 13.5px; font-weight: 600;
       opacity: 0; pointer-events: none;
       transition: opacity .18s ease, transform .18s ease;
-      z-index: 99;
-      white-space: nowrap;
+      z-index: 99; white-space: nowrap;
     }
     .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   </style>
@@ -223,7 +306,7 @@
         <img class="logo" src="./icon.svg" alt="anShot" width="42" height="42" />
         <div>
           <h1>anShot 同步</h1>
-          <p>剪贴板与截图跨设备同步</p>
+          <p>剪贴板、截图与文件跨设备加密互通</p>
         </div>
       </div>
       <div id="statusPill" class="status-pill">
@@ -232,87 +315,162 @@
       </div>
     </header>
 
-    <!-- 桌面预览或主动切换时显示平台选项卡 -->
-    <div id="platformTabs" class="platform-tabs hidden">
-      <button id="tabIOS" class="tab-btn active" type="button">iPhone / iPad</button>
-      <button id="tabAndroid" class="tab-btn" type="button">Android</button>
+    <!-- 主模式切换：客户端配对 vs 免安装网页临时收发 -->
+    <div id="mainModeTabs" class="mode-tabs hidden">
+      <button id="modePairBtn" class="tab-btn active" type="button">客户端配对</button>
+      <button id="modeWebBtn" class="tab-btn" type="button">网页临时收发</button>
     </div>
 
-    <!-- Android 专属界面 -->
-    <section id="androidSection" class="hidden">
-      <div class="card">
-        <h2 class="card-title">连接 Android 手机</h2>
-        <p class="desc">安装并配对后，一端复制文字或截图，另一端可直接粘贴。</p>
-
-        <div class="btn-stack">
-          <a id="androidPairBtn" class="btn btn-primary" href="#">打开 App 完成配对</a>
-          <a id="androidApkLink" class="btn btn-secondary" href="https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk" target="_blank" rel="noopener">
-            下载 Android 客户端
-          </a>
+    <!-- ===================== 视图一：客户端配对引导 ===================== -->
+    <div id="pairingView">
+      <div id="quickWebBanner" class="quick-web-banner hidden">
+        <div>
+          <strong>临时设备不想装 App？</strong>
+          <span>直接在此网页收发加密文本、截图与局域网大文件</span>
         </div>
-        <p class="hint">首次使用请先下载安装，装好后回到此页点「打开 App 完成配对」即可。</p>
-
-        <details>
-          <summary>更多选项</summary>
-          <div class="more-actions">
-            <button id="copySchemeBtn" class="btn btn-secondary btn-sm" type="button">复制配对码</button>
-            <a id="androidReleaseLink" class="btn btn-secondary btn-sm" href="https://github.com/zzhang-AL/anShot/releases" target="_blank" rel="noopener">前往下载页</a>
-          </div>
-        </details>
+        <button id="openWebQuickBtn" class="btn btn-primary btn-inline" type="button">立即使用</button>
       </div>
-    </section>
 
-    <!-- iPhone / iPad 专属界面 -->
-    <section id="iosSection" class="hidden">
-      <div class="card">
-        <h2 class="card-title">连接 iPhone</h2>
-        <p class="desc">只需添加 1 个快捷指令，自动判断方向：其他设备刚复制或截图就拉到本机，本机刚复制就自动发出；相册点「共享」也能直传。</p>
+      <!-- 桌面预览或主动切换时显示平台选项卡 -->
+      <div id="platformTabs" class="platform-tabs hidden">
+        <button id="tabIOS" class="tab-btn active" type="button">iPhone / iPad</button>
+        <button id="tabAndroid" class="tab-btn" type="button">Android</button>
+      </div>
 
-        <!-- 局域网直连：页面打开时已在后台预热好签名，点击直跳 iPhone 快捷指令 App 添加，无需手动下载打开 -->
-        <div id="iosDynamicBlock" class="hidden">
-          <a id="installDynamicShortcutBtn" class="btn btn-primary" href="#">
-            正在准备快捷指令…
-          </a>
-          <p id="dynamicShortcutHint" class="hint">点击后直接跳转「快捷指令」App，点「添加快捷指令」即可使用。</p>
-          <div style="text-align:center;margin-top:6px">
-            <a id="dynamicFallbackLink" class="link-btn hidden" href="#">无法跳转？下载文件导入</a>
+      <!-- Android 专属界面 -->
+      <section id="androidSection" class="hidden">
+        <div class="card">
+          <h2 class="card-title">连接 Android 手机</h2>
+          <p class="desc">安装并配对后，一端复制文字或截图，另一端可直接粘贴。</p>
+
+          <div class="btn-stack">
+            <a id="androidPairBtn" class="btn btn-primary" href="#">打开 App 完成配对</a>
+            <a id="androidApkLink" class="btn btn-secondary" href="https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk" target="_blank" rel="noopener">
+              下载 Android 客户端
+            </a>
           </div>
+          <p class="hint">首次使用请先下载安装，装好后回到此页点「打开 App 完成配对」即可。</p>
+
+          <details>
+            <summary>更多选项</summary>
+            <div class="more-actions">
+              <button id="copySchemeBtn" class="btn btn-secondary btn-sm" type="button">复制配对码</button>
+              <a id="androidReleaseLink" class="btn btn-secondary btn-sm" href="https://github.com/zzhang-AL/anShot/releases" target="_blank" rel="noopener">前往下载页</a>
+            </div>
+          </details>
         </div>
+      </section>
 
-        <!-- 自部署服务器：复制一次配置 + 直跳快捷指令导入 -->
-        <div id="iosStaticBlock" class="step-list">
-          <div class="step-item">
-            <div class="step-label">① 复制配对配置</div>
-            <button id="copyShortcutConfigBtn" class="btn btn-primary" type="button">复制配对配置</button>
+      <!-- iPhone / iPad 专属界面 -->
+      <section id="iosSection" class="hidden">
+        <div class="card">
+          <h2 class="card-title">连接 iPhone</h2>
+          <p class="desc">只需添加 1 个快捷指令，自动判断方向：其他设备刚复制或截图就拉到本机，本机刚复制就自动发出；相册点「共享」也能直传。</p>
+
+          <!-- 局域网直连：页面打开时已在后台预热好签名，点击直跳 iPhone 快捷指令 App 添加，无需手动下载打开 -->
+          <div id="iosDynamicBlock" class="hidden">
+            <a id="installDynamicShortcutBtn" class="btn btn-primary" href="#">
+              正在准备快捷指令…
+            </a>
+            <p id="dynamicShortcutHint" class="hint">点击后直接跳转「快捷指令」App，点「添加快捷指令」即可使用。</p>
+            <div style="text-align:center;margin-top:6px">
+              <a id="dynamicFallbackLink" class="link-btn hidden" href="#">无法跳转？下载文件导入</a>
+            </div>
           </div>
-          <div class="step-item">
-            <div class="step-label">② 添加快捷指令（首次添加时粘贴上方配置）</div>
-            <a id="installStaticShortcutBtn" class="btn btn-secondary" href="./shortcuts/anShot-Sync.shortcut">添加到「快捷指令」</a>
-            <div style="text-align:center;margin-top:4px">
-              <a class="link-btn" href="./shortcuts/anShot-Sync.shortcut">无法跳转？下载文件导入</a>
+
+          <!-- 自部署服务器：复制一次配置 + 直跳快捷指令导入 -->
+          <div id="iosStaticBlock" class="step-list">
+            <div class="step-item">
+              <div class="step-label">① 复制配对配置</div>
+              <button id="copyShortcutConfigBtn" class="btn btn-primary" type="button">复制配对配置</button>
+            </div>
+            <div class="step-item">
+              <div class="step-label">② 添加快捷指令（首次添加时粘贴上方配置）</div>
+              <a id="installStaticShortcutBtn" class="btn btn-secondary" href="./shortcuts/anShot-Sync.shortcut">添加到「快捷指令」</a>
+              <div style="text-align:center;margin-top:4px">
+                <a class="link-btn" href="./shortcuts/anShot-Sync.shortcut">无法跳转？下载文件导入</a>
+              </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <!-- 告别手动点击：自动同步引导 -->
-      <div class="auto-card">
-        <h3 class="auto-title">不想每次手动点？设为自动同步</h3>
-        <ul class="auto-list">
-          <li>
-            <strong>推荐：切换常用 App 时自动同步</strong>
-            打开 iPhone「快捷指令 → 自动化 → + → App」，勾选微信、备忘录、浏览器等，选「打开时」与「关闭时」→「立即运行」→ 选「anShot 同步」。切进切出自动双向同步，免手动点按。
-          </li>
-          <li>
-            <strong>顺手触发：轻点背面 / 操作按钮</strong>
-            在「设置 → 辅助功能 → 触控 → 轻点背面」绑定「anShot 同步」，任意界面拍两下背面即可完成双向同步。
-          </li>
-        </ul>
-      </div>
-    </section>
+        <!-- 告别手动点击：自动同步引导 -->
+        <div class="auto-card">
+          <h3 class="auto-title">不想每次手动点？设为自动同步</h3>
+          <ul class="auto-list">
+            <li>
+              <strong>推荐：切换常用 App 时自动同步</strong>
+              打开 iPhone「快捷指令 → 自动化 → + → App」，勾选微信、备忘录、浏览器等，选「打开时」与「关闭时」→「立即运行」→ 选「anShot 同步」。切进切出自动双向同步，免手动点按。
+            </li>
+            <li>
+              <strong>顺手触发：轻点背面 / 操作按钮</strong>
+              在「设置 → 辅助功能 → 触控 → 轻点背面」绑定「anShot 同步」，任意界面拍两下背面即可完成双向同步。
+            </li>
+          </ul>
+        </div>
+      </section>
 
-    <div id="footerSwitch" class="footer-switch hidden">
-      <button id="switchPlatformBtn" class="link-btn" type="button"></button>
+      <div id="footerSwitch" class="footer-switch hidden">
+        <button id="switchPlatformBtn" class="link-btn" type="button"></button>
+      </div>
+    </div>
+
+    <!-- ===================== 视图二：免安装 E2EE 网页临时工作台 ===================== -->
+    <div id="webWorkbenchView" class="hidden">
+      <!-- 1. 加密剪贴板与截图发送区 -->
+      <section class="card">
+        <div class="card-hdr">
+          <h2 class="card-title">实时加密剪贴板与截图</h2>
+          <div class="btn-row">
+            <span id="wsBadge" class="badge amber">未连接</span>
+            <button id="clearWebSessionBtn" class="link-btn" type="button" style="padding:2px 6px;font-size:12px" title="离开临时设备时一键清除本地会话密钥">清除会话</button>
+          </div>
+        </div>
+        <textarea id="webTextInput" class="composer-box" placeholder="输入或粘贴验证码、链接、笔记，发送后将端到端加密直达对端剪贴板…"></textarea>
+        <div class="btn-row" style="justify-content:space-between;margin-top:10px">
+          <div class="btn-row">
+            <button id="webPickImgBtn" class="btn btn-secondary btn-inline" type="button">发送图片</button>
+            <input id="webImgInput" type="file" accept="image/*" multiple class="hidden" />
+          </div>
+          <div class="btn-row">
+            <button id="webClearTextBtn" class="btn btn-secondary btn-inline" type="button">清空</button>
+            <button id="webSendTextBtn" class="btn btn-primary btn-inline" type="button">加密发送</button>
+          </div>
+        </div>
+        <div id="webFeedList" class="feed-list">
+          <div class="empty-state">暂无记录，发送文本或在对端复制截图后将实时出现在此处。</div>
+        </div>
+      </section>
+
+      <!-- 2. 局域网原件大文件直传区（仅在服务端支持 lanFileTransfer 时展示） -->
+      <section id="lanTransferCard" class="card hidden">
+        <div class="card-hdr">
+          <h2 class="card-title">局域网原件大文件直传</h2>
+          <span class="badge green">8 MB 分片续传 · 零云端</span>
+        </div>
+        <div id="fileDropArea" class="drop-area">
+          <div class="drop-title">选择相册原图、4K 视频或任意大文件直传电脑</div>
+          <div class="drop-sub">分片流式直写不爆内存 · 断网波动自动续传 · 完成后自动收录进暂存坞</div>
+          <div class="btn-row" style="justify-content:center">
+            <button id="pickMediaBtn" class="btn btn-primary btn-inline" type="button">照片与视频</button>
+            <button id="pickAnyFileBtn" class="btn btn-success btn-inline" type="button">浏览任意文件</button>
+          </div>
+          <input id="lanMediaInput" type="file" multiple accept="image/*,video/*" class="hidden" />
+          <input id="lanAnyFileInput" type="file" multiple class="hidden" />
+        </div>
+        <div id="uploadQueueList" class="feed-list"></div>
+
+        <div class="card-hdr" style="margin-top:16px">
+          <h3 class="card-title" style="font-size:15px">电脑分享的大文件 / 录屏</h3>
+          <div class="btn-row">
+            <button id="refreshSharedFilesBtn" class="btn btn-secondary btn-inline" type="button">刷新</button>
+            <a id="downloadBundleZipBtn" class="btn btn-success btn-inline hidden" href="#" download>打包 ZIP</a>
+          </div>
+        </div>
+        <div id="sharedFilesList" class="feed-list">
+          <div class="empty-state">在 Mac 暂存坞右键任意文件、录屏或原图选择「局域网直传给手机」即可在此高速下载。</div>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -324,6 +482,17 @@
     <input type="hidden" name="token" id="scToken" />
     <input type="hidden" name="key" id="scKey" />
   </form>
+
+  <!-- 全屏图片预览弹层 -->
+  <div id="imgPreviewModal" class="modal-backdrop hidden">
+    <div style="text-align:center">
+      <img id="imgPreviewEl" class="modal-img" alt="图片预览" />
+      <div class="btn-row" style="justify-content:center;margin-top:14px">
+        <a id="imgPreviewDownloadBtn" class="btn btn-primary btn-inline" href="#" download="anshot-image.png">保存原图</a>
+        <button id="imgPreviewCloseBtn" class="btn btn-secondary btn-inline" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast"></div>
 
@@ -338,6 +507,14 @@
 
       const statusPill = document.getElementById('statusPill');
       const statusText = document.getElementById('statusText');
+      const mainModeTabs = document.getElementById('mainModeTabs');
+      const modePairBtn = document.getElementById('modePairBtn');
+      const modeWebBtn = document.getElementById('modeWebBtn');
+      const pairingView = document.getElementById('pairingView');
+      const webWorkbenchView = document.getElementById('webWorkbenchView');
+      const quickWebBanner = document.getElementById('quickWebBanner');
+      const openWebQuickBtn = document.getElementById('openWebQuickBtn');
+
       const platformTabs = document.getElementById('platformTabs');
       const tabIOS = document.getElementById('tabIOS');
       const tabAndroid = document.getElementById('tabAndroid');
@@ -355,9 +532,35 @@
       const copyShortcutConfigBtn = document.getElementById('copyShortcutConfigBtn');
       const footerSwitch = document.getElementById('footerSwitch');
       const switchPlatformBtn = document.getElementById('switchPlatformBtn');
+
+      const wsBadge = document.getElementById('wsBadge');
+      const clearWebSessionBtn = document.getElementById('clearWebSessionBtn');
+      const webTextInput = document.getElementById('webTextInput');
+      const webSendTextBtn = document.getElementById('webSendTextBtn');
+      const webClearTextBtn = document.getElementById('webClearTextBtn');
+      const webPickImgBtn = document.getElementById('webPickImgBtn');
+      const webImgInput = document.getElementById('webImgInput');
+      const webFeedList = document.getElementById('webFeedList');
+
+      const lanTransferCard = document.getElementById('lanTransferCard');
+      const fileDropArea = document.getElementById('fileDropArea');
+      const pickMediaBtn = document.getElementById('pickMediaBtn');
+      const pickAnyFileBtn = document.getElementById('pickAnyFileBtn');
+      const lanMediaInput = document.getElementById('lanMediaInput');
+      const lanAnyFileInput = document.getElementById('lanAnyFileInput');
+      const uploadQueueList = document.getElementById('uploadQueueList');
+      const sharedFilesList = document.getElementById('sharedFilesList');
+      const refreshSharedFilesBtn = document.getElementById('refreshSharedFilesBtn');
+      const downloadBundleZipBtn = document.getElementById('downloadBundleZipBtn');
+
+      const imgPreviewModal = document.getElementById('imgPreviewModal');
+      const imgPreviewEl = document.getElementById('imgPreviewEl');
+      const imgPreviewDownloadBtn = document.getElementById('imgPreviewDownloadBtn');
+      const imgPreviewCloseBtn = document.getElementById('imgPreviewCloseBtn');
       const toastEl = document.getElementById('toast');
 
       let activePlatform = isAndroid ? 'android' : 'ios';
+      let activeMainMode = 'pair'; // 'pair' | 'web'
 
       let toastTimer = null;
       function showToast(msg) {
@@ -367,6 +570,41 @@
         toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
       }
 
+      function esc(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function formatBytes(n) {
+        const b = Number(n) || 0;
+        if (b < 1024) return b + ' B';
+        if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+        if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+        return (b / 1073741824).toFixed(2) + ' GB';
+      }
+
+      function formatTime(ms) {
+        if (!ms) return '';
+        const d = new Date(ms);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        const ss = String(d.getSeconds()).padStart(2, '0');
+        return hh + ':' + mm + ':' + ss;
+      }
+
+      function detectWebDeviceName() {
+        if (/iPhone/i.test(ua)) return 'iPhone 浏览器';
+        if (/iPad/i.test(ua)) return 'iPad 浏览器';
+        if (/Android/i.test(ua)) return 'Android 浏览器';
+        if (/Macintosh/i.test(ua)) return 'Mac 浏览器';
+        if (/Windows/i.test(ua)) return 'Windows 浏览器';
+        return '临时网页端';
+      }
+
+      // 兼容局域网明文 HTTP（navigator.clipboard 不可用时自动降级 execCommand）
       async function copyText(text, successMsg) {
         try {
           if (navigator.clipboard && window.isSecureContext) {
@@ -374,19 +612,24 @@
           } else {
             const ta = document.createElement('textarea');
             ta.value = text;
+            ta.setAttribute('readonly', '');
             ta.style.position = 'fixed';
+            ta.style.top = '-9999px';
             ta.style.opacity = '0';
             document.body.appendChild(ta);
             ta.focus();
             ta.select();
+            ta.setSelectionRange(0, text.length);
             document.execCommand('copy');
             document.body.removeChild(ta);
           }
-          showToast(successMsg);
+          showToast(successMsg || '已复制到剪贴板');
         } catch (_) {
           window.prompt('请长按全选复制以下内容：', text);
         }
       }
+
+      const SESSION_STORAGE_KEY = 'anshot_pair_s';
 
       function extractRawS() {
         const hash = (location.hash || '').replace(/^#/, '');
@@ -395,8 +638,15 @@
           if (!source) continue;
           const params = new URLSearchParams(source);
           const s = params.get('s');
-          if (s) return s;
+          if (s) {
+            try { sessionStorage.setItem(SESSION_STORAGE_KEY, s); } catch (_) {}
+            return s;
+          }
         }
+        try {
+          const cached = sessionStorage.getItem(SESSION_STORAGE_KEY);
+          if (cached) return cached;
+        } catch (_) {}
         return '';
       }
 
@@ -417,12 +667,26 @@
         }
       }
 
+      function applyMainModeView() {
+        const isWeb = activeMainMode === 'web';
+        modePairBtn.classList.toggle('active', !isWeb);
+        modeWebBtn.classList.toggle('active', isWeb);
+        pairingView.classList.toggle('hidden', isWeb);
+        webWorkbenchView.classList.toggle('hidden', !isWeb);
+        if (isWeb && state.derivedKeys) {
+          ensureWebWorkbenchStarted();
+        }
+      }
+
       tabIOS.addEventListener('click', () => { activePlatform = 'ios'; applyPlatformView(); });
       tabAndroid.addEventListener('click', () => { activePlatform = 'android'; applyPlatformView(); });
       switchPlatformBtn.addEventListener('click', () => {
         activePlatform = activePlatform === 'ios' ? 'android' : 'ios';
         applyPlatformView();
       });
+      modePairBtn.addEventListener('click', () => { activeMainMode = 'pair'; applyMainModeView(); });
+      modeWebBtn.addEventListener('click', () => { activeMainMode = 'web'; applyMainModeView(); });
+      openWebQuickBtn.addEventListener('click', () => { activeMainMode = 'web'; applyMainModeView(); });
 
       const state = {
         rawS: '',
@@ -433,27 +697,25 @@
         fallbackAccessKey: '',
         roomID: '',
         authToken: '',
+        derivedKeys: null,
         schemeURL: '',
         dynamicShortcuts: false,
+        lanFileTransfer: false,
+        uploadChunkSize: 8 * 1024 * 1024,
         preparedFileURL: '',
         preparedImportURL: '',
         preparePromise: null,
         androidApkUrl: 'https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk',
         androidReleasesUrl: 'https://github.com/zzhang-AL/anShot/releases',
+        webDeviceId: 'web-' + Math.random().toString(36).slice(2, 10),
+        webDeviceName: detectWebDeviceName(),
       };
 
       function effectiveShortcutEndpoint() {
-        // iOS 快捷指令单地址请求：若存在跨网兜底地址（自部署或 Tailscale），优先写入兜底地址以兼顾 Wi-Fi 与 5G。
         if (state.fallbackURL) {
-          return {
-            url: state.fallbackURL,
-            key: state.fallbackAccessKey || '',
-          };
+          return { url: state.fallbackURL, key: state.fallbackAccessKey || '' };
         }
-        return {
-          url: state.serverURL,
-          key: state.accessKey || '',
-        };
+        return { url: state.serverURL, key: state.accessKey || '' };
       }
 
       function buildShortcutsImportURL(fileURL) {
@@ -502,6 +764,761 @@
         return state.preparePromise;
       }
 
+      // ===================== 网页临时 E2EE 实时工作台 =====================
+      const workbench = {
+        started: false,
+        ws: null,
+        pingTimer: null,
+        reconnectTimer: null,
+        reconnectAttempt: 0,
+        lastSeq: 0,
+        itemsById: new Map(),
+        blobUrls: new Map(),
+        fetchingBlobs: new Set(),
+        sharedPollTimer: null,
+        uploadQueue: [],
+        uploading: false,
+        wakeLock: null,
+      };
+
+      const SAFE_INLINE_IMAGE_MIMES = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/jpg',
+        'image/gif',
+        'image/webp',
+        'image/bmp',
+        'image/avif',
+      ]);
+
+      function revokeUnusedBlobUrl(blobId) {
+        if (!blobId || !workbench.blobUrls.has(blobId)) return;
+        for (const it of workbench.itemsById.values()) {
+          if (it.blobId === blobId) return;
+        }
+        const url = workbench.blobUrls.get(blobId);
+        workbench.blobUrls.delete(blobId);
+        try { if (url) URL.revokeObjectURL(url); } catch (_) {}
+      }
+
+      function storeBlobUrl(blobId, objUrl) {
+        if (!blobId || !objUrl) return;
+        if (workbench.blobUrls.has(blobId)) {
+          const old = workbench.blobUrls.get(blobId);
+          if (old && old !== objUrl) { try { URL.revokeObjectURL(old); } catch (_) {} }
+          workbench.blobUrls.delete(blobId);
+        }
+        workbench.blobUrls.set(blobId, objUrl);
+        // 限制页面常驻图片 ObjectURL 最多 20 张，防止移动端长驻内存增长
+        while (workbench.blobUrls.size > 20) {
+          const oldestKey = workbench.blobUrls.keys().next().value;
+          if (!oldestKey || oldestKey === blobId) break;
+          const oldUrl = workbench.blobUrls.get(oldestKey);
+          workbench.blobUrls.delete(oldestKey);
+          try { if (oldUrl) URL.revokeObjectURL(oldUrl); } catch (_) {}
+        }
+      }
+
+      function authHeaders(extra) {
+        const h = Object.assign({
+          'X-Sync-Room': state.roomID,
+          'Authorization': 'Bearer ' + state.authToken,
+          'X-Device-Id': state.webDeviceId,
+          'X-Device-Name': state.webDeviceName,
+          'X-Platform': 'web',
+        }, extra || {});
+        if (state.accessKey) h['X-Access-Key'] = state.accessKey;
+        return h;
+      }
+
+      function stopWebSocketHeartbeat() {
+        if (workbench.pingTimer) {
+          clearInterval(workbench.pingTimer);
+          workbench.pingTimer = null;
+        }
+      }
+
+      function clearWebSession() {
+        try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch (_) {}
+        workbench.started = false;
+        stopWebSocketHeartbeat();
+        clearTimeout(workbench.reconnectTimer);
+        if (workbench.sharedPollTimer) {
+          clearInterval(workbench.sharedPollTimer);
+          workbench.sharedPollTimer = null;
+        }
+        if (workbench.ws) {
+          try { workbench.ws.close(); } catch (_) {}
+          workbench.ws = null;
+        }
+        workbench.itemsById.clear();
+        workbench.blobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
+        workbench.blobUrls.clear();
+        workbench.fetchingBlobs.clear();
+        state.rawS = '';
+        state.passphrase = '';
+        state.roomID = '';
+        state.authToken = '';
+        state.derivedKeys = null;
+        state.schemeURL = '';
+        activeMainMode = 'pair';
+        render();
+        showToast('已清除当前网页会话');
+      }
+
+      function setWsBadge(text, style) {
+        wsBadge.textContent = text;
+        wsBadge.className = 'badge' + (style ? ' ' + style : '');
+      }
+
+      function ensureWebWorkbenchStarted() {
+        if (!state.derivedKeys) return;
+        if (state.lanFileTransfer) {
+          lanTransferCard.classList.remove('hidden');
+          refreshSharedFiles();
+          if (!workbench.sharedPollTimer) {
+            workbench.sharedPollTimer = setInterval(() => {
+              if (activeMainMode === 'web' && !document.hidden) refreshSharedFiles();
+            }, 4000);
+          }
+        }
+        if (workbench.started) return;
+        workbench.started = true;
+        connectWebSocket();
+      }
+
+      function connectWebSocket() {
+        if (!state.derivedKeys) return;
+        clearTimeout(workbench.reconnectTimer);
+        stopWebSocketHeartbeat();
+        if (workbench.ws) {
+          try { workbench.ws.close(); } catch (_) {}
+          workbench.ws = null;
+        }
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const qs = new URLSearchParams({
+          room: state.roomID,
+          token: state.authToken,
+          since: String(workbench.lastSeq),
+          deviceId: state.webDeviceId,
+          deviceName: state.webDeviceName,
+          platform: 'web',
+        });
+        if (state.accessKey) qs.set('accessKey', state.accessKey);
+        const wsUrl = proto + '//' + location.host + '/ws?' + qs.toString();
+        setWsBadge('正在建立加密通道…', 'amber');
+
+        let socket;
+        try {
+          socket = new WebSocket(wsUrl);
+        } catch (_) {
+          scheduleWsReconnect();
+          return;
+        }
+        workbench.ws = socket;
+
+        socket.onopen = () => {
+          workbench.reconnectAttempt = 0;
+          setWsBadge('端到端加密已连接', 'green');
+          stopWebSocketHeartbeat();
+          // 每 25 秒发送应用层心跳，防止 Go / Android 服务端 90 秒读超时主动断开
+          workbench.pingTimer = setInterval(() => {
+            if (workbench.ws === socket && socket.readyState === WebSocket.OPEN) {
+              try { socket.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (_) {}
+            }
+          }, 25000);
+        };
+
+        socket.onmessage = async (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (typeof msg.peers === 'number' && msg.peers > 0) {
+              setWsBadge('已连接 · ' + msg.peers + ' 台在线', 'green');
+            }
+            // 三端握手首帧均为 type="hello"（含历史 items），增量同步帧为 type="snapshot"
+            if ((msg.type === 'hello' || msg.type === 'snapshot') && Array.isArray(msg.items)) {
+              for (const env of msg.items) {
+                await ingestEnvelope(env);
+              }
+              if (typeof msg.seq === 'number' && msg.seq > workbench.lastSeq) {
+                workbench.lastSeq = msg.seq;
+              }
+              renderFeed();
+            } else if ((msg.type === 'event' || msg.type === 'ack') && msg.item) {
+              await ingestEnvelope(msg.item);
+              if (typeof msg.seq === 'number' && msg.seq > workbench.lastSeq) {
+                workbench.lastSeq = msg.seq;
+              }
+              renderFeed();
+            }
+          } catch (_) {}
+        };
+
+        socket.onclose = () => {
+          if (workbench.ws === socket) {
+            stopWebSocketHeartbeat();
+            workbench.ws = null;
+            setWsBadge('连接已断开，重连中…', 'amber');
+            scheduleWsReconnect();
+          }
+        };
+
+        socket.onerror = () => {
+          try { socket.close(); } catch (_) {}
+        };
+      }
+
+      function scheduleWsReconnect() {
+        if (!workbench.started) return;
+        clearTimeout(workbench.reconnectTimer);
+        const delay = Math.min(8000, 900 * Math.pow(1.6, workbench.reconnectAttempt++));
+        workbench.reconnectTimer = setTimeout(connectWebSocket, delay);
+      }
+
+      async function ingestEnvelope(env) {
+        if (!env || !env.id) return;
+        const envId = String(env.id);
+        if (typeof env.seq === 'number' && env.seq > workbench.lastSeq) {
+          workbench.lastSeq = env.seq;
+        }
+        if (env.op === 'delete') {
+          const old = workbench.itemsById.get(envId);
+          workbench.itemsById.delete(envId);
+          if (old && old.blobId) revokeUnusedBlobUrl(old.blobId);
+          return;
+        }
+        let payload = null;
+        if (env.payload) {
+          try {
+            if (env.encrypted) {
+              payload = await window.AnShotCrypto.decryptJSON(state.derivedKeys, env.payload);
+            } else {
+              payload = JSON.parse(env.payload);
+            }
+          } catch (_) {
+            return;
+          }
+        }
+        if (!payload || typeof payload !== 'object') return;
+        const blobId = typeof payload.blobId === 'string'
+          ? payload.blobId
+          : (typeof env.blobId === 'string' ? env.blobId : '');
+        const entry = {
+          id: envId,
+          seq: Number(env.seq) || 0,
+          kind: typeof payload.kind === 'string' && payload.kind ? payload.kind : (blobId ? 'image' : 'text'),
+          title: typeof payload.title === 'string' ? payload.title : '',
+          text: typeof payload.textContent === 'string' ? payload.textContent : '',
+          blobId,
+          encrypted: Boolean(env.encrypted),
+          mime: (typeof payload.imageMime === 'string' && payload.imageMime)
+            || (typeof env.contentType === 'string' && env.contentType)
+            || 'image/png',
+          sender: (typeof env.originDeviceName === 'string' && env.originDeviceName)
+            || (typeof payload.sourceAppName === 'string' && payload.sourceAppName)
+            || '其他设备',
+          createdAtMs: Number(payload.createdAtMs || env.createdAt) || Date.now(),
+        };
+        const prev = workbench.itemsById.get(entry.id);
+        workbench.itemsById.set(entry.id, entry);
+        if (prev && prev.blobId && prev.blobId !== entry.blobId) {
+          revokeUnusedBlobUrl(prev.blobId);
+        }
+        // 仅保留最近 40 条并及时释放被淘汰图片的 ObjectURL，防止移动端内存持续上涨
+        if (workbench.itemsById.size > 40) {
+          const ordered = Array.from(workbench.itemsById.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+          for (let i = 40; i < ordered.length; i++) {
+            const dropped = ordered[i];
+            workbench.itemsById.delete(dropped.id);
+            if (dropped.blobId) revokeUnusedBlobUrl(dropped.blobId);
+          }
+        }
+        if (entry.kind === 'image' && entry.blobId) {
+          ensureDecryptedBlobUrl(entry);
+        }
+      }
+
+      async function ensureDecryptedBlobUrl(entry) {
+        const key = entry.blobId;
+        if (!key || workbench.blobUrls.has(key) || workbench.fetchingBlobs.has(key)) return;
+        workbench.fetchingBlobs.add(key);
+        try {
+          const resp = await fetch('./api/v1/blobs/' + encodeURIComponent(key), {
+            headers: authHeaders(),
+            cache: 'no-store',
+          });
+          if (!resp.ok) return;
+          const rawBytes = new Uint8Array(await resp.arrayBuffer());
+          const plainBytes = entry.encrypted
+            ? await window.AnShotCrypto.decryptBytes(state.derivedKeys, rawBytes)
+            : rawBytes;
+          const blob = new Blob([plainBytes], { type: entry.mime || 'image/png' });
+          const objUrl = URL.createObjectURL(blob);
+          storeBlobUrl(key, objUrl);
+          renderFeed();
+        } catch (_) {
+        } finally {
+          workbench.fetchingBlobs.delete(key);
+        }
+      }
+
+      function renderFeed() {
+        const list = Array.from(workbench.itemsById.values())
+          .sort((a, b) => (b.createdAtMs - a.createdAtMs) || (b.seq - a.seq));
+        if (!list.length) {
+          webFeedList.innerHTML = '<div class="empty-state">暂无记录，发送文本或在对端复制截图后将实时出现在此处。</div>';
+          return;
+        }
+        const html = list.map((item) => {
+          const meta = '<div class="feed-meta"><span>' + esc(item.sender) + '</span><span>' + esc(formatTime(item.createdAtMs)) + '</span></div>';
+          if (item.kind === 'image') {
+            const imgUrl = workbench.blobUrls.get(item.blobId) || '';
+            const body = imgUrl
+              ? '<img class="feed-thumb" src="' + esc(imgUrl) + '" data-preview-blob="' + esc(item.blobId) + '" alt="截图" />'
+              : '<div class="empty-state" style="padding:10px">正在解密图片…</div>';
+            const acts = imgUrl
+              ? '<div class="btn-row" style="justify-content:flex-end">' +
+                  '<button type="button" class="btn btn-secondary btn-inline" data-preview-blob="' + esc(item.blobId) + '">大图预览</button>' +
+                  '<a class="btn btn-primary btn-inline" href="' + esc(imgUrl) + '" download="' + esc((item.title || 'anshot-image') + '.png') + '">保存图片</a>' +
+                '</div>'
+              : '';
+            return '<div class="feed-item">' + meta + body + acts + '</div>';
+          }
+          const trimmed = (item.text || item.title || '').trim();
+          const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
+          const openBtn = isUrl
+            ? '<a class="btn btn-secondary btn-inline" target="_blank" rel="noopener" href="' + esc(trimmed) + '">打开链接</a>'
+            : '';
+          return '<div class="feed-item">' +
+            meta +
+            '<pre class="feed-text">' + esc(trimmed) + '</pre>' +
+            '<div class="btn-row" style="justify-content:flex-end">' +
+              openBtn +
+              '<button type="button" class="btn btn-primary btn-inline" data-copy-id="' + esc(item.id) + '">复制文本</button>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+        webFeedList.innerHTML = html;
+
+        webFeedList.querySelectorAll('[data-copy-id]').forEach((btn) => {
+          btn.onclick = () => {
+            const it = workbench.itemsById.get(btn.getAttribute('data-copy-id'));
+            if (it) copyText(it.text || it.title || '', '已复制到剪贴板');
+          };
+        });
+        webFeedList.querySelectorAll('[data-preview-blob]').forEach((el) => {
+          el.onclick = () => {
+            const url = workbench.blobUrls.get(el.getAttribute('data-preview-blob'));
+            if (url) openImagePreview(url, 'anshot-image.png');
+          };
+        });
+      }
+
+      async function pushEncryptedEnvelope(envelope) {
+        if (workbench.ws && workbench.ws.readyState === WebSocket.OPEN) {
+          workbench.ws.send(JSON.stringify(Object.assign({ type: 'push' }, envelope)));
+          return true;
+        }
+        const resp = await fetch('./api/v1/items', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(envelope),
+        });
+        return resp.ok;
+      }
+
+      async function sendWebText() {
+        const text = (webTextInput.value || '').trim();
+        if (!text || !state.derivedKeys) return;
+        webSendTextBtn.disabled = true;
+        try {
+          const now = Date.now();
+          const id = 'web-' + now + '-' + Math.random().toString(36).slice(2, 8);
+          const payloadObj = {
+            v: 1,
+            id,
+            kind: /^https?:\/\/\S+$/i.test(text) ? 'link' : 'text',
+            title: text.slice(0, 80),
+            textContent: text,
+            sourceAppName: state.webDeviceName,
+            createdAtMs: now,
+            lastUsedAtMs: now,
+          };
+          const encryptedPayload = await window.AnShotCrypto.encryptJSON(state.derivedKeys, payloadObj);
+          const ok = await pushEncryptedEnvelope({
+            id,
+            op: 'upsert',
+            encrypted: true,
+            payload: encryptedPayload,
+            originDeviceId: state.webDeviceId,
+            originDeviceName: state.webDeviceName,
+            platform: 'web',
+            createdAt: now,
+          });
+          if (ok) {
+            webTextInput.value = '';
+            workbench.itemsById.set(id, {
+              id,
+              seq: workbench.lastSeq + 1,
+              kind: payloadObj.kind,
+              title: payloadObj.title,
+              text,
+              blobId: '',
+              encrypted: true,
+              mime: '',
+              sender: state.webDeviceName,
+              createdAtMs: now,
+            });
+            renderFeed();
+            showToast('已端到端加密发送');
+          } else {
+            showToast('发送失败，请检查连接');
+          }
+        } catch (_) {
+          showToast('加密发送失败');
+        } finally {
+          webSendTextBtn.disabled = false;
+        }
+      }
+
+      async function sendWebImages(fileList) {
+        if (!fileList || !fileList.length || !state.derivedKeys) return;
+        for (const file of Array.from(fileList)) {
+          if (file.size > 15 * 1024 * 1024) {
+            showToast(file.name + ' 超过 15 MB，请改用下方大文件分片直传');
+            continue;
+          }
+          try {
+            const plainBytes = new Uint8Array(await file.arrayBuffer());
+            const encryptedBytes = await window.AnShotCrypto.encryptBytes(state.derivedKeys, plainBytes);
+            const blobId = 'wb-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+            const putResp = await fetch('./api/v1/blobs/' + encodeURIComponent(blobId), {
+              method: 'PUT',
+              headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+              body: encryptedBytes,
+            });
+            if (!putResp.ok) throw new Error('blob upload failed');
+
+            const now = Date.now();
+            const id = 'img-' + now + '-' + Math.random().toString(36).slice(2, 8);
+            const mime = file.type || 'image/png';
+            const payloadObj = {
+              v: 1,
+              id,
+              kind: 'image',
+              title: file.name || '网页图片',
+              sourceAppName: state.webDeviceName,
+              imageMime: mime,
+              blobId,
+              createdAtMs: now,
+              lastUsedAtMs: now,
+            };
+            const encryptedPayload = await window.AnShotCrypto.encryptJSON(state.derivedKeys, payloadObj);
+            await pushEncryptedEnvelope({
+              id,
+              op: 'upsert',
+              encrypted: true,
+              payload: encryptedPayload,
+              blobId,
+              blobSize: encryptedBytes.length,
+              contentType: mime,
+              originDeviceId: state.webDeviceId,
+              originDeviceName: state.webDeviceName,
+              platform: 'web',
+              createdAt: now,
+            });
+            const localUrl = URL.createObjectURL(file);
+            storeBlobUrl(blobId, localUrl);
+            workbench.itemsById.set(id, {
+              id,
+              seq: workbench.lastSeq + 1,
+              kind: 'image',
+              title: payloadObj.title,
+              text: '',
+              blobId,
+              encrypted: true,
+              mime,
+              sender: state.webDeviceName,
+              createdAtMs: now,
+            });
+            renderFeed();
+            showToast('图片已加密同步');
+          } catch (_) {
+            showToast('图片发送失败：' + file.name);
+          }
+        }
+      }
+
+      // ===================== 局域网原件大文件直传（8 MB 分片续传 + Range 下载） =====================
+      async function acquireWakeLock() {
+        try {
+          if (navigator.wakeLock && !workbench.wakeLock) {
+            workbench.wakeLock = await navigator.wakeLock.request('screen');
+          }
+        } catch (_) {}
+      }
+
+      function releaseWakeLock() {
+        try {
+          if (workbench.wakeLock) {
+            workbench.wakeLock.release();
+            workbench.wakeLock = null;
+          }
+        } catch (_) {}
+      }
+
+      async function refreshSharedFiles() {
+        if (!state.lanFileTransfer || !state.roomID || !state.authToken) return;
+        try {
+          const resp = await fetch('./api/v1/transfer/files', {
+            headers: authHeaders(),
+            cache: 'no-store',
+          });
+          if (!resp.ok) return;
+          const data = await resp.json();
+          if (data.chunkSize) state.uploadChunkSize = data.chunkSize;
+          renderSharedFiles(Array.isArray(data.items) ? data.items : [], String(data.bundleTicket || ''));
+        } catch (_) {}
+      }
+
+      function renderSharedFiles(items, bundleTicket) {
+        if (bundleTicket && (items.length >= 2 || (items.length === 1 && items[0].isDirectory))) {
+          downloadBundleZipBtn.href = './api/v1/transfer/bundle.zip?ticket=' + encodeURIComponent(bundleTicket);
+          downloadBundleZipBtn.classList.remove('hidden');
+        } else {
+          downloadBundleZipBtn.classList.add('hidden');
+        }
+        if (!items.length) {
+          sharedFilesList.innerHTML = '<div class="empty-state">在 Mac 暂存坞右键任意文件、录屏或原图选择「局域网直传给手机」即可在此高速下载。</div>';
+          return;
+        }
+        sharedFilesList.innerHTML = items.map((it) => {
+          const ticket = String(it.downloadTicket || '');
+          const dlUrl = ticket
+            ? ('./api/v1/transfer/download/' + encodeURIComponent(it.id) + '?ticket=' + encodeURIComponent(ticket))
+            : '#';
+          const mimeLower = String(it.mime || '').toLowerCase().split(';')[0].trim();
+          const isSafeImg = !it.isDirectory && SAFE_INLINE_IMAGE_MIMES.has(mimeLower);
+          const sub = it.isDirectory
+            ? (formatBytes(it.size) + ' · ' + (it.fileCount || 0) + ' 个文件（流式 ZIP）')
+            : formatBytes(it.size);
+          const previewBtn = (isSafeImg && ticket)
+            ? '<button type="button" class="btn btn-secondary btn-inline" data-dl-preview="' + esc(dlUrl + '&inline=1') + '" data-dl-name="' + esc(it.name) + '">预览</button>'
+            : '';
+          return '<div class="file-row">' +
+            '<div class="file-info">' +
+              '<div class="file-name">' + esc(it.name) + '</div>' +
+              '<div class="file-meta">' + esc(sub) + '</div>' +
+            '</div>' +
+            '<div class="btn-row">' +
+              previewBtn +
+              '<a class="btn btn-primary btn-inline" href="' + esc(dlUrl) + '" download>下载</a>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        sharedFilesList.querySelectorAll('[data-dl-preview]').forEach((btn) => {
+          btn.onclick = () => {
+            openImagePreview(btn.getAttribute('data-dl-preview'), btn.getAttribute('data-dl-name') || 'image.png');
+          };
+        });
+      }
+
+      function enqueueLanUploadFiles(fileList) {
+        if (!fileList || !fileList.length) return;
+        for (const file of Array.from(fileList)) {
+          const row = document.createElement('div');
+          row.className = 'feed-item';
+          row.innerHTML =
+            '<div class="feed-meta">' +
+              '<strong style="color:var(--text);word-break:break-all">' + esc(file.name) + '</strong>' +
+              '<button type="button" class="link-btn cancel-up" style="padding:2px 6px">取消</button>' +
+            '</div>' +
+            '<div class="feed-meta">' +
+              '<span class="up-stat">排队中 · ' + esc(formatBytes(file.size)) + '</span>' +
+              '<span class="up-spd"></span>' +
+            '</div>' +
+            '<div class="progress-track"><div class="progress-fill"></div></div>';
+          uploadQueueList.prepend(row);
+          const task = { file, row, cancelled: false, uploadId: '', xhr: null };
+          row.querySelector('.cancel-up').onclick = () => {
+            task.cancelled = true;
+            if (task.xhr) { try { task.xhr.abort(); } catch (_) {} }
+            if (task.uploadId) {
+              fetch('./api/v1/transfer/upload/cancel?uploadId=' + encodeURIComponent(task.uploadId), {
+                method: 'POST',
+                headers: authHeaders(),
+              }).catch(() => {});
+            }
+            row.querySelector('.up-stat').textContent = '已取消';
+            row.querySelector('.progress-fill').style.background = 'var(--red)';
+          };
+          workbench.uploadQueue.push(task);
+        }
+        if (!workbench.uploading) runLanUploadQueue();
+      }
+
+      async function runLanUploadQueue() {
+        workbench.uploading = true;
+        await acquireWakeLock();
+        while (workbench.uploadQueue.length > 0) {
+          const task = workbench.uploadQueue.shift();
+          if (!task.cancelled) await uploadFileInChunks(task);
+        }
+        releaseWakeLock();
+        workbench.uploading = false;
+      }
+
+      function putSliceXhr(task, uploadId, offset, blob, onProgress) {
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          task.xhr = xhr;
+          xhr.open('PUT', './api/v1/transfer/upload/chunk?uploadId=' + encodeURIComponent(uploadId) + '&offset=' + offset, true);
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          xhr.setRequestHeader('X-Sync-Room', state.roomID);
+          xhr.setRequestHeader('Authorization', 'Bearer ' + state.authToken);
+          if (state.accessKey) xhr.setRequestHeader('X-Access-Key', state.accessKey);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) onProgress(offset + ev.loaded);
+          };
+          xhr.onload = () => {
+            if (xhr.status === 200) resolve(true);
+            else reject(new Error('HTTP ' + xhr.status));
+          };
+          xhr.onerror = () => reject(new Error('网络波动'));
+          xhr.onabort = () => reject(new Error('已取消'));
+          xhr.send(blob);
+        });
+      }
+
+      async function uploadFileInChunks(task) {
+        const f = task.file;
+        const statEl = task.row.querySelector('.up-stat');
+        const spdEl = task.row.querySelector('.up-spd');
+        const fillEl = task.row.querySelector('.progress-fill');
+        const cancelBtn = task.row.querySelector('.cancel-up');
+        try {
+          statEl.textContent = '正在协商断点…';
+          const initResp = await fetch('./api/v1/transfer/upload/init', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ name: f.name, size: f.size, lastModified: f.lastModified || 0 }),
+          });
+          const initData = await initResp.json();
+          if (!initResp.ok || !initData.ok) {
+            throw new Error(initResp.status === 507 ? '电脑剩余磁盘空间不足' : (initData.error || ('HTTP ' + initResp.status)));
+          }
+          const uploadId = initData.uploadId;
+          task.uploadId = uploadId;
+          const chunkSize = initData.chunkSize || state.uploadChunkSize;
+          let offset = initData.offset || 0;
+          const baseBytes = offset;
+          const startedAt = performance.now();
+
+          while (offset < f.size) {
+            if (task.cancelled) return;
+            const end = Math.min(f.size, offset + chunkSize);
+            const slice = f.slice(offset, end);
+            let ok = false;
+            for (let attempt = 0; attempt < 5 && !ok && !task.cancelled; attempt++) {
+              try {
+                if (attempt > 0) {
+                  statEl.textContent = '网络波动，正在断点续传…';
+                  await new Promise((r) => setTimeout(r, 800 * attempt));
+                }
+                await putSliceXhr(task, uploadId, offset, slice, (currBytes) => {
+                  const pct = f.size > 0 ? Math.min(100, (currBytes * 100) / f.size) : 100;
+                  fillEl.style.width = pct.toFixed(1) + '%';
+                  const dt = Math.max(0.15, (performance.now() - startedAt) / 1000);
+                  const bps = Math.max(0, currBytes - baseBytes) / dt;
+                  const speedText = (bps / 1048576).toFixed(1) + ' MB/s';
+                  const remSec = bps > 1024 ? Math.ceil((f.size - currBytes) / bps) : 0;
+                  statEl.textContent = pct.toFixed(1) + '% · ' + formatBytes(currBytes) + ' / ' + formatBytes(f.size);
+                  spdEl.textContent = speedText + (remSec > 0 ? (' · 剩余 ' + remSec + 's') : '');
+                });
+                ok = true;
+              } catch (err) {
+                if (task.cancelled) return;
+                if (attempt === 4) throw err;
+              }
+            }
+            offset = end;
+          }
+
+          const finResp = await fetch('./api/v1/transfer/upload/finish?uploadId=' + encodeURIComponent(uploadId), {
+            method: 'POST',
+            headers: authHeaders(),
+          });
+          const finData = await finResp.json();
+          if (!finResp.ok || !finData.ok) throw new Error(finData.error || '完成校验失败');
+
+          fillEl.style.width = '100%';
+          cancelBtn.classList.add('hidden');
+          statEl.textContent = '✓ 已存入电脑并收录进暂存坞 · ' + formatBytes(f.size);
+          spdEl.textContent = finData.sha256 ? ('SHA ' + finData.sha256.slice(0, 8)) : '';
+        } catch (err) {
+          if (task.cancelled) return;
+          fillEl.style.background = 'var(--red)';
+          statEl.textContent = '✕ ' + (err && err.message ? err.message : '上传失败');
+        }
+      }
+
+      function openImagePreview(src, downloadName) {
+        imgPreviewEl.src = src;
+        imgPreviewDownloadBtn.href = src;
+        imgPreviewDownloadBtn.download = downloadName || 'anshot-image.png';
+        imgPreviewModal.classList.remove('hidden');
+      }
+
+      imgPreviewCloseBtn.onclick = () => {
+        imgPreviewModal.classList.add('hidden');
+        imgPreviewEl.src = '';
+      };
+      imgPreviewModal.onclick = (ev) => {
+        if (ev.target === imgPreviewModal) imgPreviewCloseBtn.click();
+      };
+
+      // ===================== 事件绑定与初始化 =====================
+      clearWebSessionBtn.addEventListener('click', clearWebSession);
+      webSendTextBtn.addEventListener('click', sendWebText);
+      webClearTextBtn.addEventListener('click', () => { webTextInput.value = ''; });
+      webTextInput.addEventListener('keydown', (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+          ev.preventDefault();
+          sendWebText();
+        }
+      });
+      webPickImgBtn.addEventListener('click', () => webImgInput.click());
+      webImgInput.addEventListener('change', () => {
+        sendWebImages(webImgInput.files);
+        webImgInput.value = '';
+      });
+
+      pickMediaBtn.addEventListener('click', () => lanMediaInput.click());
+      pickAnyFileBtn.addEventListener('click', () => lanAnyFileInput.click());
+      lanMediaInput.addEventListener('change', () => { enqueueLanUploadFiles(lanMediaInput.files); lanMediaInput.value = ''; });
+      lanAnyFileInput.addEventListener('change', () => { enqueueLanUploadFiles(lanAnyFileInput.files); lanAnyFileInput.value = ''; });
+      refreshSharedFilesBtn.addEventListener('click', () => { refreshSharedFiles(); showToast('已刷新共享列表'); });
+
+      fileDropArea.addEventListener('dragover', (ev) => { ev.preventDefault(); fileDropArea.classList.add('drag'); });
+      fileDropArea.addEventListener('dragleave', () => fileDropArea.classList.remove('drag'));
+      fileDropArea.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        fileDropArea.classList.remove('drag');
+        if (ev.dataTransfer && ev.dataTransfer.files) enqueueLanUploadFiles(ev.dataTransfer.files);
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && activeMainMode === 'web' && workbench.started && !workbench.ws) {
+          connectWebSocket();
+        }
+      });
+
+      window.addEventListener('beforeunload', () => {
+        releaseWakeLock();
+        workbench.blobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
+      });
+
       async function init() {
         applyPlatformView();
 
@@ -518,10 +1535,17 @@
             if (cfg.fk) state.fallbackAccessKey = String(cfg.fk).trim();
             if (state.passphrase) {
               const derived = await window.AnShotCrypto.deriveKeys(state.passphrase);
+              state.derivedKeys = derived;
               state.roomID = derived.roomID;
               state.authToken = derived.authToken;
             }
             state.schemeURL = 'anshot-sync://pair?s=' + encodeURIComponent(rawS);
+            // 解析完成后已持久化至 sessionStorage，从地址栏清除敏感 #s= / ?s= 片段，避免留在历史记录或截图中
+            if ((location.hash || location.search) && window.history && window.history.replaceState) {
+              try {
+                window.history.replaceState(null, '', location.pathname);
+              } catch (_) {}
+            }
           } catch (e) {
             console.warn('parse pairing payload failed', e);
           }
@@ -532,6 +1556,8 @@
           if (resp.ok) {
             const prof = await resp.json();
             state.dynamicShortcuts = Boolean(prof.dynamicShortcuts);
+            state.lanFileTransfer = Boolean(prof.lanFileTransfer);
+            if (prof.chunkSize) state.uploadChunkSize = Number(prof.chunkSize) || state.uploadChunkSize;
             if (prof.androidApkUrl) state.androidApkUrl = prof.androidApkUrl;
             if (prof.androidReleasesUrl) state.androidReleasesUrl = prof.androidReleasesUrl;
           }
@@ -557,30 +1583,35 @@
         androidApkLink.href = state.androidApkUrl;
         androidReleaseLink.href = state.androidReleasesUrl;
 
-        if (state.schemeURL && state.roomID) {
+        const ready = Boolean(state.schemeURL && state.roomID && state.derivedKeys);
+        if (ready) {
           statusPill.classList.remove('warn');
           statusText.textContent = '已就绪';
           androidPairBtn.href = state.schemeURL;
           androidPairBtn.classList.remove('hidden');
+          mainModeTabs.classList.remove('hidden');
+          quickWebBanner.classList.remove('hidden');
         } else {
           statusPill.classList.add('warn');
           statusText.textContent = '请重新扫码';
           androidPairBtn.classList.add('hidden');
+          mainModeTabs.classList.add('hidden');
+          quickWebBanner.classList.add('hidden');
         }
 
-        // 自部署静态预签名快捷指令同样走 shortcuts://import-shortcut 直接拉起快捷指令 App
         const staticAbsURL = new URL('./shortcuts/anShot-Sync.shortcut', location.href).href;
         installStaticShortcutBtn.href = isIOS ? buildShortcutsImportURL(staticAbsURL) : staticAbsURL;
 
         if (state.dynamicShortcuts && state.roomID && state.authToken) {
           iosDynamicBlock.classList.remove('hidden');
           iosStaticBlock.classList.add('hidden');
-          // 页面刚打开即后台预热短票据，确保用户点击时 0ms 直接跳进快捷指令 App
           prepareDynamicShortcut();
         } else {
           iosDynamicBlock.classList.add('hidden');
           iosStaticBlock.classList.remove('hidden');
         }
+
+        applyMainModeView();
       }
 
       copySchemeBtn.addEventListener('click', () => {
@@ -613,7 +1644,6 @@
           return;
         }
         if (state.preparedImportURL) {
-          // 已预热就绪：直接交由 <a> 原生跳转 shortcuts://import-shortcut，0 延迟秒跳快捷指令 App
           return;
         }
         ev.preventDefault();
@@ -622,7 +1652,6 @@
         if (importURL) {
           location.href = importURL;
         } else {
-          // 兜底：若预热接口失败则回退表单下载
           const sc = effectiveShortcutEndpoint();
           document.getElementById('scUrl').value = sc.url;
           document.getElementById('scRoom').value = state.roomID;

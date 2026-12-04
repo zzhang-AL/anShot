@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
@@ -285,13 +286,41 @@ func extractRoomAndToken(r *http.Request) (string, string) {
 	return room, token
 }
 
+func isValidDiscoveryNonce(nonce string) bool {
+	if len(nonce) < 8 || len(nonce) > 64 {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func computeDiscoveryProof(roomID, authToken, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(authToken))
+	mac.Write([]byte("anshot-discover:" + roomID + ":" + nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (s *SyncServer) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":       true,
 		"service":  "anshot-sync-server",
 		"version":  "1.0.0",
 		"uptimeMs": time.Since(s.startedAt).Milliseconds(),
-	})
+	}
+	if queryRoom := strings.TrimSpace(r.URL.Query().Get("room")); queryRoom != "" {
+		tok, exists := s.store.LookupRoomAuthToken(queryRoom)
+		active := exists || s.hub.PeerCount(queryRoom) > 0
+		resp["roomActive"] = active
+		if nonce := strings.TrimSpace(r.URL.Query().Get("nonce")); exists && isValidDiscoveryNonce(nonce) {
+			resp["roomProof"] = computeDiscoveryProof(queryRoom, tok, nonce)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {

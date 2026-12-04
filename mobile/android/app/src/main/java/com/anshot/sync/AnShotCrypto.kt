@@ -1,9 +1,12 @@
 package com.anshot.sync
 
 import org.json.JSONObject
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
@@ -260,17 +263,23 @@ object AnShotCrypto {
     }
 
     private fun isLoopbackUrl(url: String): Boolean {
-        val host = runCatching { URI(normalizeServerUrl(url)).host?.lowercase() }.getOrNull() ?: return false
+        val rawHost = runCatching { URI(normalizeServerUrl(url)).host?.lowercase() }.getOrNull() ?: return false
+        val host = rawHost.removePrefix("[").removeSuffix("]")
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
     private fun isPrivateLanOrLoopback(url: String): Boolean {
-        val host = runCatching { URI(normalizeServerUrl(url)).host?.lowercase() }.getOrNull() ?: return false
+        val rawHost = runCatching { URI(normalizeServerUrl(url)).host?.lowercase() }.getOrNull() ?: return false
+        val host = rawHost.removePrefix("[").removeSuffix("]").substringBefore('%')
         if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host.endsWith(".local")) return true
         if (host.startsWith("192.168.") || host.startsWith("10.")) return true
         if (host.startsWith("172.")) {
             val second = host.split('.').getOrNull(1)?.toIntOrNull() ?: return false
             return second in 16..31
+        }
+        // IPv6 链路本地 fe80::/10 与 ULA fc00::/7 归为内网；2000::/3 全球单播归为公网跨网地址
+        if (host.contains(':')) {
+            return host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")
         }
         return false
     }
@@ -349,10 +358,50 @@ object AnShotCrypto {
         }
     }
 
+    /**
+     * 计算局域网 `/healthz` 无泄露发现挑战证明：`HMAC-SHA256(authToken, "anshot-discover:<roomID>:<nonce>")`。
+     */
+    fun computeDiscoveryProof(roomID: String, authToken: String, nonce: String): String {
+        val msg = "anshot-discover:$roomID:$nonce".toByteArray(StandardCharsets.UTF_8)
+        val mac = hmacSha256(authToken.toByteArray(StandardCharsets.UTF_8), msg)
+        return toHex(mac)
+    }
+
+    /** 常量时间字符串比对，防时序侧信道。 */
+    fun constantTimeEquals(a: String, b: String): Boolean {
+        val ab = a.toByteArray(StandardCharsets.UTF_8)
+        val bb = b.toByteArray(StandardCharsets.UTF_8)
+        return MessageDigest.isEqual(ab, bb)
+    }
+
+    /** 严格校验不带方括号和端口的裸 IPv6 地址字面量（纯本地语法校验，绝不触发网络 DNS 解析）。 */
+    fun isValidBareIPv6Literal(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.length !in 2..64) return false
+        if (trimmed.contains('[') || trimmed.contains(']') || trimmed.contains('/') || trimmed.contains(' ')) {
+            return false
+        }
+        val noScope = trimmed.substringBefore('%')
+        if (noScope.count { it == ':' } < 2 || noScope.contains(":::")) return false
+        if (!BARE_IPV6_PATTERN.matches(noScope)) return false
+        return runCatching { InetAddress.getByName(noScope) is Inet6Address }.getOrDefault(false)
+    }
+
+    private val BARE_IPV6_PATTERN = Regex("""^[0-9a-fA-F:]+(\.[0-9]{1,3}){0,3}$""")
+
     fun normalizeServerUrl(raw: String): String {
         var s = raw.trim()
         if (s.isEmpty()) return ""
-        if (!s.contains("://")) s = "http://$s"
+        while (s.endsWith("/")) s = s.dropLast(1)
+        if (s.isEmpty()) return ""
+        if (!s.contains("://")) {
+            s = if (isValidBareIPv6Literal(s)) {
+                val clean = s.substringBefore('%')
+                "http://[$clean]"
+            } else {
+                "http://$s"
+            }
+        }
         while (s.endsWith("/")) s = s.dropLast(1)
         return s
     }

@@ -103,6 +103,20 @@ func (s *SyncStore) loadAllRooms() error {
 	return nil
 }
 
+// LookupRoomAuthToken 仅查询已存在房间的鉴权令牌，严禁创建新房间（供 /healthz 挑战-响应发现证明使用）。
+func (s *SyncStore) LookupRoomAuthToken(roomID string) (string, bool) {
+	if !isValidSafeID(roomID) {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.rooms[roomID]
+	if !ok || rec.AuthToken == "" {
+		return "", false
+	}
+	return rec.AuthToken, true
+}
+
 // AuthorizeOrCreateRoom 校验房间鉴权令牌；首次使用该房间 ID 时绑定令牌（与客户端 HKDF 派生令牌一致）。
 func (s *SyncStore) AuthorizeOrCreateRoom(roomID, authToken string) error {
 	if !isValidSafeID(roomID) || len(authToken) < 16 {
