@@ -123,8 +123,16 @@ public enum TranslationAvailability: Equatable, Sendable {
         case .requiresNewerSystem(let required):
             return "本机翻译需要 \(required) 或更新版本；可在设置中改用云端翻译服务"
         case .unsupportedLanguagePair(let source, let target):
-            let from = source ?? "自动检测"
-            return "不支持 \(from) → \(target) 这个语言对"
+            let fromLabel: String
+            if let source, !source.isEmpty {
+                let name = TranslationLanguage.displayName(of: source)
+                fromLabel = (name == source) ? source : "\(name) (\(source))"
+            } else {
+                fromLabel = "自动检测"
+            }
+            let targetName = TranslationLanguage.displayName(of: target)
+            let toLabel = (targetName == target) ? target : "\(targetName) (\(target))"
+            return "不支持 \(fromLabel) → \(toLabel) 这个语言对"
         case .unknown:
             return "正在检查翻译可用性…"
         case .notConfigured(let provider):

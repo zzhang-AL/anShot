@@ -271,14 +271,25 @@ public enum TextRecognizer {
         }
 
         let rawLines: [OCRTextLine]
+        let barcodes: [BarcodeItem]
         if OCRTilePlanner.shouldTile(width: image.width, height: image.height) {
             rawLines = try Self.recognizeTiled(on: image, languages: chosen)
+            barcodes = detectBarcodes ? Self.detectBarcodesSync(in: image) : []
+        } else if detectBarcodes {
+            // 合并文字与条码到同一次 VNImageRequestHandler，共享图像解码与像素上传，避免双倍管线耗时。
+            let combined = try Self.performTextAndOptionalBarcodesWithFallback(
+                on: image,
+                languages: chosen,
+                includeBarcodes: true
+            )
+            rawLines = Self.convertObservations(combined.textObservations, imagePixelSize: pixelSize, offsetX: 0, offsetY: 0)
+            barcodes = combined.barcodes
         } else {
             let observations = try Self.performWithComputeFallback(on: image, languages: chosen)
             rawLines = Self.convertObservations(observations, imagePixelSize: pixelSize, offsetX: 0, offsetY: 0)
+            barcodes = []
         }
 
-        let barcodes = detectBarcodes ? Self.detectBarcodesSync(in: image) : []
         return OCRResult(
             lines: layoutLines(rawLines, imagePixelSize: pixelSize),
             imagePixelSize: pixelSize,
@@ -321,19 +332,7 @@ public enum TextRecognizer {
             }
             do {
                 try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-                let observations = request.results ?? []
-                var seen = Set<String>()
-                var items: [BarcodeItem] = []
-                for obs in observations {
-                    guard let payload = obs.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !payload.isEmpty,
-                          seen.insert(payload).inserted else {
-                        continue
-                    }
-                    let symbology = Self.readableSymbologyName(obs.symbology)
-                    items.append(BarcodeItem(payload: payload, symbology: symbology))
-                }
-                return items
+                return Self.convertBarcodeObservations(request.results ?? [])
             } catch {
                 continue
             }
@@ -440,6 +439,48 @@ public enum TextRecognizer {
             }
         }
         return request
+    }
+
+    /// 三级计算设备兜底执行管线（可选同 Handler 合并条码请求）。
+    ///
+    /// 合并请求共享同一份 `VNImageRequestHandler` 图像像素缓冲；若合并执行因个别设备条码驱动异常失败，
+    /// 会自动退回到独立文字三级兜底 + 独立条码扫描，确保绝不因条码请求拖垮文字识别。
+    private static func performTextAndOptionalBarcodesWithFallback(
+        on image: CGImage,
+        languages: [String],
+        includeBarcodes: Bool
+    ) throws -> (textObservations: [VNRecognizedTextObservation], barcodes: [BarcodeItem]) {
+        if includeBarcodes {
+            let textRequest = makeRequest(languages: languages, level: .accurate, forceCPU: false)
+            let barcodeRequest = VNDetectBarcodesRequest()
+            do {
+                try VNImageRequestHandler(cgImage: image, options: [:]).perform([textRequest, barcodeRequest])
+                return (
+                    textRequest.results ?? [],
+                    Self.convertBarcodeObservations(barcodeRequest.results ?? [])
+                )
+            } catch {
+                // 合并调用异常时无缝回退到独立文字三级兜底 + 独立条码扫描。
+            }
+        }
+        let textObservations = try performWithComputeFallback(on: image, languages: languages)
+        let barcodes = includeBarcodes ? detectBarcodesSync(in: image) : []
+        return (textObservations, barcodes)
+    }
+
+    private static func convertBarcodeObservations(_ observations: [VNBarcodeObservation]) -> [BarcodeItem] {
+        var seen = Set<String>()
+        var items: [BarcodeItem] = []
+        for obs in observations {
+            guard let payload = obs.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !payload.isEmpty,
+                  seen.insert(payload).inserted else {
+                continue
+            }
+            let symbology = Self.readableSymbologyName(obs.symbology)
+            items.append(BarcodeItem(payload: payload, symbology: symbology))
+        }
+        return items
     }
 
     /// 三级计算设备兜底执行管线：默认硬件加速(.accurate) → CPU(.accurate) → CPU(.fast)。

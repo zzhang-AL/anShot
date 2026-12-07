@@ -453,6 +453,49 @@ struct InPlaceOCRLayoutTests {
         )
     }
 
+    @Test("选区高亮片段与复制文字严格按字符边界对齐，支持容差命中与全选锚点")
+    func highlightSegmentsAndFullSelectionAnchors() throws {
+        let a = block(text: "Hello", x: 0, y: 0, width: 100, height: 24)
+        let b = block(text: "World", x: 0, y: 40, width: 100, height: 24)
+        let blocks = [a, b]
+
+        // 同块内部分选中：x=40 → 偏移 2 → "llo"（比例 0.4...1.0）
+        let segments = InPlaceOCRLayoutEngine.selectionHighlightSegments(
+            from: PixelPoint(x: 40, y: 12),
+            to: PixelPoint(x: 100, y: 12),
+            in: blocks,
+            preferTranslation: false
+        )
+        #expect(segments.count == 1)
+        #expect(segments[0].blockIndex == 0)
+        #expect(abs(segments[0].startFraction - 0.4) < 0.001)
+        #expect(abs(segments[0].endFraction - 1.0) < 0.001)
+
+        // 容差命中：框外 4px 仍命中第一块，超过 6px 返回 nil
+        #expect(InPlaceOCRLayoutEngine.hitTest(pixelPoint: PixelPoint(x: 50, y: 28), in: blocks, tolerance: 6) == 0)
+        #expect(InPlaceOCRLayoutEngine.hitTest(pixelPoint: PixelPoint(x: 50, y: 32), in: blocks, tolerance: 4) == nil)
+
+        // 双击单块与全选锚点
+        let single = try #require(InPlaceOCRLayoutEngine.fullSelectionAnchors(forBlockAt: 1, in: blocks))
+        #expect(
+            InPlaceOCRLayoutEngine.selectedText(
+                from: single.start,
+                to: single.end,
+                in: blocks,
+                preferTranslation: false
+            ) == "World"
+        )
+        let all = try #require(InPlaceOCRLayoutEngine.fullSelectionAnchors(in: blocks))
+        #expect(
+            InPlaceOCRLayoutEngine.selectedText(
+                from: all.start,
+                to: all.end,
+                in: blocks,
+                preferTranslation: false
+            ) == "Hello\nWorld"
+        )
+    }
+
     // MARK: - 颜色与持久化
 
     @Test("WCAG 相对亮度与对比度符合标准极值")

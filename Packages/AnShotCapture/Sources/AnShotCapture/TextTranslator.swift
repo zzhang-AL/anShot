@@ -63,10 +63,7 @@ public enum TextTranslator {
               !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .available
         }
-        let status = await LanguageAvailability().status(
-            from: Locale.Language(identifier: source),
-            to: Locale.Language(identifier: target)
-        )
+        let status = await AppleTranslationAvailabilityCache.status(from: source, to: target)
         switch status {
         case .installed:
             return .available
@@ -77,8 +74,6 @@ public enum TextTranslator {
             // 让用户对着一个点了没反应的按钮发呆。
             return .languagePackNotInstalled(source: source, target: target)
         case .unsupported:
-            return .unsupportedLanguagePair(source: source, target: target)
-        @unknown default:
             return .unsupportedLanguagePair(source: source, target: target)
         }
     }
@@ -97,12 +92,23 @@ public enum TextTranslator {
         source: String,
         target: String
     ) async -> TranslationResult {
+        await translateWithDiagnostics(lines: lines, source: source, target: target).result
+    }
+
+    /// 逐行无视图极速翻译并附带诊断信息（零 SwiftUI 宿主、零 ExtensionKit 握手）。
+    public static func translateWithDiagnostics(
+        lines: [OCRTextLine],
+        source: String,
+        target: String
+    ) async -> TranslationExecutionResult {
         guard !lines.isEmpty else {
-            return TranslationAligner.align(
-                lines: [],
-                translations: [],
-                sourceLanguage: source,
-                targetLanguage: target
+            return TranslationExecutionResult(
+                result: TranslationAligner.align(
+                    lines: [],
+                    translations: [],
+                    sourceLanguage: source,
+                    targetLanguage: target
+                )
             )
         }
 
@@ -113,6 +119,7 @@ public enum TextTranslator {
         //
         // 运行时仍然由外层 `#available(macOS 26.0, *)` 守住：Xcode 26 构建的
         // 二进制在 15/25 上也不会走到这里，`availability` 会先报「需要更新系统」。
+        var diagnosticError: String?
         #if swift(>=6.2)
         let session = TranslationSession(
             installedSource: Locale.Language(identifier: source),
@@ -135,9 +142,40 @@ public enum TextTranslator {
                       index >= 0, index < translations.count else { continue }
                 translations[index] = response.targetText
             }
+
+            // 针对被本机翻译原样吐回的驼峰/蛇形代码标识符（如 `InPlaceOCRCanvasView`），
+            // 复用当前会话按自然词边界拆词补翻一次，让用户直接看到可读译文。
+            let retryRequests: [TranslationSession.Request] = lines.enumerated().compactMap { index, line in
+                guard let retrySource = SourceLanguageDetector.retryTextForUnchangedTranslation(
+                    source: line.text,
+                    translated: translations[index]
+                ) else {
+                    return nil
+                }
+                return TranslationSession.Request(
+                    sourceText: retrySource,
+                    clientIdentifier: String(index)
+                )
+            }
+            if !retryRequests.isEmpty {
+                do {
+                    for try await response in session.translate(batch: retryRequests) {
+                        guard let identifier = response.clientIdentifier,
+                              let index = Int(identifier),
+                              index >= 0, index < translations.count else { continue }
+                        let cleaned = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            translations[index] = cleaned
+                        }
+                    }
+                } catch {
+                    // 补翻失败不影响第一遍已成功译出的行。
+                }
+            }
         } catch {
             // 整体失败时也保持「不抛错 + 逐行降级」的语义：已返回的行保留，
             // 其余行显示原文。用户看到的仍是完整的一段文字。
+            diagnosticError = error.localizedDescription
             translatorLogger.notice("""
                 translation: 部分或全部行翻译失败 → \(error.localizedDescription, privacy: .public)
                 """)
@@ -148,11 +186,15 @@ public enum TextTranslator {
         let translations = [String?](repeating: nil, count: lines.count)
         #endif
 
-        return TranslationAligner.align(
+        let aligned = TranslationAligner.align(
             lines: lines,
             translations: translations,
             sourceLanguage: source,
             targetLanguage: target
+        )
+        return TranslationExecutionResult(
+            result: aligned,
+            errorMessage: aligned.isEntirelyUntranslated ? diagnosticError : nil
         )
     }
 

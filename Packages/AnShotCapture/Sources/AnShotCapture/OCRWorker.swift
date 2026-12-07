@@ -43,11 +43,11 @@ public enum OCRWorkerProtocol {
     /// 子进程入口启动标志（必须在 `main.swift` 中早于 `NSApplication` 拦截）。
     public static let workerFlag = "--ocr-worker"
 
-    /// 可选空闲退出秒数标志（默认 45 秒；单测可注入更短值验证自动退出）。
+    /// 可选空闲退出秒数标志（默认 120 秒；单测可注入更短值验证自动退出）。
     public static let idleTimeoutFlag = "--ocr-worker-idle-seconds"
 
-    /// 默认空闲自动退出时长（秒）。
-    public static let defaultIdleTimeout: TimeInterval = 45
+    /// 默认空闲自动退出时长（秒）：2 分钟内连续识字保持热复用，超时自动退出 100% 释放模型内存。
+    public static let defaultIdleTimeout: TimeInterval = 120
 
     /// 单次请求元数据 JSON 上限（64 KB）。
     static let maxHeaderBytes = 64 * 1024

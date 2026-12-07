@@ -442,6 +442,374 @@ public enum OCRParagraphMerger {
     }
 }
 
+// MARK: - 几何感知自然段聚类（用于语义连贯整段翻译）
+
+/// 一个由单行或多行软换行 OCR 行聚合成的自然段。
+public struct OCRParagraphGroup: Equatable, Sendable {
+
+    /// 组成该段落的原始 `OCRTextLine` 下标（按阅读序升序，至少 1 项）。
+    public let lineIndices: [Int]
+
+    /// 按语种习惯无缝拼接后的完整自然段文本（处理英文连字符断词与 CJK 零空格拼接）。
+    public let mergedText: String
+
+    /// 覆盖组内全部 OCR 行的联合像素包围盒（原点左上）。
+    public let unionBoundingBox: PixelRect
+
+    /// 组内单行中位高度（用于原位整段渲染时保持与原图一致的字号，避免按整段总高放大字号）。
+    public let medianLineHeight: Double
+
+    /// 组内平均置信度。
+    public let averageConfidence: Double
+
+    public init(
+        lineIndices: [Int],
+        mergedText: String,
+        unionBoundingBox: PixelRect,
+        medianLineHeight: Double,
+        averageConfidence: Double
+    ) {
+        self.lineIndices = lineIndices
+        self.mergedText = mergedText
+        self.unionBoundingBox = unionBoundingBox
+        self.medianLineHeight = medianLineHeight
+        self.averageConfidence = averageConfidence
+    }
+
+    /// 聚合后的行数量。
+    public var lineCount: Int { lineIndices.count }
+
+    /// 转为供翻译服务直接消费的逻辑 `OCRTextLine`（语义完整，不断句）。
+    public var asOCRTextLine: OCRTextLine {
+        OCRTextLine(
+            text: mergedText,
+            candidates: [mergedText],
+            confidence: averageConfidence,
+            boundingBox: unionBoundingBox
+        )
+    }
+}
+
+/// 几何感知自然段聚类器。
+///
+/// 将同一段落因窗口宽度自动软换行（word-wrap）折断的多条相邻 OCR 行合并为完整段落，
+/// 彻底消除逐行硬切翻译导致的跨行丢介词、从句错译及末尾孤立短行误译；
+/// 同时通过严苛几何与语法护栏，确保代码块、列表项、标题、按钮与左右分栏绝不误合。
+public enum OCRParagraphGrouper {
+
+    /// 将按阅读顺序排列的 OCR 行聚类为自然段列表。
+    public static func group(lines: [OCRTextLine]) -> [OCRParagraphGroup] {
+        guard !lines.isEmpty else { return [] }
+
+        let hasGeometry = lines.contains {
+            $0.boundingBox.size.width > 1 && $0.boundingBox.size.height > 1
+        }
+        guard hasGeometry else {
+            return lines.enumerated().map { index, line in
+                OCRParagraphGroup(
+                    lineIndices: [index],
+                    mergedText: line.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    unionBoundingBox: line.boundingBox,
+                    medianLineHeight: line.boundingBox.size.height,
+                    averageConfidence: line.confidence
+                )
+            }
+        }
+
+        var rawGroups: [[(index: Int, line: OCRTextLine)]] = []
+        rawGroups.reserveCapacity(lines.count)
+
+        for (index, line) in lines.enumerated() {
+            if let lastGroupIndex = rawGroups.indices.last,
+               shouldMerge(next: line, into: rawGroups[lastGroupIndex].map(\.line)) {
+                rawGroups[lastGroupIndex].append((index: index, line: line))
+            } else {
+                rawGroups.append([(index: index, line: line)])
+            }
+        }
+
+        return rawGroups.map { entries in
+            let indices = entries.map(\.index)
+            let groupLines = entries.map(\.line)
+            let merged = mergeGroupText(groupLines)
+            let unionRect = unionBoundingBox(of: groupLines)
+            let heights = groupLines.map(\.boundingBox.size.height).filter { $0 > 1 }.sorted()
+            let medianH = heights.isEmpty ? unionRect.size.height : heights[heights.count / 2]
+            let avgConf = groupLines.map(\.confidence).reduce(0, +) / Double(max(1, groupLines.count))
+            return OCRParagraphGroup(
+                lineIndices: indices,
+                mergedText: merged,
+                unionBoundingBox: unionRect,
+                medianLineHeight: medianH,
+                averageConfidence: avgConf
+            )
+        }
+    }
+
+    /// 便捷方法：直接返回按自然段聚合后的逻辑 OCR 行数组。
+    public static func groupedLines(from lines: [OCRTextLine]) -> [OCRTextLine] {
+        group(lines: lines).map(\.asOCRTextLine)
+    }
+
+    private static func mergeGroupText(_ lines: [OCRTextLine]) -> String {
+        var result = ""
+        for line in lines {
+            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if result.isEmpty {
+                result = trimmed
+            } else {
+                result = OCRParagraphMerger.joinSoftWrapped(result, trimmed)
+            }
+        }
+        return result
+    }
+
+    private static func unionBoundingBox(of lines: [OCRTextLine]) -> PixelRect {
+        guard let first = lines.first?.boundingBox else { return .zero }
+        var minX = first.origin.x
+        var minY = first.origin.y
+        var maxX = first.origin.x + first.size.width
+        var maxY = first.origin.y + first.size.height
+        for line in lines.dropFirst() {
+            let r = line.boundingBox
+            guard r.size.width > 0 || r.size.height > 0 else { continue }
+            minX = min(minX, r.origin.x)
+            minY = min(minY, r.origin.y)
+            maxX = max(maxX, r.origin.x + r.size.width)
+            maxY = max(maxY, r.origin.y + r.size.height)
+        }
+        return PixelRect(
+            origin: PixelPoint(x: minX, y: minY),
+            size: PixelSize(width: max(0, maxX - minX), height: max(0, maxY - minY))
+        )
+    }
+
+    /// 严苛的 7 维几何 + 语义合段判定：宁缺毋滥，确保代码/列表/分栏/菜单绝不误合。
+    private static func shouldMerge(next: OCRTextLine, into groupLines: [OCRTextLine]) -> Bool {
+        guard let prev = groupLines.last else { return false }
+
+        let prevText = prev.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextText = next.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prevText.isEmpty, !nextText.isEmpty else { return false }
+
+        let prevRect = prev.boundingBox
+        let nextRect = next.boundingBox
+        let prevW = prevRect.size.width
+        let prevH = prevRect.size.height
+        let nextW = nextRect.size.width
+        let nextH = nextRect.size.height
+        guard prevW > 1, prevH > 1, nextW > 1, nextH > 1 else { return false }
+
+        // 1. 排除竖排文字框。
+        if (prevText.count >= 2 && prevH / prevW >= 1.25)
+            || (nextText.count >= 2 && nextH / nextW >= 1.25) {
+            return false
+        }
+
+        // 2. 排除同行横向并排（多栏、表格左右列、横向按钮组）。
+        let minH = min(prevH, nextH)
+        let maxH = max(prevH, nextH)
+        let prevBottom = prevRect.origin.y + prevH
+        let nextBottom = nextRect.origin.y + nextH
+        let verticalOverlap = min(prevBottom, nextBottom) - max(prevRect.origin.y, nextRect.origin.y)
+        if verticalOverlap > minH * 0.30 {
+            return false
+        }
+        // `next` 必须在 `prev` 下方。
+        if nextRect.origin.y < prevRect.origin.y {
+            return false
+        }
+
+        // 3. 字号/行高一致性（排除大标题 + 正文、正文 + 小号脚注）。
+        guard maxH / minH <= 1.38 else { return false }
+
+        // 4. 垂直行距紧贴（排除空行分段、独立卡片）。
+        let groupHeights = groupLines.map(\.boundingBox.size.height).sorted()
+        let medianH = groupHeights[groupHeights.count / 2]
+        let verticalGap = nextRect.origin.y - prevBottom
+        guard verticalGap >= -minH * 0.25 && verticalGap <= medianH * 0.90 else {
+            return false
+        }
+
+        // 5. 水平方向必须存在实质重叠（杜绝错位多栏误合）。
+        let prevRight = prevRect.origin.x + prevW
+        let nextRight = nextRect.origin.x + nextW
+        let horizontalOverlap = min(prevRight, nextRight) - max(prevRect.origin.x, nextRect.origin.x)
+        guard horizontalOverlap >= min(prevW, nextW) * 0.25 else {
+            return false
+        }
+
+        // 6. 左边界对齐校验（允许段首首行缩进、列表项悬挂缩进与居中多行折行，禁止代码块向右多级缩进）。
+        let leftTolerance = max(medianH * 1.25, 22.0)
+        let prevMidX = prevRect.origin.x + prevW * 0.5
+        let nextMidX = nextRect.origin.x + nextW * 0.5
+        let isCenteredContinuation = abs(prevMidX - nextMidX) <= max(medianH * 1.0, 18.0)
+            && nextW <= prevW + medianH * 0.5
+        let prevIsListStart = groupLines.count == 1 && OCRParagraphMerger.isListItemPrefix(prevText)
+
+        if groupLines.count == 1 {
+            let deltaLeft = nextRect.origin.x - prevRect.origin.x
+            if !isCenteredContinuation {
+                // 列表首行允许其折行续行向右悬挂缩进（避开 `1. ` / `- ` 前缀宽度）。
+                let maxIndent = prevIsListStart ? max(medianH * 3.0, 48.0) : max(medianH * 1.1, 18.0)
+                if deltaLeft > maxIndent {
+                    return false
+                }
+                // 下一行比首行左移太多（超过 2.8 个字高的标准首行缩进）→ 不合并。
+                if -deltaLeft > max(medianH * 2.8, 48.0) {
+                    return false
+                }
+            }
+        } else {
+            let bodyXs = groupLines.dropFirst().map(\.boundingBox.origin.x).sorted()
+            let bodyLeftX = bodyXs[bodyXs.count / 2]
+            if !isCenteredContinuation && abs(nextRect.origin.x - bodyLeftX) > leftTolerance {
+                return false
+            }
+        }
+
+        // 7. 排除列表项、代码行与非自然段落短标签。
+        if OCRParagraphMerger.isListItemPrefix(nextText) {
+            return false
+        }
+        if looksLikeCodeLine(prevText) || looksLikeCodeLine(nextText) {
+            return false
+        }
+
+        // 英文行尾连字符断词（如 `implemen-` + `tation`）无视窄栏长度门槛，优先合段拼接。
+        if isHyphenatedWordWrap(prevText, nextText) {
+            return true
+        }
+
+        let prevUnits = visualSentenceUnits(prevText)
+        let groupMaxRight = groupLines.map { $0.boundingBox.origin.x + $0.boundingBox.size.width }.max() ?? prevRight
+        let strippedPrevTail = strippingTrailingClosingDelimiters(prevText)
+        let endsWithColon = strippedPrevTail.hasSuffix(":") || strippedPrevTail.hasSuffix("：")
+        if endsWithColon {
+            return false
+        }
+
+        let endsWithTerminalPunctuation = hasTerminalSentencePunctuation(strippedPrevTail)
+        if !endsWithTerminalPunctuation {
+            // 情况 A：前一行未结束句子（软换行断句的核心场景）。
+            // 纯 CJK 窄栏每行 5 个汉字（10 单位）即可判定为自然句，拉丁文要求 ≥ 12 单位防短按钮误合。
+            let minUnits = isPredominantlyCJK(prevText) ? 10 : 12
+            guard prevUnits >= minUnits else { return false }
+            if groupLines.count == 1 && !isCenteredContinuation && prevW < nextW * 0.42 {
+                return false
+            }
+            return true
+        }
+
+        // 情况 B：前一行恰巧以句号/问号/感叹号落在行尾，仅当视觉满行且紧贴左对齐时并入同段。
+        let referenceRight = max(groupMaxRight, nextRight)
+        let isVisuallyFullLine = prevRight >= referenceRight - medianH * 2.5 && prevW >= medianH * 8.0
+        let isTightGap = verticalGap <= medianH * 0.55
+        let isStrictLeftAligned = abs(nextRect.origin.x - prevRect.origin.x) <= max(medianH * 0.8, 12.0)
+        return isVisuallyFullLine && isTightGap && isStrictLeftAligned && prevUnits >= 16
+    }
+
+    /// 剥离行尾成对闭合引号/括号后再判定句末标点，防止 `...changes."` 被误判为未完句。
+    private static func strippingTrailingClosingDelimiters(_ text: String) -> String {
+        let closers: Set<Character> = ["\"", "'", "”", "’", ")", "）", "]", "】", "》", "」", "』"]
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            if closers.contains(text[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(text[..<end])
+    }
+
+    /// 判断两行是否为英文行尾连字符断词（如 `implemen-` + `tation`）。
+    private static func isHyphenatedWordWrap(_ prev: String, _ next: String) -> Bool {
+        guard prev.hasSuffix("-"),
+              prev.count >= 3,
+              let beforeHyphen = prev.dropLast().last,
+              beforeHyphen.isASCII && beforeHyphen.isLetter,
+              let firstNext = next.first,
+              firstNext.isASCII && firstNext.isLetter && firstNext.isLowercase else {
+            return false
+        }
+        return true
+    }
+
+    /// 判断一行文本是否以 CJK 字符为主。
+    private static func isPredominantlyCJK(_ text: String) -> Bool {
+        var cjk = 0
+        var total = 0
+        for scalar in text.unicodeScalars where !scalar.properties.isWhitespace {
+            total += 1
+            let v = scalar.value
+            if (0x4E00 ... 0x9FFF).contains(v)
+                || (0x3400 ... 0x4DBF).contains(v)
+                || (0x3040 ... 0x30FF).contains(v)
+                || (0xAC00 ... 0xD7AF).contains(v) {
+                cjk += 1
+            }
+        }
+        return total > 0 && Double(cjk) / Double(total) >= 0.5
+    }
+
+    private static func hasTerminalSentencePunctuation(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        return last == "." || last == "!" || last == "?"
+            || last == "。" || last == "！" || last == "？"
+            || last == ";" || last == "；"
+    }
+
+    /// 估算一行文本的视觉句子单位（CJK 单字记 2 单位，拉丁/其他非空字符记 1 单位）。
+    private static func visualSentenceUnits(_ text: String) -> Int {
+        var units = 0
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace { continue }
+            let v = scalar.value
+            if (0x4E00 ... 0x9FFF).contains(v)
+                || (0x3400 ... 0x4DBF).contains(v)
+                || (0x3040 ... 0x30FF).contains(v)
+                || (0xAC00 ... 0xD7AF).contains(v) {
+                units += 2
+            } else {
+                units += 1
+            }
+        }
+        return units
+    }
+
+    /// 识别典型源代码/命令行行，防止代码块被误合并成自然段。
+    private static func looksLikeCodeLine(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+
+        let codeEndings = ["{", "}", ";", "=>", "->", "\\"]
+        if codeEndings.contains(where: { trimmed.hasSuffix($0) }) {
+            return true
+        }
+        let codePrefixes = [
+            "//", "/*", "*/", "#include", "#import", "#define", "#if", "#endif",
+            "import ", "export ", "package ", "func ", "function ", "def ",
+            "class ", "struct ", "enum ", "protocol ", "interface ", "extension ",
+            "let ", "var ", "const ", "return ", "guard ", "if (", "for (", "while (", "switch (",
+            "public ", "private ", "internal ", "static ", "override ", "@",
+            "$ ", "% ", "> ",
+        ]
+        if codePrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+            return true
+        }
+        // 包含明显赋值或函数声明语法（如 `foo = bar`、`foo(x: Int)`）
+        if trimmed.contains(" == ") || trimmed.contains(" != ")
+            || trimmed.contains(" += ") || trimmed.contains(" := ")
+            || trimmed.contains("();") {
+            return true
+        }
+        return false
+    }
+}
+
 // MARK: - 超长图分块 OCR 规划与空间去重
 
 /// 超长图分块识别瓦片规划器与重叠区去重器。

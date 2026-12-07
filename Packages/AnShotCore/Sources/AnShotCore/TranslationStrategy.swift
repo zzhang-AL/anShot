@@ -164,6 +164,20 @@ public enum TranslationLanguage {
         case "ar": return "阿拉伯文"
         case "th": return "泰文"
         case "vi": return "越南文"
+        case "nl": return "荷兰文"
+        case "pl": return "波兰文"
+        case "tr": return "土耳其文"
+        case "uk": return "乌克兰文"
+        case "id": return "印尼文"
+        case "hi": return "印地文"
+        case "da": return "丹麦文"
+        case "sv": return "瑞典文"
+        case "no", "nb", "nn": return "挪威文"
+        case "fi": return "芬兰文"
+        case "cs": return "捷克文"
+        case "ro": return "罗马尼亚文"
+        case "ca": return "加泰罗尼亚文"
+        case "hu": return "匈牙利文"
         default: return identifier
         }
     }

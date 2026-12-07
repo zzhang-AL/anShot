@@ -229,4 +229,89 @@ struct OCRTests {
         #expect(TranslationProviderKind.appleTranslation.requiredSystemVersion == "macOS 15.0")
         #expect(TranslationLanguage.commonTargetLanguages.count == 7)
     }
+
+    @Test("自然段几何聚类：多行软换行英文段自动合为整段，代码/列表/大标题/双栏/短按钮绝不误合")
+    func paragraphGrouperMergesWrappedProseAndProtectsStructuredLines() {
+        func makeLine(_ text: String, x: Double, y: Double, w: Double, h: Double = 28) -> OCRTextLine {
+            OCRTextLine(
+                text: text,
+                candidates: [text],
+                confidence: 0.96,
+                boundingBox: PixelRect(origin: PixelPoint(x: x, y: y), size: PixelSize(width: w, height: h))
+            )
+        }
+
+        // 1. 复刻真实 4 行软换行英文段落（末尾短行 `translation completion.` 必须归入同一自然段）
+        let proseLines = [
+            makeLine("Translation session successfully processes strings, yet the canvas fails to update its displayed text", x: 20, y: 20, w: 940),
+            makeLine("despite state changes. Suspecting a layout invalidation issue where the rendered view ignores updated", x: 20, y: 58, w: 970),
+            makeLine("model bindings. Tracing the view hierarchy to verify whether property wrappers trigger redraws on", x: 20, y: 96, w: 930),
+            makeLine("translation completion.", x: 20, y: 134, w: 220),
+        ]
+        let proseGroups = OCRParagraphGrouper.group(lines: proseLines)
+        #expect(proseGroups.count == 1)
+        #expect(proseGroups[0].lineIndices == [0, 1, 2, 3])
+        #expect(proseGroups[0].mergedText.hasSuffix("trigger redraws on translation completion."))
+        #expect(proseGroups[0].medianLineHeight == 28)
+        #expect(proseGroups[0].unionBoundingBox.size.height == 142)
+
+        // 2. 保护场景：大标题 + 正文两行 + 空行新段 + 列表项
+        let structuredLines = [
+            makeLine("Architecture Overview", x: 20, y: 20, w: 320, h: 48),
+            makeLine("This paragraph wraps across two lines so the translator should keep", x: 20, y: 80, w: 680, h: 24),
+            makeLine("full sentence context together.", x: 20, y: 112, w: 290, h: 24),
+            makeLine("- First bullet item", x: 20, y: 148, w: 210, h: 24),
+            makeLine("- Second bullet item", x: 20, y: 180, w: 230, h: 24),
+        ]
+        let structuredGroups = OCRParagraphGrouper.group(lines: structuredLines)
+        #expect(structuredGroups.count == 4, "大标题、两行正文、两条列表项应各自独立，共 4 组")
+        #expect(structuredGroups[0].mergedText == "Architecture Overview")
+        #expect(structuredGroups[1].lineIndices == [1, 2])
+        #expect(structuredGroups[2].mergedText == "- First bullet item")
+        #expect(structuredGroups[3].mergedText == "- Second bullet item")
+
+        // 3. 保护场景：代码块与短按钮标签绝不误合
+        let codeLines = [
+            makeLine("let status = await cache.status(from: source, to: target)", x: 20, y: 20, w: 520),
+            makeLine("return status == .installed", x: 20, y: 56, w: 280),
+        ]
+        #expect(OCRParagraphGrouper.group(lines: codeLines).count == 2)
+
+        let buttons = [
+            makeLine("OK", x: 20, y: 20, w: 40),
+            makeLine("Cancel", x: 20, y: 56, w: 72),
+        ]
+        #expect(OCRParagraphGrouper.group(lines: buttons).count == 2)
+
+        // 4. 边界：行尾连字符断词、多行列表项悬挂缩进、居中弹窗折行与引号收尾短句切分
+        let hyphenWrapped = [
+            makeLine("implemen-", x: 20, y: 20, w: 120, h: 24),
+            makeLine("tation details.", x: 20, y: 50, w: 150, h: 24),
+        ]
+        let hyphenGroups = OCRParagraphGrouper.group(lines: hyphenWrapped)
+        #expect(hyphenGroups.count == 1)
+        #expect(hyphenGroups[0].mergedText == "implementation details.")
+
+        let hangingList = [
+            makeLine("1. Translation session processes strings yet fails to", x: 20, y: 20, w: 560, h: 24),
+            makeLine("update its displayed text on completion.", x: 52, y: 50, w: 420, h: 24),
+            makeLine("2. Second independent list item.", x: 20, y: 82, w: 340, h: 24),
+        ]
+        let listGroups = OCRParagraphGrouper.group(lines: hangingList)
+        #expect(listGroups.count == 2, "带悬挂缩进的多行列表项应内部合段，与下一条列表项清晰分离")
+        #expect(listGroups[0].lineIndices == [0, 1])
+        #expect(listGroups[1].lineIndices == [2])
+
+        let centeredDialog = [
+            makeLine("Are you sure you want to delete all selected items", x: 60, y: 20, w: 520, h: 24),
+            makeLine("from this workspace?", x: 200, y: 50, w: 240, h: 24),
+        ]
+        #expect(OCRParagraphGrouper.group(lines: centeredDialog).count == 1, "居中对齐折行提示应自动合并")
+
+        let quotedShortEnd = [
+            makeLine("The modal replied: \"All done.\"", x: 20, y: 20, w: 300, h: 24),
+            makeLine("Next paragraph starts immediately below with a much wider line of text.", x: 20, y: 52, w: 680, h: 24),
+        ]
+        #expect(OCRParagraphGrouper.group(lines: quotedShortEnd).count == 2, "带闭合引号的已结束短句不应粘连下一段")
+    }
 }

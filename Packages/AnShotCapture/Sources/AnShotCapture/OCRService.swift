@@ -70,25 +70,29 @@ public final class OCRService: Sendable {
                 detectBarcodes: detectBarcodes
             )
         case .openAICompatible:
+            // 云端文字识别与本机二维码扫描并发执行，避免串行等待。
+            async let barcodeTask: [BarcodeItem] = detectBarcodes ? TextRecognizer.detectBarcodes(in: image) : []
             let cloudResult = try await OpenAICompatibleOCRProvider(config: config).recognize(in: image)
-            return await Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
+            let barcodes = await barcodeTask
+            return Self.mergeBarcodes(barcodes, into: cloudResult)
         case .claude:
+            async let barcodeTask: [BarcodeItem] = detectBarcodes ? TextRecognizer.detectBarcodes(in: image) : []
             let cloudResult = try await ClaudeOCRProvider(config: config).recognize(in: image)
-            return await Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
+            let barcodes = await barcodeTask
+            return Self.mergeBarcodes(barcodes, into: cloudResult)
         case .baiduPPOCR:
+            async let barcodeTask: [BarcodeItem] = detectBarcodes ? TextRecognizer.detectBarcodes(in: image) : []
             let cloudResult = try await BaiduPPOCRProvider(config: config, settings: settings).recognize(in: image)
-            return await Self.attachBarcodesIfNeeded(to: cloudResult, image: image, detectBarcodes: detectBarcodes)
+            let barcodes = await barcodeTask
+            return Self.mergeBarcodes(barcodes, into: cloudResult)
         }
     }
 
-    private static func attachBarcodesIfNeeded(
-        to result: OCRResult,
-        image: CGImage,
-        detectBarcodes: Bool
-    ) async -> OCRResult {
-        guard detectBarcodes, result.barcodes.isEmpty else { return result }
-        let barcodes = await TextRecognizer.detectBarcodes(in: image)
-        guard !barcodes.isEmpty else { return result }
+    private static func mergeBarcodes(
+        _ barcodes: [BarcodeItem],
+        into result: OCRResult
+    ) -> OCRResult {
+        guard result.barcodes.isEmpty, !barcodes.isEmpty else { return result }
         return OCRResult(
             lines: result.lines,
             imagePixelSize: result.imagePixelSize,

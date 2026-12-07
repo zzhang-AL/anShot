@@ -25,6 +25,85 @@ import Translation
 #endif
 
 let translationServiceLogger = AnShotLog.translation
+
+/// 本机 Apple Translation 语言对可用性的轻量级内存缓存。
+///
+/// 避免每次点翻译或切语言下拉时重复发起 `LanguageAvailability` XPC 查询：
+/// - `.installed` 缓存 5 分钟（日常高频路径 0ms 瞬时命中）；
+/// - `.supported` / `.unsupported` 缓存 15 秒（用户在系统设置下载完语言包后快速生效）；
+/// - 桥接层弹窗下载完成后会显式 `invalidate`，下一次即刻切换至无视图极速通道。
+public enum AppleTranslationAvailabilityCache {
+
+    public enum PairStatus: Equatable, Sendable {
+        case installed
+        case supported
+        case unsupported
+    }
+
+    private struct CacheEntry: Sendable {
+        let status: PairStatus
+        let expiresAt: Date
+    }
+
+    private static let installedTTL: TimeInterval = 300
+    private static let transientTTL: TimeInterval = 15
+    private static let lock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
+
+    private static func cacheKey(source: String, target: String) -> String {
+        "\(TranslationLanguage.normalized(source))->\(TranslationLanguage.normalized(target))"
+    }
+
+    /// 查询并缓存本机系统翻译语言对状态（macOS 15.0+）。
+    @available(macOS 15.0, *)
+    public static func status(from source: String, to target: String) async -> PairStatus {
+        #if canImport(Translation)
+        let key = cacheKey(source: source, target: target)
+        let now = Date()
+        if let cached = lock.withLock({ entries -> PairStatus? in
+            guard let entry = entries[key], entry.expiresAt > now else { return nil }
+            return entry.status
+        }) {
+            return cached
+        }
+
+        let rawStatus = await LanguageAvailability().status(
+            from: Locale.Language(identifier: source),
+            to: Locale.Language(identifier: target)
+        )
+        let mapped: PairStatus
+        switch rawStatus {
+        case .installed: mapped = .installed
+        case .supported: mapped = .supported
+        case .unsupported: mapped = .unsupported
+        @unknown default: mapped = .unsupported
+        }
+
+        let ttl = (mapped == .installed) ? installedTTL : transientTTL
+        let expiry = Date().addingTimeInterval(ttl)
+        lock.withLock { entries in
+            if entries.count > 128 {
+                entries = entries.filter { $0.value.expiresAt > now }
+            }
+            entries[key] = CacheEntry(status: mapped, expiresAt: expiry)
+        }
+        return mapped
+        #else
+        return .unsupported
+        #endif
+    }
+
+    /// 清除指定语言对的缓存（例如语言包刚完成下载或执行异常时）。
+    public static func invalidate(source: String, target: String) {
+        let key = cacheKey(source: source, target: target)
+        lock.withLock { $0.removeValue(forKey: key) }
+    }
+
+    /// 清空全部缓存（仅供测试与诊断重置）。
+    public static func clearAll() {
+        lock.withLock { $0.removeAll() }
+    }
+}
+
 /// 翻译入口。
 ///
 /// `Sendable`：只持有一份线程安全的配置读取器、不可变工厂及受锁保护的最近一次错误消息。
@@ -253,16 +332,11 @@ public final class TranslationService: Sendable {
             guard let source, !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return .available
             }
-            let status = await LanguageAvailability().status(
-                from: Locale.Language(identifier: source),
-                to: Locale.Language(identifier: target)
-            )
+            let status = await AppleTranslationAvailabilityCache.status(from: source, to: target)
             switch status {
             case .installed, .supported:
                 return .available
             case .unsupported:
-                return .unsupportedLanguagePair(source: source, target: target)
-            @unknown default:
                 return .unsupportedLanguagePair(source: source, target: target)
             }
             #else

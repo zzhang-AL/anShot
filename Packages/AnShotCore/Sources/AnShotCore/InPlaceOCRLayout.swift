@@ -106,6 +106,23 @@ public struct InPlaceTextOverlayBlock: Codable, Equatable, Sendable, Identifiabl
     }
 }
 
+/// 选区高亮片段：与 `InPlaceOCRLayoutEngine.selectedText` 共享同一套锚点与字符偏移换算，
+/// 确保画布上的高亮区域与实际复制出来的字符严格对齐。
+public struct InPlaceSelectionHighlightSegment: Equatable, Sendable {
+    /// 在原始 `blocks` 数组中的下标。
+    public let blockIndex: Int
+    /// 沿排版轴的起始比例（`0...1`，已量化到字符边界）。
+    public let startFraction: Double
+    /// 沿排版轴的结束比例（`0...1`，已量化到字符边界）。
+    public let endFraction: Double
+
+    public init(blockIndex: Int, startFraction: Double, endFraction: Double) {
+        self.blockIndex = blockIndex
+        self.startFraction = startFraction
+        self.endFraction = endFraction
+    }
+}
+
 // MARK: - 排版引擎
 
 /// 原位 OCR 覆盖块的构建、命中测试与跨块划词引擎。
@@ -172,6 +189,85 @@ public enum InPlaceOCRLayoutEngine {
             let orientation = detectOrientation(for: clippedRect, text: sourceText)
             let fontSize = recommendedFontSize(for: clippedRect, orientation: orientation)
             let reflow = needsReflow(
+                sourceText: sourceText,
+                translatedText: translation,
+                rect: clippedRect,
+                orientation: orientation,
+                fontSize: fontSize
+            )
+
+            let background = sampledBackground(
+                from: image,
+                around: clippedRect
+            ) ?? fallbackBackground
+            let foreground = contrastingForegroundColor(for: background)
+
+            blocks.append(
+                InPlaceTextOverlayBlock(
+                    sourceText: sourceText,
+                    translatedText: translation,
+                    pixelRect: clippedRect,
+                    orientation: orientation,
+                    fontSize: fontSize,
+                    needsReflow: reflow,
+                    backgroundColor: background,
+                    foregroundColor: foreground
+                )
+            )
+        }
+
+        return blocks
+    }
+
+    /// 按自然段聚类构建原位译文覆盖块（整段无缝铺底 + 原单行一致字号 + 自动换行排布）。
+    ///
+    /// 多行软换行段落合并为一个连续覆盖区域，使译文具备统一字号、均匀行距与完整上下文语义，
+    /// 彻底解决多行英文最后一行被孤立截断或字号缩放不一致的问题。
+    public static func buildParagraphBlocks(
+        from groups: [OCRParagraphGroup],
+        translations: [String?]? = nil,
+        image: CGImage?,
+        imagePixelSize: PixelSize
+    ) -> [InPlaceTextOverlayBlock] {
+        guard !groups.isEmpty else { return [] }
+
+        let canvasSize: PixelSize
+        if imagePixelSize.width > 0, imagePixelSize.height > 0 {
+            canvasSize = imagePixelSize
+        } else if let image, image.width > 0, image.height > 0 {
+            canvasSize = PixelSize(width: Double(image.width), height: Double(image.height))
+        } else {
+            return []
+        }
+
+        var blocks: [InPlaceTextOverlayBlock] = []
+        blocks.reserveCapacity(groups.count)
+
+        for (index, group) in groups.enumerated() {
+            let sourceText = group.mergedText
+            let translation = normalizedTranslation(at: index, in: translations)
+            let displayLength = max(sourceText.count, translation?.count ?? 0)
+            guard displayLength > 0 else { continue }
+
+            let clippedRect = clipped(group.unionBoundingBox, to: canvasSize)
+            guard clippedRect.isNonEmpty else { continue }
+
+            let isMultiLineGroup = group.lineCount > 1
+            let orientation: InPlaceTextOrientation = isMultiLineGroup
+                ? .horizontal
+                : detectOrientation(for: clippedRect, text: sourceText)
+            // 多行自然段必须按单行中位高度推算字号，绝不能用整段多行总高！
+            let referenceRect = isMultiLineGroup
+                ? PixelRect(
+                    origin: clippedRect.origin,
+                    size: PixelSize(
+                        width: clippedRect.size.width,
+                        height: min(clippedRect.size.height, max(1, group.medianLineHeight))
+                    )
+                )
+                : clippedRect
+            let fontSize = recommendedFontSize(for: referenceRect, orientation: orientation)
+            let reflow = isMultiLineGroup || needsReflow(
                 sourceText: sourceText,
                 translatedText: translation,
                 rect: clippedRect,
@@ -302,13 +398,159 @@ public enum InPlaceOCRLayoutEngine {
         return pieces.joined(separator: "\n")
     }
 
+    /// 计算与 `selectedText` 严格同源的选区高亮片段。
+    ///
+    /// 端点块按字符偏移量化回 `0...1` 比例，避免「高亮覆盖了半个字却未复制」或
+    /// 「实际复制了却未高亮」的视觉错位；中间块整段 `0...1` 高亮。
+    public static func selectionHighlightSegments(
+        from startPoint: PixelPoint,
+        to endPoint: PixelPoint,
+        in blocks: [InPlaceTextOverlayBlock],
+        preferTranslation: Bool
+    ) -> [InPlaceSelectionHighlightSegment] {
+        guard !blocks.isEmpty else { return [] }
+        let order = readingOrderIndices(of: blocks)
+        guard !order.isEmpty else { return [] }
+
+        guard let start = resolveAnchor(
+            point: startPoint,
+            blocks: blocks,
+            order: order,
+            preferTranslation: preferTranslation
+        ), let end = resolveAnchor(
+            point: endPoint,
+            blocks: blocks,
+            order: order,
+            preferTranslation: preferTranslation
+        ) else {
+            return []
+        }
+
+        let forward: Bool
+        if start.order != end.order {
+            forward = start.order < end.order
+        } else {
+            forward = start.offset <= end.offset
+        }
+        let first = forward ? start : end
+        let last = forward ? end : start
+
+        func fraction(offset: Int, in blockIndex: Int) -> Double {
+            let count = blocks[blockIndex].displayText(preferTranslation: preferTranslation).count
+            guard count > 0 else { return 0 }
+            return min(max(Double(offset) / Double(count), 0), 1)
+        }
+
+        if first.blockIndex == last.blockIndex {
+            let fromFrac = fraction(offset: first.offset, in: first.blockIndex)
+            let toFrac = fraction(offset: last.offset, in: last.blockIndex)
+            guard toFrac > fromFrac else { return [] }
+            return [
+                InPlaceSelectionHighlightSegment(
+                    blockIndex: first.blockIndex,
+                    startFraction: fromFrac,
+                    endFraction: toFrac
+                ),
+            ]
+        }
+
+        var segments: [InPlaceSelectionHighlightSegment] = []
+        let firstStart = fraction(offset: first.offset, in: first.blockIndex)
+        if firstStart < 1 {
+            segments.append(InPlaceSelectionHighlightSegment(
+                blockIndex: first.blockIndex,
+                startFraction: firstStart,
+                endFraction: 1
+            ))
+        }
+        if last.order - first.order > 1 {
+            for position in (first.order + 1) ..< last.order {
+                segments.append(InPlaceSelectionHighlightSegment(
+                    blockIndex: order[position],
+                    startFraction: 0,
+                    endFraction: 1
+                ))
+            }
+        }
+        let lastEnd = fraction(offset: last.offset, in: last.blockIndex)
+        if lastEnd > 0 {
+            segments.append(InPlaceSelectionHighlightSegment(
+                blockIndex: last.blockIndex,
+                startFraction: 0,
+                endFraction: lastEnd
+            ))
+        }
+        return segments
+    }
+
+    /// 命中测试（带容差）：优先返回精确命中块，否则在 `tolerance` 像素内返回最近块。
+    /// 用于双击整行选中等高容错交互，不影响基础 `hitTest` 的精确语义。
+    public static func hitTest(
+        pixelPoint: PixelPoint,
+        in blocks: [InPlaceTextOverlayBlock],
+        tolerance: Double
+    ) -> Int? {
+        if let exact = hitTest(pixelPoint: pixelPoint, in: blocks) {
+            return exact
+        }
+        guard tolerance > 0 else { return nil }
+        let maxSquared = tolerance * tolerance
+        var bestIndex: Int?
+        var bestDistance = maxSquared
+        for (index, block) in blocks.enumerated() {
+            let distance = squaredDistance(from: pixelPoint, to: block.pixelRect)
+            if distance <= bestDistance {
+                bestDistance = distance
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+
+    /// 返回覆盖单个文本块全文的起止像素锚点（供双击选中整行使用）。
+    public static func fullSelectionAnchors(
+        forBlockAt index: Int,
+        in blocks: [InPlaceTextOverlayBlock]
+    ) -> (start: PixelPoint, end: PixelPoint)? {
+        guard blocks.indices.contains(index) else { return nil }
+        let block = blocks[index]
+        let rect = block.pixelRect
+        switch block.orientation {
+        case .horizontal:
+            let midY = rect.origin.y + rect.size.height * 0.5
+            return (
+                PixelPoint(x: rect.origin.x, y: midY),
+                PixelPoint(x: rect.origin.x + rect.size.width, y: midY)
+            )
+        case .vertical:
+            let midX = rect.origin.x + rect.size.width * 0.5
+            return (
+                PixelPoint(x: midX, y: rect.origin.y),
+                PixelPoint(x: midX, y: rect.origin.y + rect.size.height)
+            )
+        }
+    }
+
+    /// 返回覆盖全部文本块的起止像素锚点（供 `⌘A` 全选使用）。
+    public static func fullSelectionAnchors(
+        in blocks: [InPlaceTextOverlayBlock]
+    ) -> (start: PixelPoint, end: PixelPoint)? {
+        let order = readingOrderIndices(of: blocks)
+        guard let firstIndex = order.first, let lastIndex = order.last,
+              let firstAnchors = fullSelectionAnchors(forBlockAt: firstIndex, in: blocks),
+              let lastAnchors = fullSelectionAnchors(forBlockAt: lastIndex, in: blocks) else {
+            return nil
+        }
+        return (firstAnchors.start, lastAnchors.end)
+    }
+
     // MARK: - 阅读顺序
 
     /// 计算文本块下标数组的阅读顺序：先上后下，同一行内先左后右。
     ///
     /// 采用与 `OCRResult.readingOrder` 一致的两阶段锚定行带聚类，
     /// 避免多栏阶梯框上两两比较器违反严格弱序造成随机错序。
-    private static func readingOrderIndices(
+    public static func readingOrderIndices(
         of blocks: [InPlaceTextOverlayBlock]
     ) -> [Int] {
         guard blocks.count > 1 else { return Array(blocks.indices) }
