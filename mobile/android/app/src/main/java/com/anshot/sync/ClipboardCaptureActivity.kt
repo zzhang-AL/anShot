@@ -7,7 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.widget.Toast
-import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 透明无感瞬时捕获剪贴板窗口（独立极轻 :capture 进程，零 AppCompat/Material 依赖）：
@@ -16,13 +16,33 @@ import java.io.File
  */
 class ClipboardCaptureActivity : Activity() {
 
+    companion object {
+        private val activeActivityCount = AtomicInteger(0)
+        private val processHandler = Handler(Looper.getMainLooper())
+    }
+
     private var handled = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeActivityCount.incrementAndGet()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        activeActivityCount.decrementAndGet()
+        super.onDestroy()
+    }
+
+    private fun scheduleProcessExitIfIdle(delayMs: Long) {
+        processHandler.postDelayed({
+            if (activeActivityCount.get() <= 0) {
+                Process.killProcess(Process.myPid())
+            }
+        }, delayMs)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -33,10 +53,12 @@ class ClipboardCaptureActivity : Activity() {
         val delay = intent.getLongExtra("delay_ms", 0L).coerceIn(0L, 400L)
         val force = intent.getBooleanExtra("force", false)
         mainHandler.postDelayed({
-            val payload = ClipboardBridge.readRawClipboard(this, skipOwnFileProvider = !force)
+            // 主线程只轻量读取 primaryClip，大图流暂存与 SHA-256 全部放入后台单次流完成
+            val payload = ClipboardBridge.readRawClipboardLightweight(this, skipOwnFileProvider = !force)
             if (payload == null) {
-                if (force) Toast.makeText(this, "剪贴板无新内容", Toast.LENGTH_SHORT).show()
+                if (force) Toast.makeText(this, getString(R.string.capture_clip_empty), Toast.LENGTH_SHORT).show()
                 finishQuietly()
+                scheduleProcessExitIfIdle(if (force) 1600L else 300L)
                 return@postDelayed
             }
             val appCtx = applicationContext
@@ -52,8 +74,8 @@ class ClipboardCaptureActivity : Activity() {
                         )
 
                     is ClipboardBridge.LocalClipboardPayload.ImageUri -> {
-                        // 剪贴板图片 content:// 临时权限绑定在读取进程，先转存至共享 cacheDir 再交给 :sync 进程上传，避免跨进程 SecurityException
-                        val stagedFile = stageImageUriForSyncProcess(appCtx, payload.uri)
+                        // 剪贴板图片 content:// 临时权限绑定在读取进程，单次 32KB 流边转存至共享 cacheDir 边算 SHA-256
+                        val (stagedFile, digest) = ClipboardBridge.stageImageUriAndComputeDigest(appCtx, payload.uri, payload.digest)
                         val targetUri = stagedFile?.let { Uri.fromFile(it) } ?: payload.uri
                         try {
                             SyncBridgeClient.pushImageSync(
@@ -62,46 +84,35 @@ class ClipboardCaptureActivity : Activity() {
                                 isManual = force,
                                 fromClipboard = true,
                                 clipTs = payload.clipTimestamp,
-                                digest = payload.digest
+                                digest = digest
                             )
                         } finally {
                             stagedFile?.let { runCatching { it.delete() } }
                         }
                     }
                 }
-                mainHandler.post {
+                processHandler.post {
                     if (force) {
                         val msg = when (status) {
                             SyncEngine.PushStatus.SENT ->
-                                if (payload is ClipboardBridge.LocalClipboardPayload.ImageUri) "已同步剪贴板图片" else "已同步剪贴板内容"
-                            SyncEngine.PushStatus.DUPLICATE -> "剪贴板内容已同步"
-                            SyncEngine.PushStatus.OFFLINE -> "尚未建立同步连接"
-                            SyncEngine.PushStatus.FAILED -> "同步失败，请检查网络"
+                                if (payload is ClipboardBridge.LocalClipboardPayload.ImageUri) {
+                                    appCtx.getString(R.string.capture_clip_image_sent)
+                                } else {
+                                    appCtx.getString(R.string.capture_clip_text_sent)
+                                }
+                            SyncEngine.PushStatus.DUPLICATE -> appCtx.getString(R.string.capture_clip_duplicate)
+                            SyncEngine.PushStatus.OFFLINE -> appCtx.getString(R.string.capture_clip_offline)
+                            SyncEngine.PushStatus.FAILED -> appCtx.getString(R.string.capture_clip_failed)
                         }
                         Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
                     }
-                    // 后台上传已交由 :sync 完成，500ms 后彻底回收 :capture 临时进程，实现后台零残留
-                    mainHandler.postDelayed({
-                        Process.killProcess(Process.myPid())
-                    }, if (force) 1800L else 400L)
+                    // 后台上传已交由 :sync 完成，确认无新实例后彻底回收 :capture 临时进程，实现后台零残留
+                    scheduleProcessExitIfIdle(if (force) 1800L else 400L)
                 }
             }.start()
             finishQuietly()
         }, delay)
     }
-
-    private fun stageImageUriForSyncProcess(context: android.content.Context, uri: Uri): File? = runCatching {
-        if (uri.scheme == "file") return@runCatching null
-        val dir = File(context.cacheDir, "clip_stage").apply { mkdirs() }
-        val tmp = File(dir, "clip_${System.currentTimeMillis()}.bin")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            tmp.outputStream().use { output -> input.copyTo(output) }
-        } ?: return@runCatching null
-        if (tmp.length() > 0L) tmp else {
-            tmp.delete()
-            null
-        }
-    }.getOrNull()
 
     private fun finishQuietly() {
         finish()

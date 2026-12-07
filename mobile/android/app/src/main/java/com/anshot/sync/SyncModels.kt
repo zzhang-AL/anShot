@@ -28,11 +28,24 @@ data class SyncedItem(
     val secondaryDigest: String = ""
 )
 
+/** 连接状态机：UI 层据此取词，不再解析 label 字符串。 */
+enum class SyncState { IDLE, PAUSED, CONNECTING, SEARCHING, SWITCHING, RECONNECTING, CONNECTED, ERROR }
+
+/** 最近一次失败原因（仅网络/鉴权类；无错误为 NONE）。 */
+enum class SyncErrorCode { NONE, AUTH_403, NETWORK, CLOSED }
+
+/** 当前实际使用的通道。 */
+enum class SyncChannel { UNKNOWN, LAN, FALLBACK_SELF_HOSTED, TAILSCALE, LOCAL_HOST }
+
 data class SyncStatus(
     val connected: Boolean,
     val label: String,
     val peers: Int = 1,
-    val rttMs: Long? = null
+    val rttMs: Long? = null,
+    val state: SyncState = SyncState.IDLE,
+    val errorCode: SyncErrorCode = SyncErrorCode.NONE,
+    val retryInSec: Long = 0L,
+    val channel: SyncChannel = SyncChannel.UNKNOWN
 )
 
 /**
@@ -41,11 +54,21 @@ data class SyncStatus(
  */
 object SyncRepository {
 
-    private const val MAX_ITEMS = 50
+    const val MAX_ITEMS = 50
     private const val STORAGE_SCHEMA_VERSION = 1
     private val lock = Any()
     private val itemsMap = LinkedHashMap<String, SyncedItem>()
+    private var cachedSortedSnapshot: List<SyncedItem>? = null
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
+
+    @Volatile
+    var itemsVersion: Long = 1L
+        private set
+
+    private fun markItemsMutatedLocked() {
+        cachedSortedSnapshot = null
+        itemsVersion += 1L
+    }
 
     @Volatile
     private var storageFile: File? = null
@@ -87,6 +110,7 @@ object SyncRepository {
             persistFuture?.cancel(false)
             persistFuture = null
             itemsMap.clear()
+            markItemsMutatedLocked()
             storageFile = null
         }
     }
@@ -194,6 +218,9 @@ object SyncRepository {
                 added = true
             }
         }
+        if (added) {
+            markItemsMutatedLocked()
+        }
         return added
     }
 
@@ -221,16 +248,18 @@ object SyncRepository {
     }
 
     fun updateStatus(newStatus: SyncStatus) {
+        if (status == newStatus) return
         status = newStatus
         notifyAllListeners()
     }
 
     fun snapshot(): List<SyncedItem> = synchronized(lock) {
+        cachedSortedSnapshot?.let { return it }
         itemsMap.values.sortedWith(
             compareByDescending<SyncedItem> { it.isPinned }
                 .thenByDescending { it.lastUsedAtMs }
                 .thenByDescending { it.seq }
-        )
+        ).also { cachedSortedSnapshot = it }
     }
 
     fun latestContentDigest(): String? = synchronized(lock) {
@@ -289,16 +318,22 @@ object SyncRepository {
                 }
             }
             itemsMap[merged.id] = merged
+            markItemsMutatedLocked()
             if (itemsMap.size > MAX_ITEMS) {
                 val sorted = snapshot()
                 val keepIds = sorted.take(MAX_ITEMS).map { it.id }.toSet()
                 val iter = itemsMap.entries.iterator()
+                var evicted = false
                 while (iter.hasNext()) {
                     val entry = iter.next()
                     if (entry.key !in keepIds) {
                         entry.value.localImagePath?.let { runCatching { File(it).delete() } }
                         iter.remove()
+                        evicted = true
                     }
+                }
+                if (evicted) {
+                    markItemsMutatedLocked()
                 }
             }
             schedulePersistLocked()
@@ -334,20 +369,48 @@ object SyncRepository {
                 }
             }
             itemsMap[itemId] = updated
+            markItemsMutatedLocked()
             schedulePersistLocked()
         }
         notifyAllListeners()
     }
 
     fun remove(id: String) {
+        val removedAny: Boolean
         synchronized(lock) {
             val removed = itemsMap.remove(id)
             removed?.localImagePath?.let { runCatching { File(it).delete() } }
-            if (removed != null) {
+            removedAny = removed != null
+            if (removedAny) {
+                markItemsMutatedLocked()
                 schedulePersistLocked()
             }
         }
-        notifyAllListeners()
+        if (removedAny) {
+            notifyAllListeners()
+        }
+    }
+
+    /** 批量移除指定条目：单次加锁、统一清理图片缓存并只触发一次落盘与通知，避免多选删除产生广播风暴。 */
+    fun removeAll(ids: Collection<String>): Int {
+        if (ids.isEmpty()) return 0
+        var removedCount = 0
+        synchronized(lock) {
+            for (id in ids) {
+                if (id.isBlank()) continue
+                val removed = itemsMap.remove(id) ?: continue
+                removed.localImagePath?.let { runCatching { File(it).delete() } }
+                removedCount++
+            }
+            if (removedCount > 0) {
+                markItemsMutatedLocked()
+                schedulePersistLocked()
+            }
+        }
+        if (removedCount > 0) {
+            notifyAllListeners()
+        }
+        return removedCount
     }
 
     fun activeImagePaths(): Set<String> = synchronized(lock) {
@@ -361,6 +424,7 @@ object SyncRepository {
             persistFuture = null
             itemsMap.values.forEach { it.localImagePath?.let { p -> runCatching { File(p).delete() } } }
             itemsMap.clear()
+            markItemsMutatedLocked()
             fileToDelete = storageFile
         }
         fileToDelete?.let { f ->

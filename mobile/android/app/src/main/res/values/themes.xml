@@ -4,9 +4,14 @@
         <item name="colorPrimary">@color/brand_accent</item>
         <item name="colorOnPrimary">@color/brand_on_accent</item>
         <item name="colorSurface">@color/bg_surface</item>
+        <item name="colorSurfaceContainer">@color/bg_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/bg_surface_elevated</item>
+        <item name="colorSurfaceContainerHighest">@color/bg_surface_variant</item>
+        <item name="colorSurfaceVariant">@color/bg_surface_variant</item>
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="colorOnSurfaceVariant">@color/text_secondary</item>
         <item name="colorOutline">@color/stroke_strong</item>
+        <item name="colorOutlineVariant">@color/stroke_subtle</item>
         <item name="android:windowBackground">@color/bg_canvas</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
@@ -15,7 +20,7 @@
 
     <style name="ThemeOverlay.AnShotSync.BottomSheet" parent="ThemeOverlay.Material3.DayNight.BottomSheetDialog">
         <item name="bottomSheetStyle">@style/Widget.AnShotSync.BottomSheet</item>
-        <item name="android:navigationBarColor">@color/bg_sheet</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 
     <style name="Widget.AnShotSync.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">

@@ -56,8 +56,8 @@
             android:name=".QRScannerActivity"
             android:exported="false"
             android:process=":scanner"
-            android:screenOrientation="fullUser"
-            android:theme="@style/Theme.AnShotSync" />
+            android:theme="@style/Theme.AnShotSync"
+            android:windowSoftInputMode="adjustResize" />
 
         <!-- Android 10+ 瞬时无感捕获系统剪贴板的透明微窗口，独立 :capture 轻进程零 AppCompat，用完即退出 -->
         <activity

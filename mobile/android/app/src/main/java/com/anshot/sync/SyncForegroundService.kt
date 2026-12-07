@@ -10,7 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -30,6 +34,8 @@ class SyncForegroundService : Service() {
         const val ACTION_STOP_KEEPER = "com.anshot.sync.ACTION_STOP_KEEPER"
         const val ACTION_STOP_ALL = "com.anshot.sync.ACTION_STOP_ALL"
         const val ACTION_CAPTURE_CLIPBOARD = "com.anshot.sync.ACTION_CAPTURE_CLIPBOARD"
+
+        private const val STOP_CONFIRM_WINDOW_MS = 5_000L
 
         fun startOrRestart(context: Context) = SyncRuntime.startOrRestart(context)
         fun stop(context: Context) = SyncRuntime.stop(context)
@@ -60,30 +66,77 @@ class SyncForegroundService : Service() {
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var resetStopArmRunnable: Runnable? = null
+    @Volatile
+    private var lastNotifiedText: String? = null
+
     private val statusListener: () -> Unit = {
-        if (SyncPrefs(this).keepAliveNotification) {
-            updateNotification(SyncRepository.status.label)
+        if (SyncPrefs(this).keepAliveNotification && !isStopArmed()) {
+            updateNotification(resolveStatusNotificationText())
         }
+    }
+
+    /** 「暂停同步」两段确认：第一次点击只武装，5 秒内再点一次才真正暂停（避免通知栏误触直接关掉同步）。 */
+    @Volatile
+    private var stopArmedAtMs: Long = 0L
+
+    private fun isStopArmed(): Boolean =
+        stopArmedAtMs != 0L && SystemClock.elapsedRealtime() - stopArmedAtMs <= STOP_CONFIRM_WINDOW_MS
+
+    private fun resolveStatusNotificationText(): String {
+        val prefs = SyncPrefs(this)
+        val pres = StatusPresenter.present(SyncRepository.status, prefs.isEnabled, prefs.isConfigured)
+        return StatusPresenter.resolve(this, pres.title)
+    }
+
+    private fun clearStopArmTimer() {
+        resetStopArmRunnable?.let { mainHandler.removeCallbacks(it) }
+        resetStopArmRunnable = null
     }
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
         SyncRepository.addListener(statusListener)
-        startForegroundWithType(buildNotification(SyncRepository.status.label))
+        val initialText = resolveStatusNotificationText()
+        lastNotifiedText = initialText
+        startForegroundWithType(buildNotification(initialText))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_KEEPER -> {
+                clearStopArmTimer()
+                stopArmedAtMs = 0L
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_STOP_ALL -> {
+                if (!isStopArmed()) {
+                    stopArmedAtMs = SystemClock.elapsedRealtime()
+                    updateNotification(getString(R.string.notification_pause_confirm))
+                    clearStopArmTimer()
+                    val task = Runnable {
+                        if (stopArmedAtMs != 0L) {
+                            stopArmedAtMs = 0L
+                            if (SyncPrefs(this).keepAliveNotification) {
+                                updateNotification(resolveStatusNotificationText())
+                            }
+                        }
+                    }
+                    resetStopArmRunnable = task
+                    mainHandler.postDelayed(task, STOP_CONFIRM_WINDOW_MS + 100L)
+                    return START_STICKY
+                }
+                clearStopArmTimer()
+                stopArmedAtMs = 0L
                 SyncPrefs(this).isEnabled = false
                 SyncRuntime.stop(this)
+                SyncBridgeProvider.notifyStateChanged(this)
+                Toast.makeText(this, R.string.notification_paused, Toast.LENGTH_SHORT).show()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -109,6 +162,7 @@ class SyncForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        clearStopArmTimer()
         SyncRepository.removeListener(statusListener)
         super.onDestroy()
     }
@@ -124,6 +178,9 @@ class SyncForegroundService : Service() {
     }
 
     private fun updateNotification(statusText: String) {
+        // 通知正文未变时跳过重建 Notification 与 3 个 PendingIntent 及跨进程 NotificationManager IPC
+        if (statusText == lastNotifiedText) return
+        lastNotifiedText = statusText
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, buildNotification(statusText))
     }
@@ -133,8 +190,8 @@ class SyncForegroundService : Service() {
         // 清理旧版 IMPORTANCE_LOW 渠道，彻底不留状态栏图标残留
         runCatching { nm.deleteNotificationChannel("anshot_sync_channel") }
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-        val ch = NotificationChannel(CHANNEL_ID, "后台保活（静默）", NotificationManager.IMPORTANCE_MIN).apply {
-            description = "仅在手动开启「通知栏保活」时使用的静默通道"
+        val ch = NotificationChannel(CHANNEL_ID, getString(R.string.notification_channel_name), NotificationManager.IMPORTANCE_MIN).apply {
+            description = getString(R.string.notification_channel_desc)
             setShowBadge(false)
         }
         nm.createNotificationChannel(ch)
@@ -158,13 +215,13 @@ class SyncForegroundService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sync_tile)
-            .setContentTitle("anShot 同步")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(statusText)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setSilent(true)
             .setContentIntent(openIntent)
-            .addAction(0, "同步当前剪贴板", sendClipIntent)
-            .addAction(0, "停止", stopIntent)
+            .addAction(0, getString(R.string.notification_action_sync_clip), sendClipIntent)
+            .addAction(0, getString(R.string.notification_action_pause), stopIntent)
             .build()
     }
 }

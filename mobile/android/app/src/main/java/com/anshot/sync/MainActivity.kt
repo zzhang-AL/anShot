@@ -9,6 +9,8 @@ import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,10 +19,12 @@ import android.os.Looper
 import android.os.Process
 import android.provider.Settings
 import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -34,6 +38,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -45,8 +50,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -64,13 +71,14 @@ class MainActivity : AppCompatActivity() {
     companion object {
         // 保护退后台延迟释放 UI 进程时不误杀用户重新点开的新 Activity 实例
         private val activeActivityCount = AtomicInteger(0)
+        private const val PAYLOAD_SELECTION = "selection_only"
     }
 
-    private enum class FilterTab(val label: String) {
-        ALL("全部"),
-        TEXT("文字"),
-        IMAGE("图片"),
-        FAVORITE("置顶收藏")
+    private enum class FilterTab(val labelRes: Int) {
+        ALL(R.string.filter_all),
+        TEXT(R.string.filter_text),
+        IMAGE(R.string.filter_image),
+        FAVORITE(R.string.filter_favorite)
     }
 
     private var latestSnapshot: SyncBridgeClient.Snapshot = SyncBridgeClient.Snapshot(
@@ -104,9 +112,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var axBanner: LinearLayout
     private lateinit var filterBar: LinearLayout
+    private lateinit var searchBar: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var selectToggleBtn: TextView
+    private lateinit var selectionBar: LinearLayout
+    private lateinit var selectionCountView: TextView
+    private lateinit var selectAllBtn: TextView
+    private lateinit var deleteSelectedBtn: TextView
+    private lateinit var listFooter: TextView
     private val filterChipViews = LinkedHashMap<FilterTab, TextView>()
     private lateinit var countBadge: TextView
     private lateinit var recyclerView: RecyclerView
+    private lateinit var emptyStateScroll: ScrollView
     private lateinit var emptyStateBox: LinearLayout
     private lateinit var emptyTitleView: TextView
     private lateinit var emptyDescView: TextView
@@ -136,17 +153,32 @@ class MainActivity : AppCompatActivity() {
 
     private val stateObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
-            renderState()
+            scheduleAsyncSnapshotRefresh()
         }
     }
+    private var pendingSnapshotRefreshRunnable: Runnable? = null
+    private var lastRenderedStatusTone: StatusPresenter.Tone? = null
+    private var lastRenderedFilterTab: FilterTab? = null
+    private var lastComposerHasText: Boolean? = null
 
     private var activeFilter: FilterTab = FilterTab.ALL
     private var axBannerDismissed: Boolean = false
+    private var searchQuery: String = ""
+    private var selectionMode: Boolean = false
+    private var lastRenderedSelectionMode: Boolean = false
+    private var lastRenderedDeviceName: String = ""
+    private val selectedIds = LinkedHashSet<String>()
+    private lateinit var backInterceptCallback: OnBackPressedCallback
+    private var didShowGestureHint: Boolean = false
     private var lastStatusBarTopPx: Int = 0
+    private var lastSafeLeftPx: Int = 0
+    private var lastSafeRightPx: Int = 0
+    private var hasWindowInsetsApplied: Boolean = false
     private var wasImeVisible: Boolean = false
     // 冷启动首次获焦也自动检测一次手机剪贴板（尤其开启「在后台隐藏」UI 进程退出后再次点开 App 时立即同步刚复制的内容）
     private var pendingExternalResumeSync: Boolean = true
     private var suppressNextResumeClipboardSync: Boolean = false
+    private var lastForegroundWakeSyncAtMs: Long = 0L
 
     private val scanLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode != RESULT_OK) return@registerForActivityResult
@@ -163,10 +195,10 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             pushImageViaBridge(uri, isManual = true, fromClipboard = false) { status ->
                 when (status) {
-                    SyncEngine.PushStatus.SENT -> showFeedback("图片已同步到其他设备")
-                    SyncEngine.PushStatus.DUPLICATE -> showFeedback("相同图片已同步，无需重复发送")
-                    SyncEngine.PushStatus.OFFLINE -> showFeedback("尚未建立同步连接，请检查开关或网络")
-                    SyncEngine.PushStatus.FAILED -> showFeedback("图片同步失败，请检查网络连接")
+                    SyncEngine.PushStatus.SENT -> showFeedback(getString(R.string.push_image_sent))
+                    SyncEngine.PushStatus.DUPLICATE -> showFeedback(getString(R.string.push_image_duplicate))
+                    SyncEngine.PushStatus.OFFLINE -> showFeedback(getString(R.string.push_offline))
+                    SyncEngine.PushStatus.FAILED -> showFeedback(getString(R.string.push_image_failed))
                 }
             }
         }
@@ -191,26 +223,52 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             val savedIdx = savedInstanceState.getInt("active_filter", 0)
             activeFilter = FilterTab.entries.getOrElse(savedIdx) { FilterTab.ALL }
-            axBannerDismissed = savedInstanceState.getBoolean("ax_banner_dismissed", false)
         }
+        axBannerDismissed = UiPrefs.isAxBannerDismissed(this)
         buildContentView()
         if (savedInstanceState != null) {
             val draft = savedInstanceState.getString("composer_draft").orEmpty()
             if (draft.isNotEmpty()) composerInput.setText(draft)
+            val savedQuery = savedInstanceState.getString("search_query").orEmpty()
+            if (savedQuery.isNotEmpty()) {
+                searchQuery = savedQuery
+                searchBar.visibility = View.VISIBLE
+                searchInput.setText(savedQuery)
+                searchInput.setSelection(savedQuery.length)
+            }
         }
+
+        // 返回键优先退出多选或搜索态；常规态保持禁用以原生支持 Android 14+ 预测性返回手势
+        backInterceptCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                when {
+                    selectionMode -> exitSelectionMode()
+                    ::searchBar.isInitialized && searchBar.visibility == View.VISIBLE -> closeSearchBar()
+                }
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, backInterceptCallback)
+        syncBackInterceptState()
 
         handleIncomingIntent(intent)
         if (latestSnapshot.isEnabled && latestSnapshot.isConfigured) {
-            SyncBridgeClient.startIfNeeded(this)
+            val appCtx = applicationContext
+            bridgeIo.execute { runCatching { SyncBridgeClient.startIfNeeded(appCtx) } }
         }
-        renderState()
+        renderSnapshot(latestSnapshot)
 
         AppUpdateManager.pruneStaleApkCache(this)
+        val actRef = WeakReference(this)
+        val appCtx = applicationContext
         toastHandler.postDelayed({
-            if (!isFinishing && !isDestroyed) {
-                AppUpdateManager.checkForUpdateIfDue(this) { release ->
-                    refreshUpdateBadge(AppUpdateManager.currentState)
-                    maybePromptAvailableUpdate(release)
+            val act = actRef.get() ?: return@postDelayed
+            if (!act.isFinishing && !act.isDestroyed) {
+                AppUpdateManager.checkForUpdateIfDue(appCtx) { release ->
+                    val target = actRef.get() ?: return@checkForUpdateIfDue
+                    if (!target.isFinishing && !target.isDestroyed) {
+                        target.refreshUpdateBadge(AppUpdateManager.currentState)
+                        target.maybePromptAvailableUpdate(release)
+                    }
                 }
             }
         }, 1500L)
@@ -219,9 +277,11 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("active_filter", activeFilter.ordinal)
-        outState.putBoolean("ax_banner_dismissed", axBannerDismissed)
         if (::composerInput.isInitialized) {
             outState.putString("composer_draft", composerInput.text?.toString().orEmpty())
+        }
+        if (searchQuery.isNotEmpty()) {
+            outState.putString("search_query", searchQuery)
         }
     }
 
@@ -229,6 +289,32 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            when {
+                selectionMode -> {
+                    exitSelectionMode()
+                    return true
+                }
+                ::searchBar.isInitialized && searchBar.visibility == View.VISIBLE -> {
+                    closeSearchBar()
+                    return true
+                }
+            }
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_F && event?.isCtrlPressed == true) {
+            if (::workspaceContainer.isInitialized && workspaceContainer.visibility == View.VISIBLE) {
+                toggleSearchBar()
+                return true
+            }
+        }
+        return super.onKeyShortcut(keyCode, event)
     }
 
     override fun onStart() {
@@ -244,19 +330,19 @@ class MainActivity : AppCompatActivity() {
         }
         AppUpdateManager.addListener(updateBadgeListener)
         refreshUpdateBadge(AppUpdateManager.currentState)
-        renderState()
+        refreshSnapshotAsync(wakeIfDisconnected = true)
     }
 
     override fun onResume() {
         super.onResume()
         UiKit.applyExcludeFromRecents(this, latestSnapshot.hideFromRecents)
-        renderState()
     }
 
     override fun onStop() {
-        val snap = SyncBridgeClient.fetchSnapshot(this)
-        latestSnapshot = snap
+        val snap = latestSnapshot
         UiKit.applyExcludeFromRecents(this, snap.hideFromRecents)
+        pendingSnapshotRefreshRunnable?.let { toastHandler.removeCallbacks(it) }
+        pendingSnapshotRefreshRunnable = null
         if (stateObserverRegistered) {
             stateObserverRegistered = false
             runCatching { contentResolver.unregisterContentObserver(stateObserver) }
@@ -264,24 +350,26 @@ class MainActivity : AppCompatActivity() {
         AppUpdateManager.removeListener(updateBadgeListener)
         pendingExternalResumeSync = !suppressNextResumeClipboardSync
 
-        // 退到后台立刻释放缩略图缓存、RecyclerView 离屏缓存池并通知 :sync 清理闲置连接
+        // 退到后台立刻释放缩略图缓存、RecyclerView 离屏缓存池并在后台线程通知 :sync 清理闲置连接
         if (!isChangingConfigurations) {
             ThumbnailLoader.clearMemory()
             if (::recyclerView.isInitialized) {
                 recyclerView.recycledViewPool.clear()
             }
-            SyncBridgeClient.trimRemoteMemory(this)
+            val appCtx = applicationContext
+            runCatching { bridgeIo.execute { SyncBridgeClient.trimRemoteMemory(appCtx) } }
 
             // 开启「在后台隐藏」且非跳转相册/扫码/设置/正在下载更新等临时离开时，静置 4 秒后销毁前台 Activity 并退出空载 UI 进程，
             // 让手机后台真正只保留零界面极轻的 :sync 同步进程（0 View / 0 GL mtrack）
             if (snap.hideFromRecents && !suppressNextResumeClipboardSync && !isFinishing && !AppUpdateManager.isBusy && pendingInstallApk == null) {
                 releaseUiInBackgroundRunnable?.let { toastHandler.removeCallbacks(it) }
+                val actRef = WeakReference(this)
                 val task = Runnable {
-                    if (!isFinishing && !isDestroyed && !hasWindowFocus() && !AppUpdateManager.isBusy && pendingInstallApk == null) {
-                        val fresh = SyncBridgeClient.fetchSnapshot(this)
-                        if (fresh.hideFromRecents) {
-                            killUiProcessAfterDestroy = true
-                            runCatching { finishAndRemoveTask() }.onFailure { finish() }
+                    val act = actRef.get() ?: return@Runnable
+                    if (!act.isFinishing && !act.isDestroyed && !act.hasWindowFocus() && !AppUpdateManager.isBusy && act.pendingInstallApk == null) {
+                        if (act.latestSnapshot.hideFromRecents) {
+                            act.killUiProcessAfterDestroy = true
+                            runCatching { act.finishAndRemoveTask() }.onFailure { act.finish() }
                         }
                     }
                 }
@@ -293,10 +381,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        hideToastRunnable?.let { toastHandler.removeCallbacks(it) }
-        releaseUiInBackgroundRunnable?.let { toastHandler.removeCallbacks(it) }
+        toastHandler.removeCallbacksAndMessages(null)
         hideToastRunnable = null
         releaseUiInBackgroundRunnable = null
+        pendingSnapshotRefreshRunnable = null
         if (stateObserverRegistered) {
             stateObserverRegistered = false
             runCatching { contentResolver.unregisterContentObserver(stateObserver) }
@@ -321,15 +409,15 @@ class MainActivity : AppCompatActivity() {
         if (suppressNextResumeClipboardSync) {
             suppressNextResumeClipboardSync = false
             pendingExternalResumeSync = false
-            renderState()
+            refreshSnapshotAsync()
             return
         }
         if (pendingExternalResumeSync) {
             pendingExternalResumeSync = false
-            val snap = SyncBridgeClient.fetchSnapshot(this)
-            latestSnapshot = snap
+            val snap = latestSnapshot
             if (snap.isEnabled && snap.isConfigured) {
-                when (val payload = ClipboardBridge.readRawClipboard(this, skipOwnFileProvider = true)) {
+                // 主线程只轻量读取 primaryClip，图片流暂存与 SHA-256 全部放入后台单次流完成
+                when (val payload = ClipboardBridge.readRawClipboardLightweight(this, skipOwnFileProvider = true)) {
                     is ClipboardBridge.LocalClipboardPayload.Text ->
                         pushTextViaBridge(payload.value, isManual = false, fromClipboard = true, clipTs = payload.clipTimestamp)
                     is ClipboardBridge.LocalClipboardPayload.ImageUri ->
@@ -338,7 +426,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        renderState()
+        refreshSnapshotAsync()
     }
 
     private fun pushTextViaBridge(
@@ -349,11 +437,13 @@ class MainActivity : AppCompatActivity() {
         onResult: ((SyncEngine.PushStatus) -> Unit)? = null
     ) {
         val appCtx = applicationContext
+        val actRef = WeakReference(this)
         bridgeIo.execute {
             val status = SyncBridgeClient.pushTextSync(appCtx, text, isManual, fromClipboard, clipTs)
             if (onResult != null) {
-                runOnUiThread {
-                    if (!isDestroyed) onResult(status)
+                val act = actRef.get() ?: return@execute
+                act.runOnUiThread {
+                    if (!act.isDestroyed && !act.isFinishing) onResult(status)
                 }
             }
         }
@@ -368,29 +458,20 @@ class MainActivity : AppCompatActivity() {
         onResult: ((SyncEngine.PushStatus) -> Unit)? = null
     ) {
         val appCtx = applicationContext
+        val actRef = WeakReference(this)
         bridgeIo.execute {
-            // 相册选图或剪贴板 content:// 临时权限绑定在主 UI 进程，跨进程发往 :sync 前先转存至共享 cacheDir 防止 SecurityException
-            val staged = if (uri.scheme != "file") {
-                runCatching {
-                    val dir = File(appCtx.cacheDir, "clip_stage").apply { mkdirs() }
-                    val tmp = File(dir, "img_${System.currentTimeMillis()}.bin")
-                    appCtx.contentResolver.openInputStream(uri)?.use { input ->
-                        tmp.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    tmp.takeIf { it.exists() && it.length() > 0L }
-                }.getOrNull()
-            } else {
-                null
-            }
+            // 后台单次流完成图片暂存与 SHA-256 计算，杜绝主线程读大图与重复读盘两遍
+            val (staged, resolvedDigest) = ClipboardBridge.stageImageUriAndComputeDigest(appCtx, uri, digest)
             val targetUri = staged?.let { Uri.fromFile(it) } ?: uri
             val status = try {
-                SyncBridgeClient.pushImageSync(appCtx, targetUri, isManual, fromClipboard, clipTs, digest)
+                SyncBridgeClient.pushImageSync(appCtx, targetUri, isManual, fromClipboard, clipTs, resolvedDigest)
             } finally {
                 staged?.let { runCatching { it.delete() } }
             }
             if (onResult != null) {
-                runOnUiThread {
-                    if (!isDestroyed) onResult(status)
+                val act = actRef.get() ?: return@execute
+                act.runOnUiThread {
+                    if (!act.isDestroyed && !act.isFinishing) onResult(status)
                 }
             }
         }
@@ -425,22 +506,32 @@ class MainActivity : AppCompatActivity() {
                 suppressNextResumeClipboardSync = true
                 val type = intent.type ?: return
                 if (!latestSnapshot.isConfigured) {
-                    showFeedback("请先扫码配对或开启本机局域网主机")
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle(R.string.share_need_pair_title)
+                        .setMessage(R.string.share_need_pair_body)
+                        .setPositiveButton(R.string.settings_scan_pair) { _, _ -> startQRScanner() }
+                        .setNeutralButton(R.string.settings_manual_title) { _, _ -> openManualConfigSheet() }
+                        .setNegativeButton(R.string.common_cancel, null)
+                        .show()
                     return
                 }
                 if (type.startsWith("text/")) {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
                     if (sharedText.isNotEmpty()) {
                         pushTextViaBridge(sharedText, isManual = true) { status ->
-                            showPushStatusFeedback(status, "已同步到已连接设备")
+                            showPushStatusFeedback(status, getString(R.string.push_text_sent))
                         }
                     }
                 } else if (type.startsWith("image/")) {
+                    if (!latestSnapshot.syncImages) {
+                        showFeedback(getString(R.string.push_images_disabled))
+                        return
+                    }
                     @Suppress("DEPRECATION")
                     val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                     if (uri != null) {
                         pushImageViaBridge(uri, isManual = true) { status ->
-                            showPushStatusFeedback(status, "图片已同步到已连接设备")
+                            showPushStatusFeedback(status, getString(R.string.push_image_sent_connected))
                         }
                     }
                 }
@@ -451,24 +542,41 @@ class MainActivity : AppCompatActivity() {
     private fun applyScannedPairing(raw: String) {
         val cfg = AnShotCrypto.parsePairingString(raw)
         if (cfg == null) {
-            showFeedback("未识别配对二维码，请扫描 anShot 配对二维码")
+            showFeedback(getString(R.string.pair_not_recognized))
             return
         }
+        if (latestSnapshot.isConfigured) {
+            // 覆盖已有配对会清空本机全部同步记录，必须先展示目标地址并二次确认
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.dialog_repair_title)
+                .setMessage(getString(R.string.dialog_repair_body, displayHost(cfg.serverUrl)))
+                .setPositiveButton(R.string.dialog_repair_ok) { _, _ -> commitPairing(cfg) }
+                .setNegativeButton(R.string.common_cancel, null)
+                .show()
+            return
+        }
+        commitPairing(cfg)
+    }
+
+    private fun commitPairing(cfg: AnShotCrypto.PairingConfig) {
         val ok = SyncBridgeClient.applyPairing(this, cfg)
         renderState()
         if (ok) {
-            showFeedback("配对成功，已开启实时同步")
+            showFeedback(getString(R.string.pair_success))
         } else {
-            showFeedback("保存配对配置失败，请重试")
+            showFeedback(getString(R.string.pair_save_failed))
         }
     }
+
+    private fun displayHost(url: String): String =
+        url.removePrefix("https://").removePrefix("http://").ifEmpty { url }
 
     private fun showPushStatusFeedback(status: SyncEngine.PushStatus, successMsg: String) {
         when (status) {
             SyncEngine.PushStatus.SENT -> showFeedback(successMsg)
-            SyncEngine.PushStatus.DUPLICATE -> showFeedback("相同内容已同步，无需重复发送")
-            SyncEngine.PushStatus.OFFLINE -> showFeedback("尚未建立同步连接，请检查开关或网络")
-            SyncEngine.PushStatus.FAILED -> showFeedback("发送失败，请检查网络连接")
+            SyncEngine.PushStatus.DUPLICATE -> showFeedback(getString(R.string.push_duplicate))
+            SyncEngine.PushStatus.OFFLINE -> showFeedback(getString(R.string.push_offline))
+            SyncEngine.PushStatus.FAILED -> showFeedback(getString(R.string.push_failed))
         }
     }
 
@@ -494,16 +602,16 @@ class MainActivity : AppCompatActivity() {
         if (enable) {
             showFeedback(
                 if (fresh.localHostLanUrl.isNotEmpty()) {
-                    "本机局域网主机已就绪，扫码即可同步"
+                    getString(R.string.local_host_ready)
                 } else {
-                    "本机主机已开启，连接 Wi-Fi 或热点后可扫码"
+                    getString(R.string.local_host_wait_wifi)
                 }
             )
             if (openQRAfterEnable) {
                 openShareQRSheet()
             }
         } else {
-            showFeedback("已关闭本机局域网主机")
+            showFeedback(getString(R.string.local_host_off))
         }
         return fresh
     }
@@ -516,7 +624,7 @@ class MainActivity : AppCompatActivity() {
             onRefreshSnapshot = {
                 val snap = SyncBridgeClient.fetchSnapshot(this)
                 latestSnapshot = snap
-                renderState()
+                renderSnapshot(snap)
                 snap
             },
             onToggleLocalHost = { enable ->
@@ -535,10 +643,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun openSettingsSheet(autoStartDownload: AppUpdateManager.ReleaseInfo? = null) {
         latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
-        SyncSheets.showSettingsSheet(
+        SettingsSheet.show(
             activity = this,
             snapshot = latestSnapshot,
             isAccessibilityEnabled = { isAccessibilityEnabled() },
+            onRefreshSnapshot = {
+                val snap = SyncBridgeClient.fetchSnapshot(this)
+                latestSnapshot = snap
+                renderSnapshot(snap)
+                snap
+            },
             onRequestNotificationPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -553,8 +667,17 @@ class MainActivity : AppCompatActivity() {
             onToggleLocalHost = { enable ->
                 toggleLocalHostMode(enable, openQRAfterEnable = enable)
             },
-            onOpenManualConfig = { openManualConfigSheet() },
-            onStateChanged = { renderState() },
+            onOpenManualConfig = { focusAccessKey -> openManualConfigSheet(focusAccessKey = focusAccessKey) },
+            onRegeneratePassphrase = {
+                SyncBridgeClient.regeneratePassphrase(this)
+                renderState()
+            },
+            onClearHistory = {
+                SyncBridgeClient.clearHistory(this)
+                renderState()
+                showFeedback(getString(R.string.list_cleared_history))
+            },
+            onStateChanged = { scheduleAsyncSnapshotRefresh() },
             onFeedback = { showFeedback(it) },
             autoStartDownload = autoStartDownload
         )
@@ -571,16 +694,16 @@ class MainActivity : AppCompatActivity() {
         if (AppUpdateManager.isReleaseSkipped(this, release)) return
         didPromptUpdateThisSession = true
         val sizePart = AppUpdateManager.formatFileSize(release.apkSizeBytes).let {
-            if (it.isNotEmpty()) "（约 $it）" else ""
+            if (it.isNotEmpty()) getString(R.string.update_size_part, it) else ""
         }
         MaterialAlertDialogBuilder(this)
-            .setTitle("发现新版本 ${release.displayTitle}")
-            .setMessage("当前版本 ${AppUpdateManager.currentVersionLabel}，可直接在应用内下载校验并覆盖升级$sizePart。")
-            .setPositiveButton("立即更新") { _, _ ->
+            .setTitle(getString(R.string.update_found_title, release.displayTitle))
+            .setMessage(getString(R.string.update_found_body, AppUpdateManager.currentVersionLabel, sizePart))
+            .setPositiveButton(getString(R.string.update_now)) { _, _ ->
                 openSettingsSheet(autoStartDownload = release)
             }
-            .setNegativeButton("稍后再说", null)
-            .setNeutralButton("忽略此版本") { _, _ ->
+            .setNegativeButton(getString(R.string.update_later), null)
+            .setNeutralButton(getString(R.string.update_skip)) { _, _ ->
                 AppUpdateManager.skipRelease(this, release)
                 refreshUpdateBadge(AppUpdateManager.UpdateState.Idle)
             }
@@ -589,23 +712,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestInstallApk(apkFile: File) {
         if (!apkFile.isFile) {
-            showFeedback("安装包不存在，请重新下载")
+            showFeedback(getString(R.string.install_apk_missing))
             return
         }
         if (!AppUpdateManager.canInstallPackages(this)) {
             pendingInstallApk = apkFile
             MaterialAlertDialogBuilder(this)
-                .setTitle("允许安装更新")
-                .setMessage("请在系统设置中允许「anShot 同步」安装未知应用，开启后将自动继续覆盖安装。")
-                .setPositiveButton("前往开启") { _, _ ->
+                .setTitle(getString(R.string.install_perm_title))
+                .setMessage(getString(R.string.install_perm_body))
+                .setPositiveButton(getString(R.string.install_perm_go)) { _, _ ->
                     suppressNextResumeClipboardSync = true
                     runCatching {
                         installPermLauncher.launch(AppUpdateManager.buildInstallPermissionSettingsIntent(this))
                     }.onFailure {
-                        showFeedback("无法打开安装授权页面")
+                        showFeedback(getString(R.string.install_perm_failed))
                     }
                 }
-                .setNegativeButton("取消") { _, _ ->
+                .setNegativeButton(getString(R.string.common_cancel)) { _, _ ->
                     pendingInstallApk = null
                 }
                 .show()
@@ -619,15 +742,16 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             startActivity(AppUpdateManager.buildInstallApkIntent(this, apkFile))
         }.onFailure {
-            showFeedback("无法调起系统安装器：${it.localizedMessage ?: "请前往发布页手动安装"}")
+            showFeedback(getString(R.string.install_launch_failed, it.localizedMessage ?: getString(R.string.install_manual_hint)))
         }
     }
 
-    private fun openManualConfigSheet() {
+    private fun openManualConfigSheet(focusAccessKey: Boolean = false) {
         latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
         SyncSheets.showManualConfigSheet(
             activity = this,
             snapshot = latestSnapshot,
+            focusAccessKey = focusAccessKey,
             onSaved = { renderState() },
             onCopyText = { text, msg -> copyConfigTextLocally(text, msg) },
             onFeedback = { showFeedback(it) }
@@ -642,32 +766,75 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 「复制后自动同步」前置说明：先讲清只在你点复制时读剪贴板，确认后才跳系统无障碍设置页。
+     */
+    private fun promptEnableAutoCopy() {
+        if (isFinishing || isDestroyed) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.settings_auto_copy_explain_title)
+            .setMessage(R.string.settings_auto_copy_explain_body)
+            .setPositiveButton(R.string.settings_auto_copy_explain_go) { _, _ ->
+                suppressNextResumeClipboardSync = true
+                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                    .onFailure { showFeedback(getString(R.string.settings_open_accessibility_failed)) }
+            }
+            .setNegativeButton(R.string.common_cancel, null)
+            .show()
+    }
+
+    /**
      * 清除底部输入框焦点（并按需收起软键盘），避免键盘收起或点击列表后仍滞留蓝色聚焦外框。
      */
     private fun clearComposerFocus(hideKeyboard: Boolean = false) {
+        val focused = currentFocus
         if (::composerInput.isInitialized && composerInput.hasFocus()) {
             composerInput.clearFocus()
             rootContainer.requestFocus()
         }
-        if (hideKeyboard && ::composerInput.isInitialized) {
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.hideSoftInputFromWindow(composerInput.windowToken, 0)
+        if (::searchInput.isInitialized && searchInput.hasFocus()) {
+            searchInput.clearFocus()
+            rootContainer.requestFocus()
+        }
+        if (hideKeyboard) {
+            val token = focused?.windowToken ?: if (::composerInput.isInitialized) composerInput.windowToken else null
+            if (token != null) {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(token, 0)
+            }
+        }
+    }
+
+    private fun applyFloatingToastMargins() {
+        if (!::floatingToast.isInitialized) return
+        val (safeTop, safeLeft, safeRight) = if (hasWindowInsetsApplied) {
+            Triple(lastStatusBarTopPx, lastSafeLeftPx, lastSafeRightPx)
+        } else {
+            UiKit.resolveSafeTopLeftRight(rootContainer, this)
+        }
+        val isCompactH = WindowLayout.isCompactHeight(this)
+        val lp = floatingToast.layoutParams as FrameLayout.LayoutParams
+        val targetTop = safeTop + UiKit.dp(this, if (isCompactH) 8 else 12)
+        val targetStart = safeLeft + UiKit.dp(this, 20)
+        val targetEnd = safeRight + UiKit.dp(this, 20)
+        if (lp.topMargin != targetTop || lp.marginStart != targetStart || lp.marginEnd != targetEnd) {
+            lp.topMargin = targetTop
+            lp.marginStart = targetStart
+            lp.marginEnd = targetEnd
+            floatingToast.layoutParams = lp
         }
     }
 
     /**
      * 自研灵动顶部悬浮胶囊轻提示：
-     * 精准悬浮于顶栏正中区域（避让下方橙色引导 Banner，不再与横幅文字叠层打架），
+     * 严格避让状态栏与前置挖孔摄像头（含冷启动首帧兜底与横屏左右挖孔避让），
      * 附带柔和翠绿成功微标，彻底告别中置黑砖 Snackbar。
+     *
+     * 显示时长按字数计算（`1800 + 60 × 字数`，上限 6 秒），且胶囊可点击立即关闭。
      */
     private fun showFeedback(message: String) {
         hideToastRunnable?.let { toastHandler.removeCallbacks(it) }
         floatingToastText.text = message
-        val lp = floatingToast.layoutParams as FrameLayout.LayoutParams
-        val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val topAnchor = lastStatusBarTopPx + UiKit.dp(this, if (isLand) 6 else 10)
-        lp.topMargin = topAnchor
-        floatingToast.layoutParams = lp
+        applyFloatingToastMargins()
 
         floatingToast.animate().cancel()
         if (floatingToast.visibility != View.VISIBLE) {
@@ -690,36 +857,47 @@ class MainActivity : AppCompatActivity() {
                 .start()
         }
         hideToastRunnable = hideTask
-        toastHandler.postDelayed(hideTask, 1900L)
+        val durationMs = (1800L + 60L * message.length).coerceAtMost(6000L)
+        toastHandler.postDelayed(hideTask, durationMs)
     }
 
     private fun pushCurrentClipboardManually() {
-        when (val p = ClipboardBridge.readRawClipboard(this, skipOwnFileProvider = false)) {
+        when (val p = ClipboardBridge.readRawClipboardLightweight(this, skipOwnFileProvider = false)) {
             is ClipboardBridge.LocalClipboardPayload.Text -> {
                 pushTextViaBridge(p.value, isManual = true, fromClipboard = true, clipTs = p.clipTimestamp) { status ->
-                    showPushStatusFeedback(status, "已将手机剪贴板同步发出")
+                    showPushStatusFeedback(status, getString(R.string.clip_text_sent))
                 }
             }
             is ClipboardBridge.LocalClipboardPayload.ImageUri -> {
+                if (!latestSnapshot.syncImages) {
+                    showFeedback(getString(R.string.push_images_disabled))
+                    return
+                }
                 pushImageViaBridge(p.uri, isManual = true, fromClipboard = true, clipTs = p.clipTimestamp, digest = p.digest) { status ->
-                    showPushStatusFeedback(status, "已将剪贴板图片同步发出")
+                    showPushStatusFeedback(status, getString(R.string.clip_image_sent))
                 }
             }
-            null -> showFeedback("当前手机剪贴板为空")
+            null -> showFeedback(getString(R.string.clip_empty))
         }
     }
 
     private fun copyItemToClipboard(item: SyncedItem) {
+        val appCtx = applicationContext
         if (item.kind == "image" && !item.localImagePath.isNullOrEmpty()) {
             val file = File(item.localImagePath)
-            SyncBridgeClient.markClipboardImageWritten(this, file, item.contentDigest)
-            ClipboardBridge.writeRemoteImage(this, file, item.contentDigest)
-            showFeedback("图片已复制，可直接粘贴")
+            val preDigest = item.contentDigest
+            bridgeIo.execute {
+                val digest = preDigest.takeIf { it.isNotEmpty() }
+                    ?: runCatching { file.inputStream().use { SyncDeduplicator.imageStreamDigest(it) } }.getOrDefault("")
+                SyncBridgeClient.markClipboardImageWritten(appCtx, file, digest)
+                ClipboardBridge.writeRemoteImage(appCtx, file, digest)
+            }
+            showFeedback(getString(R.string.copy_image_done))
         } else {
             val text = item.textContent.ifEmpty { item.title }
-            SyncBridgeClient.markClipboardWritten(this, text)
-            ClipboardBridge.writeRemoteText(this, text)
-            showFeedback("已复制到系统剪贴板")
+            bridgeIo.execute { SyncBridgeClient.markClipboardWritten(appCtx, text) }
+            ClipboardBridge.writeRemoteText(appCtx, text)
+            showFeedback(getString(R.string.copy_text_done))
         }
     }
 
@@ -734,13 +912,62 @@ class MainActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         suppressNextResumeClipboardSync = true
-        startActivity(Intent.createChooser(share, "保存或分享图片"))
+        startActivity(Intent.createChooser(share, getString(R.string.share_image_chooser)))
     }
 
     // ==================== 响应式状态渲染 ====================
 
+    /** 60ms 合并防抖，把后台 STATE_URI 连发通知合并为单次异步快照拉取，避免主线程 IPC 风暴。 */
+    private fun scheduleAsyncSnapshotRefresh() {
+        pendingSnapshotRefreshRunnable?.let { toastHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingSnapshotRefreshRunnable = null
+            refreshSnapshotAsync()
+        }
+        pendingSnapshotRefreshRunnable = task
+        toastHandler.postDelayed(task, 60L)
+    }
+
+    /** 在后台 bridgeIo 线程跨进程拉取最新快照，回主线程纯内存渲染（零主线程 Binder 阻塞）。 */
+    private fun refreshSnapshotAsync(wakeIfDisconnected: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        val appCtx = applicationContext
+        val actRef = WeakReference(this)
+        runCatching {
+            bridgeIo.execute {
+                val snap = SyncBridgeClient.fetchSnapshot(appCtx)
+                if (wakeIfDisconnected &&
+                    snap.isEnabled &&
+                    snap.isConfigured &&
+                    !snap.status.connected &&
+                    snap.status.state != SyncState.SEARCHING &&
+                    snap.status.state != SyncState.CONNECTING &&
+                    snap.status.errorCode != SyncErrorCode.AUTH_403
+                ) {
+                    val act = actRef.get()
+                    val nowMs = System.currentTimeMillis()
+                    if (act != null && (nowMs - act.lastForegroundWakeSyncAtMs) >= 3_000L) {
+                        act.lastForegroundWakeSyncAtMs = nowMs
+                        runCatching { SyncBridgeClient.syncNow(appCtx) }
+                    }
+                }
+                val act = actRef.get() ?: return@execute
+                act.runOnUiThread {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.renderSnapshot(snap)
+                    }
+                }
+            }
+        }
+    }
+
     private fun renderState() {
         val snap = SyncBridgeClient.fetchSnapshot(this)
+        renderSnapshot(snap)
+    }
+
+    /** 纯内存视图渲染：绝不发起跨进程 Binder IPC，供搜索/筛选/多选等本地交互零延迟重绘。 */
+    private fun renderSnapshot(snap: SyncBridgeClient.Snapshot) {
         latestSnapshot = snap
         val configured = snap.isConfigured
         onboardingScroll.visibility = if (configured) View.GONE else View.VISIBLE
@@ -748,75 +975,111 @@ class MainActivity : AppCompatActivity() {
         if (!configured) return
 
         val st = snap.status
-        val (dotColorRes, pillBgRes, textColorRes, shortLabel) = when {
-            !snap.isEnabled -> Quad(R.color.status_offline, R.color.status_offline_soft, R.color.text_secondary, "已暂停")
-            snap.localHostEnabled && st.connected -> {
-                val peerPart = if (st.peers > 1) " · ${st.peers}台" else ""
-                Quad(R.color.status_online, R.color.status_online_soft, R.color.status_online, "本机主机$peerPart")
-            }
-            st.connected -> {
-                val rtt = st.rttMs?.let { " · ${it}ms" }.orEmpty()
-                Quad(R.color.status_online, R.color.status_online_soft, R.color.status_online, "已连接$rtt")
-            }
-            st.label.contains("寻找") -> Quad(R.color.status_warn, R.color.status_warn_soft, R.color.status_warn, "寻找设备…")
-            else -> Quad(R.color.status_warn, R.color.status_warn_soft, R.color.status_warn, "连接中…")
+        val pres = StatusPresenter.present(st, snap.isEnabled, snap.isConfigured)
+        val toneColor = UiKit.toneColor(this, pres.tone)
+        if (lastRenderedStatusTone != pres.tone) {
+            lastRenderedStatusTone = pres.tone
+            statusDot.background = UiKit.roundedBg(this, toneColor, 4f)
+            statusPill.background = UiKit.rippleRounded(this, UiKit.toneSoftColor(this, pres.tone), 99f)
+            statusText.setTextColor(toneColor)
         }
-        statusDot.background = UiKit.roundedBg(this, UiKit.color(this, dotColorRes), 4f)
-        statusPill.background = UiKit.rippleRounded(this, UiKit.color(this, pillBgRes), 99f)
-        statusText.text = shortLabel
-        statusText.setTextColor(UiKit.color(this, textColorRes))
+        statusText.text = StatusPresenter.resolve(this, pres.pill)
 
         val showAx = snap.isEnabled && !axBannerDismissed && !isAccessibilityEnabled()
         axBanner.visibility = if (showAx) View.VISIBLE else View.GONE
 
-        filterChipViews.forEach { (tab, chip) ->
-            val selected = tab == activeFilter
-            chip.background = UiKit.rippleRounded(
-                this,
-                UiKit.color(this, if (selected) R.color.brand_accent else R.color.bg_surface),
-                99f,
-                strokeWidthPx = if (selected) 0 else maxOf(1, UiKit.dp(this, 1)),
-                strokeColor = UiKit.color(this, R.color.stroke_subtle)
-            )
-            chip.setTextColor(UiKit.color(this, if (selected) R.color.brand_on_accent else R.color.text_secondary))
-            chip.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
+        if (lastRenderedFilterTab != activeFilter) {
+            lastRenderedFilterTab = activeFilter
+            filterChipViews.forEach { (tab, chip) ->
+                val selected = tab == activeFilter
+                chip.background = UiKit.rippleRounded(
+                    this,
+                    UiKit.color(this, if (selected) R.color.brand_accent else R.color.bg_surface),
+                    99f,
+                    strokeWidthPx = if (selected) 0 else maxOf(1, UiKit.dp(this, 1)),
+                    strokeColor = UiKit.color(this, R.color.stroke_subtle)
+                )
+                chip.setTextColor(UiKit.color(this, if (selected) R.color.brand_on_accent else R.color.text_secondary))
+                chip.typeface = if (selected) Typography.mediumBold else Typeface.DEFAULT
+            }
         }
 
         val allItems = snap.items
-        val filtered = when (activeFilter) {
+        val byFilter = when (activeFilter) {
             FilterTab.ALL -> allItems
             FilterTab.TEXT -> allItems.filter { it.kind != "image" }
             FilterTab.IMAGE -> allItems.filter { it.kind == "image" }
             FilterTab.FAVORITE -> allItems.filter { it.isPinned || it.isFavorite }
         }
-        countBadge.text = if (filtered.isEmpty()) "" else "${filtered.size} 条"
-        adapter.submitList(filtered)
+        val q = searchQuery
+        val filtered = if (q.isEmpty()) {
+            byFilter
+        } else {
+            byFilter.filter { item ->
+                item.title.contains(q, ignoreCase = true) ||
+                    item.textContent.contains(q, ignoreCase = true) ||
+                    item.sourceAppName.contains(q, ignoreCase = true)
+            }
+        }
+        var forceRebind = false
+        if (selectionMode) {
+            val visibleIds = filtered.map { it.id }.toSet()
+            if (selectedIds.retainAll(visibleIds)) forceRebind = true
+        }
+        // 多选态或本机设备名变化必须强制重绑：DiffUtil 只比较条目自身字段，不会因外部展示态变化而重绘
+        if (selectionMode != lastRenderedSelectionMode) {
+            lastRenderedSelectionMode = selectionMode
+            forceRebind = true
+        }
+        if (snap.deviceName != lastRenderedDeviceName) {
+            lastRenderedDeviceName = snap.deviceName
+            forceRebind = true
+        }
+        countBadge.text = if (filtered.isEmpty()) "" else getString(R.string.list_count, filtered.size)
+        selectToggleBtn.visibility = if (allItems.isEmpty()) View.GONE else View.VISIBLE
+        if (forceRebind) {
+            // 直接替换数据并执行单次重绑，避免先 notifyDataSetChanged 又立刻跑 DiffUtil 造成双重刷新
+            adapter.replaceDataAndRebind(filtered)
+        } else {
+            adapter.submitList(filtered)
+        }
+        renderSelectionBar()
+        listFooter.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
 
         val isEmpty = filtered.isEmpty()
-        emptyStateBox.visibility = if (isEmpty) View.VISIBLE else View.GONE
+        emptyStateScroll.visibility = if (isEmpty) View.VISIBLE else View.GONE
         recyclerView.visibility = if (isEmpty) View.GONE else View.VISIBLE
         if (isEmpty) {
             if (allItems.isEmpty()) {
                 if (snap.localHostEnabled) {
-                    emptyTitleView.text = if (st.peers > 1) "本机主机 · ${st.peers} 台设备在线" else "本机局域网主机已就绪"
-                    emptyDescView.text = "点击下方出示二维码，让另一台手机、iPhone 或电脑扫码\n即可免服务器实时互通文字与图片"
+                    emptyTitleView.text = if (st.peers > 1) getString(R.string.empty_local_host_peers, st.peers) else getString(R.string.empty_local_host_ready)
+                    emptyDescView.text = getString(R.string.empty_local_host_desc)
                     emptyShowQRBtn.visibility = View.VISIBLE
                 } else {
-                    emptyTitleView.text = if (st.connected) "同步已就绪" else "等待同步记录"
-                    emptyDescView.text = "在任意已配对设备复制文字或截图\n将实时同步并写入手机剪贴板"
+                    emptyTitleView.text = if (st.connected) getString(R.string.empty_ready) else getString(R.string.empty_waiting)
+                    emptyDescView.text = getString(R.string.empty_waiting_desc)
                     emptyShowQRBtn.visibility = View.VISIBLE
                 }
                 emptyQuickSendBtn.visibility = View.VISIBLE
+            } else if (q.isNotEmpty()) {
+                emptyTitleView.text = getString(R.string.list_search_empty_title)
+                emptyDescView.text = getString(R.string.list_search_empty_desc)
+                emptyShowQRBtn.visibility = View.GONE
+                emptyQuickSendBtn.visibility = View.GONE
             } else {
-                emptyTitleView.text = "当前分类暂无记录"
-                emptyDescView.text = "切换到「全部」可查看其余 ${allItems.size} 条已同步内容。"
+                emptyTitleView.text = getString(R.string.empty_filter_title)
+                emptyDescView.text = getString(R.string.empty_filter_desc, allItems.size)
                 emptyShowQRBtn.visibility = View.GONE
                 emptyQuickSendBtn.visibility = View.GONE
             }
         }
-    }
 
-    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+        if (!didShowGestureHint && filtered.isNotEmpty() && !UiPrefs.isGestureHintShown(this)) {
+            didShowGestureHint = true
+            UiPrefs.setGestureHintShown(this, true)
+            showFeedback(getString(R.string.list_gesture_hint))
+        }
+    }
 
     // ==================== 主界面构建与全面屏安全区适配 ====================
 
@@ -837,13 +1100,13 @@ class MainActivity : AppCompatActivity() {
                 Color.TRANSPARENT,
                 cornerDp,
                 strokeWidthPx = maxOf(1, UiKit.dp(this@MainActivity, 1)),
-                strokeColor = Color.parseColor("#28FFFFFF")
+                strokeColor = UiKit.color(this@MainActivity, R.color.on_scrim_fill)
             )
         }
     }
 
     private fun buildContentView() {
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val isCompactH = WindowLayout.isCompactHeight(this)
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(UiKit.color(this@MainActivity, R.color.bg_canvas))
             isFocusable = true
@@ -864,18 +1127,17 @@ class MainActivity : AppCompatActivity() {
         rootContainer.addView(contentColumn)
 
         // 顶层灵动悬浮胶囊轻提示（带柔和翠绿成功微标，悬于顶栏正中避开橙色 Banner）
-        val dark = UiKit.isDarkMode(this)
         floatingToastText = TextView(this).apply {
             textSize = 13.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(if (dark) Color.parseColor("#0F172A") else Color.WHITE)
+            typeface = Typography.medium
+            setTextColor(UiKit.color(this@MainActivity, R.color.text_toast))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
         val toastCheckDot = FrameLayout(this).apply {
             val s = UiKit.dp(this@MainActivity, 18)
             layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = UiKit.dp(this@MainActivity, 8) }
-            background = UiKit.roundedBg(this@MainActivity, Color.parseColor(if (dark) "#16A34A" else "#22C55E"), 9f)
+            background = UiKit.roundedBg(this@MainActivity, UiKit.color(this@MainActivity, R.color.toast_check), 9f)
             addView(ImageView(this@MainActivity).apply {
                 val inner = UiKit.dp(this@MainActivity, 11)
                 layoutParams = FrameLayout.LayoutParams(inner, inner, Gravity.CENTER)
@@ -889,7 +1151,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 8))
             background = UiKit.roundedBg(
                 this@MainActivity,
-                if (dark) Color.parseColor("#F2F1F5F9") else Color.parseColor("#EC161E2E"),
+                UiKit.color(this@MainActivity, R.color.bg_toast),
                 99f
             )
             elevation = UiKit.dpF(this@MainActivity, 10f)
@@ -900,6 +1162,14 @@ class MainActivity : AppCompatActivity() {
             addView(toastCheckDot)
             addView(floatingToastText)
             visibility = View.GONE
+            // 轻点胶囊立即关闭，长文案不必等计时结束
+            setOnClickListener {
+                hideToastRunnable?.let { r -> toastHandler.removeCallbacks(r) }
+                hideToastRunnable = null
+                animate().alpha(0f).setDuration(140L)
+                    .withEndAction { visibility = View.GONE }
+                    .start()
+            }
         }
         rootContainer.addView(floatingToast)
 
@@ -908,6 +1178,10 @@ class MainActivity : AppCompatActivity() {
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             lastStatusBarTopPx = sys.top
+            lastSafeLeftPx = sys.left
+            lastSafeRightPx = sys.right
+            hasWindowInsetsApplied = true
+            applyFloatingToastMargins()
 
             val imeVisible = ime.bottom > 0
             if (wasImeVisible && !imeVisible) {
@@ -915,9 +1189,9 @@ class MainActivity : AppCompatActivity() {
             }
             wasImeVisible = imeVisible
 
-            val composerMinBottom = if (isLandscape) 14 else 22
+            val composerMinBottom = if (isCompactH) 14 else 22
             val composerBottom = if (imeVisible) {
-                ime.bottom + UiKit.dp(this, if (isLandscape) 6 else 10)
+                ime.bottom + UiKit.dp(this, if (isCompactH) 6 else 10)
             } else {
                 maxOf(sys.bottom + UiKit.dp(this, 10), UiKit.dp(this, composerMinBottom))
             }
@@ -925,16 +1199,16 @@ class MainActivity : AppCompatActivity() {
 
             onboardingScroll.setPadding(
                 sys.left + UiKit.dp(this, 24),
-                sys.top + UiKit.dp(this, if (isLandscape) 16 else 28),
+                sys.top + UiKit.dp(this, if (isCompactH) 16 else 28),
                 sys.right + UiKit.dp(this, 24),
                 onboardingBottom
             )
 
             topBar.setPadding(
                 sys.left,
-                sys.top + UiKit.dp(this, if (isLandscape) 6 else 10),
+                sys.top + UiKit.dp(this, if (isCompactH) 6 else 10),
                 sys.right,
-                UiKit.dp(this, if (isLandscape) 6 else 10)
+                UiKit.dp(this, if (isCompactH) 6 else 10)
             )
 
             middleWrap.setPadding(sys.left, 0, sys.right, 0)
@@ -953,130 +1227,184 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildOnboardingView(): ScrollView {
-        val wide = resources.configuration.screenWidthDp >= 640
-        val innerWidth = if (wide) UiKit.dp(this, 560) else ViewGroup.LayoutParams.MATCH_PARENT
-        val inner = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = FrameLayout.LayoutParams(innerWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
-        }
-
-        inner.addView(UiKit.spaceY(this, 28))
-
-        inner.addView(makeBrandLogoView(sizeDp = 74, cornerDp = 18f).apply {
-            layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@MainActivity, 74), UiKit.dp(this@MainActivity, 74)).apply {
-                bottomMargin = UiKit.dp(this@MainActivity, 18)
-            }
-            elevation = UiKit.dpF(this@MainActivity, 8f)
-        })
-
-        inner.addView(TextView(this).apply {
-            text = "anShot 同步"
-            textSize = 25f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
-            gravity = Gravity.CENTER
-        })
-
-        inner.addView(TextView(this).apply {
-            text = "跨设备实时互通剪贴板与截图\n手机、iPhone 与 Mac 一端复制，多端粘贴"
-            textSize = 14.5f
-            setLineSpacing(UiKit.dpF(this@MainActivity, 3f), 1f)
-            setTextColor(UiKit.color(this@MainActivity, R.color.text_secondary))
-            gravity = Gravity.CENTER
-            setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 28))
-        })
+        val useTwoPane = WindowLayout.useTwoPane(this)
+        val mediumWide = WindowLayout.widthDp(this) >= 600
 
         val featureCard = UiKit.makeCard(this, cornerDp = 20f, elevated = true).apply {
-            setPadding(UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 16))
+            setPadding(UiKit.dp(this@MainActivity, 20), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 20), UiKit.dp(this@MainActivity, 18))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = UiKit.dp(this@MainActivity, 24)
+                if (!useTwoPane) bottomMargin = UiKit.dp(this@MainActivity, 24)
             }
         }
         val features = listOf(
-            "① 扫一扫即刻加入同步" to "支持扫描 Mac 或另一台手机出示的配对二维码，1 秒完成加密配对",
-            "② 无需 Mac 也能独立使用" to "开启「本机局域网主机」或填写自部署服务器，亮出二维码让其他手机/iPhone 扫码直连",
-            "③ 全平台端到端加密互通" to "文字、链接、色值与高清图片双向实时同步，自动写入剪贴板"
+            getString(R.string.onboarding_f1_title) to getString(R.string.onboarding_f1_desc),
+            getString(R.string.onboarding_f2_title) to getString(R.string.onboarding_f2_desc),
+            getString(R.string.onboarding_f3_title) to getString(R.string.onboarding_f3_desc)
         )
         features.forEachIndexed { idx, (head, desc) ->
-            if (idx > 0) featureCard.addView(UiKit.spaceY(this, 14))
+            if (idx > 0) featureCard.addView(UiKit.spaceY(this, if (useTwoPane) 18 else 14))
             featureCard.addView(TextView(this).apply {
                 text = head
-                textSize = 14.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                textSize = if (useTwoPane) 15.5f else 14.5f
+                typeface = Typography.mediumBold
                 setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
             })
             featureCard.addView(TextView(this).apply {
                 text = desc
-                textSize = 13f
+                textSize = if (useTwoPane) 13.5f else 13f
+                setLineSpacing(UiKit.dpF(this@MainActivity, 3f), 1f)
                 setTextColor(UiKit.color(this@MainActivity, R.color.text_secondary))
-                setPadding(0, UiKit.dp(this@MainActivity, 2), 0, 0)
+                setPadding(0, UiKit.dp(this@MainActivity, 3), 0, 0)
             })
         }
-        inner.addView(featureCard)
 
-        inner.addView(
-            UiKit.makeActionButton(
-                this,
-                label = "扫一扫加入同步",
-                primary = true,
-                iconRes = R.drawable.ic_qr_scan,
-                heightDp = 52,
-                cornerDp = 16f
-            ) { startQRScanner() }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val ctaBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(
+                UiKit.makeActionButton(
+                    this@MainActivity,
+                    label = getString(R.string.onboarding_scan_cta),
+                    primary = true,
+                    iconRes = R.drawable.ic_qr_scan,
+                    heightDp = 52,
+                    cornerDp = 16f
+                ) { startQRScanner() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+            )
+            addView(UiKit.spaceY(this@MainActivity, 10))
+            addView(
+                UiKit.makeActionButton(
+                    this@MainActivity,
+                    label = getString(R.string.onboarding_local_host_cta),
+                    primary = false,
+                    iconRes = R.drawable.ic_wifi_host,
+                    heightDp = 48,
+                    cornerDp = 15f
+                ) { toggleLocalHostMode(enable = true, openQRAfterEnable = true) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+            )
+            addView(UiKit.spaceY(this@MainActivity, 10))
+            addView(
+                UiKit.makeActionButton(
+                    this@MainActivity,
+                    label = getString(R.string.onboarding_manual_cta),
+                    primary = false,
+                    heightDp = 46,
+                    cornerDp = 15f
+                ) { openManualConfigSheet() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+            )
+        }
+
+        val contentRoot: View = if (useTwoPane) {
+            // 大屏平板/折叠屏横屏：左右双栏居中排布（左栏品牌与行动按钮，右栏功能说明卡片）
+            val maxTwoPaneWidth = WindowLayout.resolvedPxOrMatch(this, 940)
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = FrameLayout.LayoutParams(
+                    maxTwoPaneWidth,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+                val leftCol = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.START
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(makeBrandLogoView(sizeDp = 72, cornerDp = 18f).apply {
+                        layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@MainActivity, 72), UiKit.dp(this@MainActivity, 72)).apply {
+                            bottomMargin = UiKit.dp(this@MainActivity, 16)
+                        }
+                        elevation = UiKit.dpF(this@MainActivity, 8f)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = getString(R.string.app_name)
+                        textSize = 28f
+                        typeface = Typography.mediumBold
+                        setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = getString(R.string.onboarding_sub)
+                        textSize = 15f
+                        setLineSpacing(UiKit.dpF(this@MainActivity, 4f), 1f)
+                        setTextColor(UiKit.color(this@MainActivity, R.color.text_secondary))
+                        setPadding(0, UiKit.dp(this@MainActivity, 8), 0, UiKit.dp(this@MainActivity, 24))
+                    })
+                    addView(ctaBox)
+                }
+                val rightCol = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f)
+                    addView(featureCard)
+                }
+                addView(leftCol)
+                addView(UiKit.spaceX(this@MainActivity, 36))
+                addView(rightCol)
             }
-        )
-
-        inner.addView(UiKit.spaceY(this, 10))
-
-        inner.addView(
-            UiKit.makeActionButton(
-                this,
-                label = "本机作为局域网主机（免 Mac / 免服务器）",
-                primary = false,
-                iconRes = R.drawable.ic_wifi_host,
-                heightDp = 48,
-                cornerDp = 15f
-            ) { toggleLocalHostMode(enable = true, openQRAfterEnable = true) }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        } else {
+            val innerWidth = if (mediumWide) WindowLayout.resolvedPxOrMatch(this, 560) else ViewGroup.LayoutParams.MATCH_PARENT
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = FrameLayout.LayoutParams(innerWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
+                addView(UiKit.spaceY(this@MainActivity, 28))
+                addView(makeBrandLogoView(sizeDp = 74, cornerDp = 18f).apply {
+                    layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@MainActivity, 74), UiKit.dp(this@MainActivity, 74)).apply {
+                        bottomMargin = UiKit.dp(this@MainActivity, 18)
+                    }
+                    elevation = UiKit.dpF(this@MainActivity, 8f)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = getString(R.string.app_name)
+                    textSize = 25f
+                    typeface = Typography.mediumBold
+                    setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
+                    gravity = Gravity.CENTER
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = getString(R.string.onboarding_sub)
+                    textSize = 14.5f
+                    setLineSpacing(UiKit.dpF(this@MainActivity, 3f), 1f)
+                    setTextColor(UiKit.color(this@MainActivity, R.color.text_secondary))
+                    gravity = Gravity.CENTER
+                    setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 28))
+                })
+                addView(featureCard)
+                addView(ctaBox)
             }
-        )
-
-        inner.addView(UiKit.spaceY(this, 10))
-
-        inner.addView(
-            UiKit.makeActionButton(
-                this,
-                label = "手动连接自部署服务器 / 输入配对码",
-                primary = false,
-                heightDp = 46,
-                cornerDp = 15f
-            ) { openManualConfigSheet() }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            }
-        )
+        }
 
         return ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             isFillViewport = true
             clipToPadding = false
             isVerticalScrollBarEnabled = false
-            addView(inner)
+            addView(contentRoot)
         }
     }
 
     private fun buildWorkspaceView(): LinearLayout {
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val wide = resources.configuration.screenWidthDp >= 640
-        val innerColWidth = if (wide) UiKit.dp(this, 600) else ViewGroup.LayoutParams.MATCH_PARENT
+        val widthDp = WindowLayout.widthDp(this)
+        val isCompactH = WindowLayout.isCompactHeight(this)
+        val innerColWidth = WindowLayout.resolvedPxOrMatch(this, WindowLayout.workspaceMaxWidthDp(widthDp))
+        val composerColWidth = WindowLayout.resolvedPxOrMatch(this, WindowLayout.composerMaxWidthDp(widthDp))
+        val spanCount = WindowLayout.listSpanCount(widthDp)
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // ── ① 轻盈一体化通栏顶栏（宽屏下内部居中限宽 600dp，背景铺满通栏） ──
+        // ── ① 轻盈一体化通栏顶栏（大屏下内部按内容区自适应居中限宽，背景铺满通栏；360dp 窄屏自动收紧防胶囊被裁断） ──
+        val compactTopBar = widthDp < 390
+        val topBtnSizeDp = if (compactTopBar) 36 else 38
+        val topBtnIconDp = if (compactTopBar) 17 else 18
+        val topBtnGapDp = if (compactTopBar) 6 else 8
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -1085,62 +1413,74 @@ class MainActivity : AppCompatActivity() {
         val topBarInner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(UiKit.dp(this@MainActivity, 16), 0, UiKit.dp(this@MainActivity, 16), 0)
+            val hPad = UiKit.dp(this@MainActivity, if (compactTopBar) 14 else 16)
+            setPadding(hPad, 0, hPad, 0)
             layoutParams = LinearLayout.LayoutParams(innerColWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        val brandIcon = makeBrandLogoView(sizeDp = 28, cornerDp = 7f).apply {
-            layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@MainActivity, 28), UiKit.dp(this@MainActivity, 28)).apply {
-                marginEnd = UiKit.dp(this@MainActivity, 9)
+        val logoSizeDp = if (compactTopBar) 26 else 28
+        val brandIcon = makeBrandLogoView(sizeDp = logoSizeDp, cornerDp = 7f).apply {
+            layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@MainActivity, logoSizeDp), UiKit.dp(this@MainActivity, logoSizeDp)).apply {
+                marginEnd = UiKit.dp(this@MainActivity, if (compactTopBar) 7 else 9)
             }
         }
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = UiKit.dp(this@MainActivity, 8)
+            }
         }
         titleCol.addView(TextView(this).apply {
             text = "anShot"
-            textSize = 19.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            textSize = if (compactTopBar) 18.5f else 19.5f
+            typeface = Typography.mediumBold
             setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = UiKit.dp(this@MainActivity, 9)
+                marginEnd = UiKit.dp(this@MainActivity, if (compactTopBar) 7 else 9)
             }
         })
         statusDot = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(UiKit.dp(this@MainActivity, 7), UiKit.dp(this@MainActivity, 7)).apply {
-                marginEnd = UiKit.dp(this@MainActivity, 6)
+                marginEnd = UiKit.dp(this@MainActivity, 5)
             }
         }
         statusText = TextView(this).apply {
             textSize = 12f
             fontFeatureSettings = "tnum"
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            typeface = Typography.mediumBold
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         statusPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 5))
+            val pillH = UiKit.dp(this@MainActivity, if (compactTopBar) 8 else 10)
+            setPadding(pillH, UiKit.dp(this@MainActivity, 5), pillH, UiKit.dp(this@MainActivity, 5))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.CENTER_VERTICAL
+            )
             addView(statusDot)
             addView(statusText)
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 clearComposerFocus(hideKeyboard = true)
-                if (latestSnapshot.isEnabled) {
-                    SyncBridgeClient.syncNow(this@MainActivity)
-                    showFeedback("已刷新连接与最新记录")
-                } else {
-                    openSettingsSheet()
-                }
+                // 状态胶囊 = 「现在怎么了、该点哪里」：统一进入设置首屏的连接状态卡
+                openSettingsSheet()
             }
         }
-        titleCol.addView(statusPill)
+        // 外包一层 weight=1 容器，胶囊内容短时紧贴文字，长时在安全宽度内优雅省略而不顶破右侧按钮
+        val statusPillHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(statusPill)
+        }
+        titleCol.addView(statusPillHost)
 
         val showQrBtn = UiKit.makeCircleIconButton(
-            this, R.drawable.ic_qr_code, "出示配对二维码",
-            sizeDp = 38, iconSizeDp = 18,
+            this, R.drawable.ic_qr_code, getString(R.string.qr_show),
+            sizeDp = topBtnSizeDp, iconSizeDp = topBtnIconDp,
             fillColor = UiKit.color(this, R.color.bg_surface),
             bordered = true
         ) {
@@ -1149,8 +1489,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val qrBtn = UiKit.makeCircleIconButton(
-            this, R.drawable.ic_qr_scan, "扫码配对",
-            sizeDp = 38, iconSizeDp = 18,
+            this, R.drawable.ic_qr_scan, getString(R.string.qr_scan),
+            sizeDp = topBtnSizeDp, iconSizeDp = topBtnIconDp,
             fillColor = UiKit.color(this, R.color.bg_surface),
             bordered = true
         ) {
@@ -1159,8 +1499,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val settingsBtn = UiKit.makeCircleIconButton(
-            this, R.drawable.ic_settings, "同步设置",
-            sizeDp = 38, iconSizeDp = 18,
+            this, R.drawable.ic_settings, getString(R.string.settings_title),
+            sizeDp = topBtnSizeDp, iconSizeDp = topBtnIconDp,
             fillColor = UiKit.color(this, R.color.bg_surface),
             bordered = true
         ) {
@@ -1168,7 +1508,7 @@ class MainActivity : AppCompatActivity() {
             openSettingsSheet()
         }
         val settingsWrap = FrameLayout(this).apply {
-            val s = UiKit.dp(this@MainActivity, 38)
+            val s = UiKit.dp(this@MainActivity, topBtnSizeDp)
             layoutParams = LinearLayout.LayoutParams(s, s)
             clipChildren = false
             addView(settingsBtn, FrameLayout.LayoutParams(s, s))
@@ -1188,9 +1528,9 @@ class MainActivity : AppCompatActivity() {
         topBarInner.addView(brandIcon)
         topBarInner.addView(titleCol)
         topBarInner.addView(showQrBtn)
-        topBarInner.addView(UiKit.spaceX(this, 8))
+        topBarInner.addView(UiKit.spaceX(this, topBtnGapDp))
         topBarInner.addView(qrBtn)
-        topBarInner.addView(UiKit.spaceX(this, 8))
+        topBarInner.addView(UiKit.spaceX(this, topBtnGapDp))
         topBarInner.addView(settingsWrap)
         topBar.addView(topBarInner)
         col.addView(topBar)
@@ -1210,18 +1550,18 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(
                 UiKit.dp(this@MainActivity, 12),
-                UiKit.dp(this@MainActivity, if (isLandscape) 6 else 9),
+                UiKit.dp(this@MainActivity, if (isCompactH) 6 else 9),
                 UiKit.dp(this@MainActivity, 6),
-                UiKit.dp(this@MainActivity, if (isLandscape) 6 else 9)
+                UiKit.dp(this@MainActivity, if (isCompactH) 6 else 9)
             )
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = UiKit.dp(this@MainActivity, 16)
                 marginEnd = UiKit.dp(this@MainActivity, 16)
-                bottomMargin = UiKit.dp(this@MainActivity, if (isLandscape) 5 else 8)
+                bottomMargin = UiKit.dp(this@MainActivity, if (isCompactH) 5 else 8)
             }
             background = UiKit.rippleRounded(
                 this@MainActivity,
-                UiKit.color(this@MainActivity, R.color.status_warn_soft),
+                UiKit.statusWarnSoft(this@MainActivity),
                 14f
             )
             addView(ImageView(this@MainActivity).apply {
@@ -1231,11 +1571,11 @@ class MainActivity : AppCompatActivity() {
                 imageTintList = ColorStateList.valueOf(UiKit.color(this@MainActivity, R.color.status_warn))
             })
             addView(TextView(this@MainActivity).apply {
-                text = "开启「后台自动接管」，其他应用复制即同步"
+                text = getString(R.string.settings_auto_copy_sub)
                 textSize = 12.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                typeface = Typography.medium
                 setTextColor(UiKit.color(this@MainActivity, R.color.status_warn))
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = UiKit.dp(this@MainActivity, 8)
@@ -1245,21 +1585,21 @@ class MainActivity : AppCompatActivity() {
                 UiKit.makeCircleIconButton(
                     this@MainActivity,
                     iconRes = R.drawable.ic_close,
-                    contentDesc = "暂不提醒",
-                    sizeDp = 32,
-                    iconSizeDp = 14,
+                    contentDesc = getString(R.string.banner_dismiss),
+                    sizeDp = 36,
+                    iconSizeDp = 15,
                     fillColor = Color.TRANSPARENT,
                     tintColor = UiKit.color(this@MainActivity, R.color.status_warn)
                 ) {
                     axBannerDismissed = true
+                    UiPrefs.setAxBannerDismissed(this@MainActivity, true)
                     axBanner.visibility = View.GONE
                 }
             )
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 clearComposerFocus(hideKeyboard = true)
-                suppressNextResumeClipboardSync = true
-                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                promptEnableAutoCopy()
             }
         }
         middleCol.addView(axBanner)
@@ -1270,9 +1610,9 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(
                 UiKit.dp(this@MainActivity, 16),
-                UiKit.dp(this@MainActivity, if (isLandscape) 0 else 2),
+                UiKit.dp(this@MainActivity, if (isCompactH) 0 else 2),
                 UiKit.dp(this@MainActivity, 16),
-                UiKit.dp(this@MainActivity, if (isLandscape) 6 else 10)
+                UiKit.dp(this@MainActivity, if (isCompactH) 6 else 10)
             )
         }
         val chipsRow = LinearLayout(this).apply {
@@ -1282,20 +1622,20 @@ class MainActivity : AppCompatActivity() {
         FilterTab.entries.forEachIndexed { idx, tab ->
             if (idx > 0) chipsRow.addView(UiKit.spaceX(this, 8))
             val chip = TextView(this).apply {
-                text = tab.label
+                text = getString(tab.labelRes)
                 textSize = 13f
                 setPadding(
                     UiKit.dp(this@MainActivity, 15),
-                    UiKit.dp(this@MainActivity, if (isLandscape) 5 else 7),
+                    UiKit.dp(this@MainActivity, if (isCompactH) 5 else 7),
                     UiKit.dp(this@MainActivity, 15),
-                    UiKit.dp(this@MainActivity, if (isLandscape) 5 else 7)
+                    UiKit.dp(this@MainActivity, if (isCompactH) 5 else 7)
                 )
                 setOnClickListener {
                     it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     clearComposerFocus(hideKeyboard = true)
                     if (activeFilter != tab) {
                         activeFilter = tab
-                        renderState()
+                        renderSnapshot(latestSnapshot)
                     }
                 }
             }
@@ -1313,9 +1653,184 @@ class MainActivity : AppCompatActivity() {
             setTextColor(UiKit.color(this@MainActivity, R.color.text_tertiary))
             setPadding(UiKit.dp(this@MainActivity, 12), 0, 0, 0)
         }
+        val searchBtn = UiKit.makeCircleIconButton(
+            this,
+            R.drawable.ic_search,
+            getString(R.string.list_search),
+            sizeDp = 36,
+            iconSizeDp = 17,
+            fillColor = UiKit.color(this, R.color.bg_surface),
+            bordered = true
+        ) {
+            clearComposerFocus(hideKeyboard = true)
+            toggleSearchBar()
+        }
+        selectToggleBtn = TextView(this).apply {
+            text = getString(R.string.list_select)
+            textSize = 13f
+            typeface = Typography.mediumBold
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minHeight = UiKit.dp(this@MainActivity, 36)
+            setTextColor(UiKit.color(this@MainActivity, R.color.brand_accent))
+            setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 6))
+            background = UiKit.rippleRounded(this@MainActivity, Color.TRANSPARENT, 10f)
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                clearComposerFocus(hideKeyboard = true)
+                enterSelectionMode()
+            }
+        }
         filterBar.addView(chipScroller)
         filterBar.addView(countBadge)
+        filterBar.addView(UiKit.spaceX(this, 6))
+        filterBar.addView(searchBtn)
+        filterBar.addView(UiKit.spaceX(this, 4))
+        filterBar.addView(selectToggleBtn)
         middleCol.addView(filterBar)
+
+        // ── ③.5 搜索栏（默认隐藏，点放大镜展开；纯本地过滤，无需 Bridge 方法） ──
+        fun searchInputBg(focused: Boolean) = UiKit.roundedBg(
+            this,
+            UiKit.color(this, R.color.bg_surface),
+            18f,
+            strokeWidthPx = maxOf(1, UiKit.dp(this, if (focused) 2 else 1)),
+            strokeColor = UiKit.color(this, if (focused) R.color.brand_accent else R.color.stroke_subtle)
+        )
+        searchInput = EditText(this).apply {
+            hint = getString(R.string.list_search_hint)
+            setHintTextColor(UiKit.color(this@MainActivity, R.color.text_tertiary))
+            setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
+            textSize = 14.5f
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+            minHeight = UiKit.dp(this@MainActivity, 38)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 14), UiKit.dp(this@MainActivity, 8))
+            background = searchInputBg(focused = false)
+            setOnFocusChangeListener { _, hasFocus -> background = searchInputBg(hasFocus) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    clearComposerFocus(hideKeyboard = true)
+                    true
+                } else {
+                    false
+                }
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    val q = s?.toString()?.trim().orEmpty()
+                    if (q != searchQuery) {
+                        searchQuery = q
+                        renderSnapshot(latestSnapshot)
+                    }
+                }
+            })
+        }
+        searchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                UiKit.dp(this@MainActivity, 16),
+                0,
+                UiKit.dp(this@MainActivity, 12),
+                UiKit.dp(this@MainActivity, 8)
+            )
+            addView(searchInput)
+            addView(UiKit.spaceX(this@MainActivity, 4))
+            addView(TextView(this@MainActivity).apply {
+                text = getString(R.string.common_cancel)
+                textSize = 13.5f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                minHeight = UiKit.dp(this@MainActivity, 36)
+                setTextColor(UiKit.color(this@MainActivity, R.color.brand_accent))
+                setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 6))
+                background = UiKit.rippleRounded(this@MainActivity, Color.TRANSPARENT, 10f)
+                setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    closeSearchBar()
+                }
+            })
+            visibility = View.GONE
+        }
+        middleCol.addView(searchBar)
+
+        // ── ③.6 多选操作条（进入多选后顶替筛选条） ──
+        selectionCountView = TextView(this).apply {
+            textSize = 13.5f
+            fontFeatureSettings = "tnum"
+            typeface = Typography.mediumBold
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = UiKit.dp(this@MainActivity, 6)
+            }
+        }
+        val selActionPadH = UiKit.dp(this, if (widthDp < 390) 7 else 10)
+        selectAllBtn = TextView(this).apply {
+            text = getString(R.string.list_select_all)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            minHeight = UiKit.dp(this@MainActivity, 36)
+            setTextColor(UiKit.color(this@MainActivity, R.color.brand_accent))
+            setPadding(selActionPadH, UiKit.dp(this@MainActivity, 6), selActionPadH, UiKit.dp(this@MainActivity, 6))
+            background = UiKit.rippleRounded(this@MainActivity, Color.TRANSPARENT, 10f)
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                selectAllVisible()
+            }
+        }
+        deleteSelectedBtn = TextView(this).apply {
+            text = getString(R.string.list_delete_selected)
+            textSize = 13f
+            typeface = Typography.mediumBold
+            gravity = Gravity.CENTER
+            maxLines = 1
+            minHeight = UiKit.dp(this@MainActivity, 36)
+            setTextColor(UiKit.color(this@MainActivity, R.color.status_danger))
+            setPadding(selActionPadH, UiKit.dp(this@MainActivity, 6), selActionPadH, UiKit.dp(this@MainActivity, 6))
+            background = UiKit.rippleRounded(this@MainActivity, Color.TRANSPARENT, 10f)
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                confirmDeleteSelected()
+            }
+        }
+        selectionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                UiKit.dp(this@MainActivity, 16),
+                UiKit.dp(this@MainActivity, 2),
+                UiKit.dp(this@MainActivity, 10),
+                UiKit.dp(this@MainActivity, 10)
+            )
+            addView(selectionCountView)
+            addView(selectAllBtn)
+            addView(deleteSelectedBtn)
+            addView(TextView(this@MainActivity).apply {
+                text = getString(R.string.common_cancel)
+                textSize = 13f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                minHeight = UiKit.dp(this@MainActivity, 36)
+                setTextColor(UiKit.color(this@MainActivity, R.color.text_secondary))
+                setPadding(selActionPadH, UiKit.dp(this@MainActivity, 6), selActionPadH, UiKit.dp(this@MainActivity, 6))
+                background = UiKit.rippleRounded(this@MainActivity, Color.TRANSPARENT, 10f)
+                setOnClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    exitSelectionMode()
+                }
+            })
+            visibility = View.GONE
+        }
+        middleCol.addView(selectionBar)
 
         // ── ④ 主内容舞台：历史卡片列表 + 轻盈行动空状态 ──
         val stage = FrameLayout(this).apply {
@@ -1323,31 +1838,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         adapter = ItemAdapter(
+            listSpanCount = spanCount,
             onCopy = { item ->
                 clearComposerFocus(hideKeyboard = true)
                 copyItemToClipboard(item)
-            },
-            onToggleFavorite = { item ->
-                clearComposerFocus(hideKeyboard = true)
-                val isFav = SyncBridgeClient.togglePin(this, item.id)
-                renderState()
-                showFeedback(if (isFav) "已置顶收藏并同步" else "已取消置顶收藏")
-            },
-            onInspectText = { item ->
-                clearComposerFocus(hideKeyboard = true)
-                SyncSheets.showTextDetailSheet(
-                    activity = this,
-                    item = item,
-                    onCopyAll = { copyItemToClipboard(item) },
-                    onShareText = {
-                        suppressNextResumeClipboardSync = true
-                        val share = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, item.textContent.ifEmpty { item.title })
-                        }
-                        startActivity(Intent.createChooser(share, "分享文本"))
-                    }
-                )
             },
             onPreviewImage = { item ->
                 clearComposerFocus(hideKeyboard = true)
@@ -1357,37 +1851,27 @@ class MainActivity : AppCompatActivity() {
                     onCopyImage = { copyItemToClipboard(item) },
                     onShareImage = { shareItemImage(item) }
                 )
-            },
-            onOpenLink = { url ->
-                clearComposerFocus(hideKeyboard = true)
-                suppressNextResumeClipboardSync = true
-                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                    .onFailure { showFeedback("无法打开该链接") }
-            },
-            onShareImage = { item ->
-                clearComposerFocus(hideKeyboard = true)
-                shareItemImage(item)
-            },
-            onDelete = { item ->
-                clearComposerFocus(hideKeyboard = true)
-                MaterialAlertDialogBuilder(this)
-                    .setTitle("删除该条同步记录？")
-                    .setMessage("将同时从本机与已配对设备的同步记录中移除。")
-                    .setPositiveButton("删除") { _, _ ->
-                        SyncBridgeClient.deleteItem(this, item.id)
-                        renderState()
-                        showFeedback("已删除该条记录")
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
             }
         )
 
         recyclerView = RecyclerView(this).apply {
-            layoutManager = LinearLayoutManager(this@MainActivity)
+            layoutManager = if (spanCount > 1) {
+                StaggeredGridLayoutManager(spanCount, StaggeredGridLayoutManager.VERTICAL).apply {
+                    gapStrategy = StaggeredGridLayoutManager.GAP_HANDLING_NONE
+                }
+            } else {
+                LinearLayoutManager(this@MainActivity)
+            }
             adapter = this@MainActivity.adapter
             clipToPadding = false
-            setPadding(UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 2), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 16))
+            // 多列瀑布流下每张卡片左右各有 6dp 半间距，外缘补偿至 10dp 与顶栏 16dp 视觉齐平
+            val sidePadDp = if (spanCount > 1) 10 else 16
+            setPadding(
+                UiKit.dp(this@MainActivity, sidePadDp),
+                UiKit.dp(this@MainActivity, 2),
+                UiKit.dp(this@MainActivity, sidePadDp),
+                UiKit.dp(this@MainActivity, 12)
+            )
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -1401,14 +1885,19 @@ class MainActivity : AppCompatActivity() {
         emptyStateBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(UiKit.dp(this@MainActivity, 32), UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 32), UiKit.dp(this@MainActivity, 36))
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setPadding(
+                UiKit.dp(this@MainActivity, 32),
+                UiKit.dp(this@MainActivity, if (isCompactH) 14 else 24),
+                UiKit.dp(this@MainActivity, 32),
+                UiKit.dp(this@MainActivity, if (isCompactH) 18 else 32)
+            )
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         }
         // 柔和品牌淡蓝光晕托底徽章
         val emptyIconWrap = FrameLayout(this).apply {
             val s = UiKit.dp(this@MainActivity, 72)
             layoutParams = LinearLayout.LayoutParams(s, s).apply { bottomMargin = UiKit.dp(this@MainActivity, 16) }
-            background = UiKit.roundedBg(this@MainActivity, UiKit.color(this@MainActivity, R.color.brand_accent_soft), 24f)
+            background = UiKit.roundedBg(this@MainActivity, UiKit.brandAccentSoft(this@MainActivity), 24f)
             addView(ImageView(this@MainActivity).apply {
                 val innerS = UiKit.dp(this@MainActivity, 34)
                 layoutParams = FrameLayout.LayoutParams(innerS, innerS, Gravity.CENTER)
@@ -1418,7 +1907,7 @@ class MainActivity : AppCompatActivity() {
         }
         emptyTitleView = TextView(this).apply {
             textSize = 16.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            typeface = Typography.mediumBold
             setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
             gravity = Gravity.CENTER
         }
@@ -1434,6 +1923,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
+            minimumHeight = UiKit.dp(this@MainActivity, 44)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = UiKit.dp(this@MainActivity, 10)
             }
@@ -1450,9 +1940,11 @@ class MainActivity : AppCompatActivity() {
                 imageTintList = ColorStateList.valueOf(UiKit.color(this@MainActivity, R.color.brand_on_accent))
             })
             addView(TextView(this@MainActivity).apply {
-                text = "出示配对二维码"
+                text = getString(R.string.qr_show)
                 textSize = 13.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                typeface = Typography.mediumBold
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setTextColor(UiKit.color(this@MainActivity, R.color.brand_on_accent))
             })
             setOnClickListener {
@@ -1466,10 +1958,11 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
+            minimumHeight = UiKit.dp(this@MainActivity, 44)
             setPadding(UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 11), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 11))
             background = UiKit.rippleRounded(
                 this@MainActivity,
-                UiKit.color(this@MainActivity, R.color.brand_accent_soft),
+                UiKit.brandAccentSoft(this@MainActivity),
                 99f
             )
             addView(ImageView(this@MainActivity).apply {
@@ -1479,9 +1972,11 @@ class MainActivity : AppCompatActivity() {
                 imageTintList = ColorStateList.valueOf(UiKit.color(this@MainActivity, R.color.brand_accent))
             })
             addView(TextView(this@MainActivity).apply {
-                text = "发送当前剪贴板"
+                text = getString(R.string.send_clipboard)
                 textSize = 13.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                typeface = Typography.mediumBold
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setTextColor(UiKit.color(this@MainActivity, R.color.brand_accent))
             })
             setOnClickListener {
@@ -1496,9 +1991,31 @@ class MainActivity : AppCompatActivity() {
         emptyStateBox.addView(emptyShowQRBtn)
         emptyStateBox.addView(emptyQuickSendBtn)
 
+        // 外包 ScrollView，防止横屏、弹起软键盘或大字体时操作按钮被底部输入栏截断
+        emptyStateScroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            addView(emptyStateBox)
+        }
+
         stage.addView(recyclerView)
-        stage.addView(emptyStateBox)
+        stage.addView(emptyStateScroll)
+        listFooter = TextView(this).apply {
+            text = getString(R.string.list_footer_limit, SyncRepository.MAX_ITEMS)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(UiKit.color(this@MainActivity, R.color.text_tertiary))
+            setBackgroundColor(UiKit.color(this@MainActivity, R.color.bg_canvas))
+            setPadding(UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 6), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            visibility = View.GONE
+        }
         middleCol.addView(stage)
+        middleCol.addView(listFooter)
         middleWrap.addView(middleCol)
         col.addView(middleWrap)
 
@@ -1518,17 +2035,17 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.BOTTOM
             setPadding(
                 UiKit.dp(this@MainActivity, 14),
-                UiKit.dp(this@MainActivity, if (isLandscape) 7 else 10),
+                UiKit.dp(this@MainActivity, if (isCompactH) 7 else 10),
                 UiKit.dp(this@MainActivity, 14),
                 0
             )
-            layoutParams = LinearLayout.LayoutParams(innerColWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(composerColWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
         val pushClipBtn = UiKit.makeCircleIconButton(
             this,
             iconRes = R.drawable.ic_clipboard_send,
-            contentDesc = "发送当前剪贴板",
+            contentDesc = getString(R.string.send_clipboard),
             sizeDp = 40,
             iconSizeDp = 20,
             fillColor = UiKit.color(this, R.color.bg_surface_variant),
@@ -1541,13 +2058,17 @@ class MainActivity : AppCompatActivity() {
         val pickImgBtn = UiKit.makeCircleIconButton(
             this,
             iconRes = R.drawable.ic_image_add,
-            contentDesc = "选择图片同步发送",
+            contentDesc = getString(R.string.pick_image),
             sizeDp = 40,
             iconSizeDp = 20,
             fillColor = UiKit.color(this, R.color.bg_surface_variant),
             tintColor = UiKit.color(this, R.color.text_primary)
         ) {
             clearComposerFocus(hideKeyboard = true)
+            if (!latestSnapshot.syncImages) {
+                showFeedback(getString(R.string.push_images_disabled))
+                return@makeCircleIconButton
+            }
             suppressNextResumeClipboardSync = true
             pickImageLauncher.launch("image/*")
         }
@@ -1571,7 +2092,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         composerInput = EditText(this).apply {
-            hint = "发送文字到其他设备…"
+            hint = getString(R.string.composer_hint)
             setHintTextColor(UiKit.color(this@MainActivity, R.color.text_tertiary))
             setTextColor(UiKit.color(this@MainActivity, R.color.text_primary))
             textSize = 15f
@@ -1592,10 +2113,22 @@ class MainActivity : AppCompatActivity() {
                     false
                 }
             }
+            // 平板外接物理键盘：Enter 或 Ctrl/Meta+Enter 直接发送，Shift+Enter 换行
+            setOnKeyListener { _, keyCode, keyEvent ->
+                if (keyCode == KeyEvent.KEYCODE_ENTER && keyEvent.action == KeyEvent.ACTION_DOWN) {
+                    if (!keyEvent.isShiftPressed || keyEvent.isCtrlPressed || keyEvent.isMetaPressed) {
+                        sendComposerText()
+                        return@setOnKeyListener true
+                    }
+                }
+                false
+            }
         }
         applyComposerFocusVisual(false)
 
         fun updateSendButtonState(hasText: Boolean) {
+            if (lastComposerHasText == hasText) return
+            lastComposerHasText = hasText
             sendButton.background = UiKit.rippleRounded(
                 this,
                 UiKit.color(this, if (hasText) R.color.brand_accent else R.color.bg_surface_variant),
@@ -1609,7 +2142,7 @@ class MainActivity : AppCompatActivity() {
         sendButton = UiKit.makeCircleIconButton(
             this,
             iconRes = R.drawable.ic_send_arrow,
-            contentDesc = "发送文本",
+            contentDesc = getString(R.string.send_text),
             sizeDp = 40,
             iconSizeDp = 20,
             fillColor = UiKit.color(this, R.color.bg_surface_variant),
@@ -1636,10 +2169,111 @@ class MainActivity : AppCompatActivity() {
         return col
     }
 
+    // ==================== 搜索 / 多选 / 清空 ====================
+
+    private fun syncBackInterceptState() {
+        if (::backInterceptCallback.isInitialized) {
+            val searchOpen = ::searchBar.isInitialized && searchBar.visibility == View.VISIBLE
+            backInterceptCallback.isEnabled = selectionMode || searchOpen
+        }
+    }
+
+    private fun toggleSearchBar() {
+        if (searchBar.visibility == View.VISIBLE) {
+            closeSearchBar()
+        } else {
+            exitSelectionMode()
+            searchBar.visibility = View.VISIBLE
+            syncBackInterceptState()
+            searchInput.requestFocus()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun closeSearchBar() {
+        searchBar.visibility = View.GONE
+        syncBackInterceptState()
+        if (searchInput.text?.isNotEmpty() == true) searchInput.setText("")
+        if (searchQuery.isNotEmpty()) {
+            searchQuery = ""
+            renderSnapshot(latestSnapshot)
+        }
+        clearComposerFocus(hideKeyboard = true)
+    }
+
+    private fun enterSelectionMode() {
+        if (adapter.itemCount == 0) {
+            showFeedback(getString(R.string.list_nothing_to_select))
+            return
+        }
+        closeSearchBar()
+        selectionMode = true
+        selectedIds.clear()
+        renderSnapshot(latestSnapshot)
+    }
+
+    private fun exitSelectionMode() {
+        if (!selectionMode && selectedIds.isEmpty()) return
+        selectionMode = false
+        selectedIds.clear()
+        renderSnapshot(latestSnapshot)
+    }
+
+    private fun selectAllVisible() {
+        val visible = adapter.currentItems()
+        val allSelected = visible.isNotEmpty() && visible.all { it.id in selectedIds }
+        selectedIds.clear()
+        if (!allSelected) {
+            visible.forEach { selectedIds.add(it.id) }
+        }
+        adapter.notifyItemRangeChanged(0, visible.size, PAYLOAD_SELECTION)
+        renderSelectionBar()
+    }
+
+    private fun confirmDeleteSelected() {
+        val ids = selectedIds.toList()
+        if (ids.isEmpty()) {
+            showFeedback(getString(R.string.list_nothing_selected))
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.dialog_delete_selected_title, ids.size))
+            .setMessage(R.string.dialog_delete_selected_body)
+            .setPositiveButton(R.string.list_delete_selected) { _, _ ->
+                SyncBridgeClient.deleteItems(this, ids)
+                selectionMode = false
+                selectedIds.clear()
+                renderState()
+                showFeedback(getString(R.string.list_deleted_selected, ids.size))
+            }
+            .setNegativeButton(R.string.common_cancel, null)
+            .show()
+    }
+
+    private fun renderSelectionBar() {
+        syncBackInterceptState()
+        if (!selectionMode) {
+            selectionBar.visibility = View.GONE
+            filterBar.visibility = View.VISIBLE
+            return
+        }
+        filterBar.visibility = View.GONE
+        searchBar.visibility = View.GONE
+        selectionBar.visibility = View.VISIBLE
+        selectionCountView.text = getString(R.string.list_selected_count, selectedIds.size)
+        val visible = adapter.currentItems()
+        val allSelected = visible.isNotEmpty() && visible.all { it.id in selectedIds }
+        selectAllBtn.text = getString(if (allSelected) R.string.list_deselect_all else R.string.list_select_all)
+        deleteSelectedBtn.setTextColor(
+            UiKit.color(this, if (selectedIds.isNotEmpty()) R.color.status_danger else R.color.on_disabled)
+        )
+    }
+
     private fun sendComposerText() {
         val text = composerInput.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) {
-            showFeedback("输入文字，或点左侧图标发送剪贴板")
+            showFeedback(getString(R.string.composer_empty))
             return
         }
         pushTextViaBridge(text, isManual = true) { status ->
@@ -1647,23 +2281,24 @@ class MainActivity : AppCompatActivity() {
                 composerInput.setText("")
             }
             renderState()
-            showPushStatusFeedback(status, "已同步发出")
+            showPushStatusFeedback(status, getString(R.string.text_sent))
         }
     }
 
     // ==================== 旗舰剪贴板卡片列表（统一操作材质 + 设备图标 + 置顶收藏 + 零重复文案） ====================
 
     private inner class ItemAdapter(
+        private val listSpanCount: Int,
         private val onCopy: (SyncedItem) -> Unit,
-        private val onToggleFavorite: (SyncedItem) -> Unit,
-        private val onInspectText: (SyncedItem) -> Unit,
-        private val onPreviewImage: (SyncedItem) -> Unit,
-        private val onOpenLink: (String) -> Unit,
-        private val onShareImage: (SyncedItem) -> Unit,
-        private val onDelete: (SyncedItem) -> Unit
+        private val onPreviewImage: (SyncedItem) -> Unit
     ) : RecyclerView.Adapter<ItemAdapter.VH>() {
 
         private var data: List<SyncedItem> = emptyList()
+
+        fun replaceDataAndRebind(newData: List<SyncedItem>) {
+            data = newData
+            notifyDataSetChanged()
+        }
 
         fun submitList(newData: List<SyncedItem>) {
             val old = data
@@ -1679,62 +2314,100 @@ class MainActivity : AppCompatActivity() {
 
         inner class VH(
             val card: LinearLayout,
+            val cardBg: GradientDrawable,
+            val checkView: ImageView,
             val sourcePill: LinearLayout,
+            val sourcePillBg: GradientDrawable,
             val sourceIcon: ImageView,
             val sourceLabel: TextView,
             val pinBadge: TextView,
             val timeView: TextView,
             val colorRow: LinearLayout,
             val colorSwatch: View,
+            val colorSwatchBg: GradientDrawable,
             val colorLabel: TextView,
             val bodyView: TextView,
             val imageFrame: FrameLayout,
             val imageView: ImageView,
             val metaDetailView: TextView,
-            val favBtn: ImageButton,
-            val openLinkBtn: ImageButton,
-            val shareBtn: ImageButton,
             val copyBtn: ImageButton,
-            val deleteBtn: ImageButton
+            val moreBtn: ImageButton
         ) : RecyclerView.ViewHolder(card)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val ctx = parent.context
+            val cardBg = UiKit.roundedBg(
+                ctx,
+                UiKit.color(ctx, R.color.bg_surface),
+                18f,
+                strokeWidthPx = maxOf(1, UiKit.dp(ctx, 1)),
+                strokeColor = UiKit.color(ctx, R.color.stroke_subtle)
+            )
             val card = UiKit.makeCard(ctx, cornerDp = 18f, clickable = true, elevated = true).apply {
+                background = RippleDrawable(
+                    ColorStateList.valueOf(UiKit.color(ctx, R.color.ripple_color)),
+                    cardBg,
+                    UiKit.roundedBg(ctx, Color.WHITE, 18f)
+                )
                 setPadding(UiKit.dp(ctx, 16), UiKit.dp(ctx, 14), UiKit.dp(ctx, 16), UiKit.dp(ctx, 10))
-                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = UiKit.dp(ctx, 10)
+                layoutParams = if (listSpanCount > 1) {
+                    val halfGap = UiKit.dp(ctx, 6)
+                    StaggeredGridLayoutManager.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        setMargins(halfGap, 0, halfGap, UiKit.dp(ctx, 12))
+                    }
+                } else {
+                    RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = UiKit.dp(ctx, 10)
+                    }
                 }
             }
 
-            // 顶行：带设备图标的来源徽标 + 置顶星标 + 相对时间
+            // 顶行：多选勾选框（仅多选态可见）+ 带设备图标的来源徽标 + 置顶星标 + 相对时间
             val metaRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            val checkView = ImageView(ctx).apply {
+                val s = UiKit.dp(ctx, 20)
+                layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = UiKit.dp(ctx, 8) }
+                setImageResource(R.drawable.ic_checkbox_outline)
+                imageTintList = ColorStateList.valueOf(UiKit.color(ctx, R.color.text_tertiary))
+                visibility = View.GONE
+            }
+            metaRow.addView(checkView)
             val sourceIcon = ImageView(ctx).apply {
                 val s = UiKit.dp(ctx, 13)
                 layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = UiKit.dp(ctx, 5) }
             }
             val sourceLabel = TextView(ctx).apply {
                 textSize = 11.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                typeface = Typography.medium
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                maxWidth = UiKit.dp(ctx, 144)
             }
+            val sourcePillBg = UiKit.roundedBg(ctx, UiKit.color(ctx, R.color.bg_surface_variant), 99f)
             val sourcePill = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(UiKit.dp(ctx, 8), UiKit.dp(ctx, 4), UiKit.dp(ctx, 9), UiKit.dp(ctx, 4))
+                background = sourcePillBg
                 addView(sourceIcon)
                 addView(sourceLabel)
             }
             val pinBadge = TextView(ctx).apply {
                 textSize = 11f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                typeface = Typography.mediumBold
+                maxLines = 1
                 setTextColor(UiKit.color(ctx, R.color.star_active))
                 setPadding(UiKit.dp(ctx, 8), UiKit.dp(ctx, 3), UiKit.dp(ctx, 8), UiKit.dp(ctx, 3))
-                background = UiKit.roundedBg(ctx, UiKit.color(ctx, R.color.star_active_soft), 99f)
+                background = UiKit.roundedBg(ctx, UiKit.starActiveSoft(ctx), 99f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginStart = UiKit.dp(ctx, 6)
                 }
@@ -1743,9 +2416,12 @@ class MainActivity : AppCompatActivity() {
             val timeView = TextView(ctx).apply {
                 textSize = 11.5f
                 fontFeatureSettings = "tnum"
+                maxLines = 1
                 setTextColor(UiKit.color(ctx, R.color.text_tertiary))
                 gravity = Gravity.END
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = UiKit.dp(ctx, 8)
+                }
             }
             metaRow.addView(sourcePill)
             metaRow.addView(pinBadge)
@@ -1758,13 +2434,21 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, UiKit.dp(ctx, 10), 0, UiKit.dp(ctx, 4))
                 visibility = View.GONE
             }
+            val colorSwatchBg = UiKit.roundedBg(
+                ctx,
+                Color.TRANSPARENT,
+                9f,
+                strokeWidthPx = maxOf(1, UiKit.dp(ctx, 1)),
+                strokeColor = UiKit.color(ctx, R.color.stroke_strong)
+            )
             val colorSwatch = View(ctx).apply {
                 val s = UiKit.dp(ctx, 30)
                 layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = UiKit.dp(ctx, 10) }
+                background = colorSwatchBg
             }
             val colorLabel = TextView(ctx).apply {
                 textSize = 16f
-                typeface = Typeface.MONOSPACE
+                typeface = Typography.mono
                 setTextColor(UiKit.color(ctx, R.color.text_primary))
             }
             colorRow.addView(colorSwatch)
@@ -1799,12 +2483,12 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 adjustViewBounds = true
                 minimumHeight = UiKit.dp(ctx, 88)
-                maxHeight = UiKit.dp(ctx, 224)
+                maxHeight = UiKit.dp(ctx, if (listSpanCount > 1) 240 else 224)
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }
             imageFrame.addView(imageView)
 
-            // 底部极简克制操作行：左侧真实元数据，右侧统一透明圆热区线性图标（右缘与时间对齐）
+            // 底部极简克制操作行：左侧真实元数据，右侧只留「复制 + 更多」（其余操作收进更多菜单）
             val actionRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1819,27 +2503,21 @@ class MainActivity : AppCompatActivity() {
             fun cardActionIcon(iconRes: Int, desc: String, tintRes: Int): ImageButton =
                 UiKit.makeCircleIconButton(
                     ctx, iconRes, desc,
-                    sizeDp = 34, iconSizeDp = 17,
+                    sizeDp = 38, iconSizeDp = 17,
                     fillColor = Color.TRANSPARENT,
                     tintColor = UiKit.color(ctx, tintRes)
                 ) {}
 
-            val favBtn = cardActionIcon(R.drawable.ic_star_outline, "置顶收藏", R.color.text_tertiary)
-            val openLinkBtn = cardActionIcon(R.drawable.ic_open_link, "打开链接", R.color.brand_accent)
-            val shareBtn = cardActionIcon(R.drawable.ic_share, "保存或分享", R.color.text_secondary)
-            val copyBtn = cardActionIcon(R.drawable.ic_copy, "复制", R.color.text_secondary)
-            val deleteBtn = cardActionIcon(R.drawable.ic_delete, "删除", R.color.text_tertiary).apply {
-                // 视觉右边缘向右侧略作 6dp 补偿对齐右上角时间文字
-                (layoutParams as LinearLayout.LayoutParams).marginEnd = -UiKit.dp(ctx, 6)
+            val copyBtn = cardActionIcon(R.drawable.ic_copy, getString(R.string.action_copy), R.color.text_secondary)
+            val moreBtn = cardActionIcon(R.drawable.ic_more_vert, getString(R.string.action_more), R.color.text_secondary).apply {
+                // 视觉右边缘向右侧略作 8dp 补偿对齐右上角时间文字
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = -UiKit.dp(ctx, 8)
             }
 
             actionRow.addView(metaDetailView)
-            actionRow.addView(favBtn)
-            actionRow.addView(openLinkBtn)
-            actionRow.addView(shareBtn)
             actionRow.addView(copyBtn)
             actionRow.addView(UiKit.spaceX(ctx, 4))
-            actionRow.addView(deleteBtn)
+            actionRow.addView(moreBtn)
 
             card.addView(metaRow)
             card.addView(colorRow)
@@ -1848,71 +2526,94 @@ class MainActivity : AppCompatActivity() {
             card.addView(actionRow)
 
             return VH(
-                card, sourcePill, sourceIcon, sourceLabel, pinBadge, timeView,
-                colorRow, colorSwatch, colorLabel,
+                card, cardBg, checkView, sourcePill, sourcePillBg, sourceIcon, sourceLabel, pinBadge, timeView,
+                colorRow, colorSwatch, colorSwatchBg, colorLabel,
                 bodyView, imageFrame, imageView,
-                metaDetailView, favBtn, openLinkBtn, shareBtn, copyBtn, deleteBtn
+                metaDetailView, copyBtn, moreBtn
             )
         }
 
+        fun currentItems(): List<SyncedItem> = data
+
         override fun getItemCount(): Int = data.size
+
+        private fun bindSelectionVisual(holder: VH, item: SyncedItem) {
+            val ctx = holder.card.context
+            val selected = selectionMode && selectedIds.contains(item.id)
+            holder.checkView.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            holder.checkView.setImageResource(
+                if (selected) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_outline
+            )
+            // 选中态图标自带蓝底白勾，禁止叠加 SRC_IN 着色以免把对勾染糊成纯色方块
+            holder.checkView.imageTintList = if (selected) {
+                null
+            } else {
+                ColorStateList.valueOf(UiKit.color(ctx, R.color.text_tertiary))
+            }
+            // 原地修改复用的 GradientDrawable，避免每次绑定分配新 RippleDrawable 或打断点击水波纹
+            holder.cardBg.setColor(
+                if (selected) UiKit.brandAccentSoft(ctx) else UiKit.color(ctx, R.color.bg_surface)
+            )
+            holder.cardBg.setStroke(
+                maxOf(1, UiKit.dp(ctx, if (selected) 2 else 1)),
+                UiKit.color(ctx, if (selected) R.color.brand_accent else R.color.stroke_subtle)
+            )
+            holder.copyBtn.visibility = if (selectionMode) View.GONE else View.VISIBLE
+            holder.moreBtn.visibility = if (selectionMode) View.GONE else View.VISIBLE
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.contains(PAYLOAD_SELECTION)) {
+                bindSelectionVisual(holder, data[position])
+                return
+            }
+            super.onBindViewHolder(holder, position, payloads)
+        }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val item = data[position]
             val ctx = holder.card.context
 
-            // 设备来源语义区分（本机显示「本机」，远端按手机/电脑自动匹配图标与淡蓝胶囊）
+            // 设备来源语义区分（本机按平板/手机自动匹配图标，远端按平板/手机/电脑三分类匹配）
             val isLocalDevice = item.sourceAppName.equals(latestSnapshot.deviceName, ignoreCase = true) ||
                 item.sourceAppName.contains(Build.MODEL, ignoreCase = true)
             if (isLocalDevice) {
-                holder.sourceIcon.setImageResource(R.drawable.ic_phone_mini)
+                val localForm = if (WindowLayout.isTabletDevice(ctx)) {
+                    WindowLayout.DeviceForm.TABLET
+                } else {
+                    WindowLayout.DeviceForm.PHONE
+                }
+                holder.sourceIcon.setImageResource(WindowLayout.iconResFor(localForm))
                 holder.sourceIcon.imageTintList = ColorStateList.valueOf(UiKit.color(ctx, R.color.text_secondary))
-                holder.sourceLabel.text = "本机"
+                holder.sourceLabel.text = getString(R.string.source_local)
                 holder.sourceLabel.setTextColor(UiKit.color(ctx, R.color.text_secondary))
-                holder.sourcePill.background = UiKit.roundedBg(ctx, UiKit.color(ctx, R.color.bg_surface_variant), 99f)
+                holder.sourcePillBg.setColor(UiKit.color(ctx, R.color.bg_surface_variant))
             } else {
-                val srcName = item.sourceAppName.ifEmpty { "远端设备" }
-                val lowerSrc = srcName.lowercase()
-                val looksLikePhone = lowerSrc.contains("iphone") ||
-                    lowerSrc.contains("ipad") ||
-                    lowerSrc.contains("android") ||
-                    lowerSrc.contains("pixel") ||
-                    lowerSrc.contains("xiaomi") ||
-                    lowerSrc.contains("redmi") ||
-                    lowerSrc.contains("huawei") ||
-                    lowerSrc.contains("honor") ||
-                    lowerSrc.contains("oppo") ||
-                    lowerSrc.contains("vivo") ||
-                    lowerSrc.contains("oneplus") ||
-                    lowerSrc.contains("samsung") ||
-                    lowerSrc.contains("realme") ||
-                    lowerSrc.contains("phone")
-                holder.sourceIcon.setImageResource(if (looksLikePhone) R.drawable.ic_phone_mini else R.drawable.ic_laptop_mini)
+                val srcName = item.sourceAppName.ifEmpty { getString(R.string.source_remote) }
+                val remoteForm = WindowLayout.classifyRemoteDevice(srcName)
+                holder.sourceIcon.setImageResource(WindowLayout.iconResFor(remoteForm))
                 holder.sourceIcon.imageTintList = ColorStateList.valueOf(UiKit.color(ctx, R.color.brand_accent))
                 holder.sourceLabel.text = srcName
                 holder.sourceLabel.setTextColor(UiKit.color(ctx, R.color.brand_accent))
-                holder.sourcePill.background = UiKit.roundedBg(ctx, UiKit.color(ctx, R.color.brand_accent_soft), 99f)
+                holder.sourcePillBg.setColor(UiKit.brandAccentSoft(ctx))
             }
 
-            holder.timeView.text = UiKit.formatRelativeTime(item.lastUsedAtMs.takeIf { it > 0 } ?: item.createdAtMs)
+            holder.timeView.text = UiKit.formatRelativeTime(ctx, item.lastUsedAtMs.takeIf { it > 0 } ?: item.createdAtMs)
 
             val starred = item.isPinned || item.isFavorite
             if (starred) {
-                holder.pinBadge.text = "已置顶"
+                holder.pinBadge.text = getString(R.string.badge_pinned)
                 holder.pinBadge.visibility = View.VISIBLE
-                holder.favBtn.setImageResource(R.drawable.ic_star_filled)
-                holder.favBtn.imageTintList = ColorStateList.valueOf(UiKit.color(ctx, R.color.star_active))
             } else {
                 holder.pinBadge.visibility = View.GONE
-                holder.favBtn.setImageResource(R.drawable.ic_star_outline)
-                holder.favBtn.imageTintList = ColorStateList.valueOf(UiKit.color(ctx, R.color.text_tertiary))
             }
+
+            // 多选态：勾选框 + 选中描边；普通态：整卡点击即复制
+            bindSelectionVisual(holder, item)
 
             holder.colorRow.visibility = View.GONE
             holder.bodyView.visibility = View.GONE
             holder.imageFrame.visibility = View.GONE
-            holder.openLinkBtn.visibility = View.GONE
-            holder.shareBtn.visibility = View.GONE
 
             val rawText = item.textContent.ifEmpty { item.title }
             val parsedColor = if (item.kind == "color" || item.colorHex.startsWith("#")) {
@@ -1926,83 +2627,165 @@ class MainActivity : AppCompatActivity() {
 
             when {
                 item.kind == "image" -> {
-                    holder.metaDetailView.text = item.title.ifEmpty { "图片" }
+                    holder.metaDetailView.text = item.title.ifEmpty { getString(R.string.meta_image) }
                     val path = item.localImagePath
-                    if (!path.isNullOrEmpty() && File(path).exists()) {
+                    if (!path.isNullOrEmpty()) {
+                        // 不在主线程执行 File(path).exists() 磁盘 stat()，由后台解码缺失回调温和回退占位文案
                         holder.imageFrame.visibility = View.VISIBLE
-                        holder.shareBtn.visibility = View.VISIBLE
-                        val reqW = ctx.resources.displayMetrics.widthPixels
-                        val reqH = UiKit.dp(ctx, 224)
-                        ThumbnailLoader.load(path, holder.imageView, reqW, reqH)
+                        val stageW = recyclerView.width.takeIf { it > 0 } ?: ctx.resources.displayMetrics.widthPixels
+                        val reqW = (stageW / listSpanCount).coerceAtLeast(UiKit.dp(ctx, 180))
+                        val reqH = UiKit.dp(ctx, if (listSpanCount > 1) 240 else 224)
+                        ThumbnailLoader.load(path, holder.imageView, reqW, reqH) {
+                            holder.imageFrame.visibility = View.GONE
+                            holder.bodyView.visibility = View.VISIBLE
+                            holder.bodyView.setTextColor(UiKit.color(ctx, R.color.text_secondary))
+                            holder.bodyView.text = getString(R.string.image_loading)
+                        }
                         holder.imageFrame.setOnClickListener {
                             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            onPreviewImage(item)
+                            if (selectionMode) {
+                                toggleSelection(item.id)
+                            } else {
+                                onPreviewImage(item)
+                            }
                         }
                     } else {
                         holder.bodyView.visibility = View.VISIBLE
                         holder.bodyView.setTextColor(UiKit.color(ctx, R.color.text_secondary))
-                        holder.bodyView.text = "正在加载同步图片…"
+                        holder.bodyView.text = getString(R.string.image_loading)
                     }
                 }
 
                 parsedColor != null -> {
-                    holder.metaDetailView.text = "色值"
+                    holder.metaDetailView.text = getString(R.string.meta_color)
                     holder.colorRow.visibility = View.VISIBLE
-                    holder.colorSwatch.background = UiKit.roundedBg(
-                        ctx,
-                        parsedColor,
-                        9f,
-                        strokeWidthPx = maxOf(1, UiKit.dp(ctx, 1)),
-                        strokeColor = UiKit.color(ctx, R.color.stroke_strong)
-                    )
+                    holder.colorSwatchBg.setColor(parsedColor)
                     holder.colorLabel.text = item.colorHex.ifEmpty { rawText.trim() }.uppercase()
                 }
 
                 else -> {
-                    holder.metaDetailView.text = if (isLink) "链接 · ${rawText.length} 字" else "文本 · ${rawText.length} 字"
+                    holder.metaDetailView.text = getString(if (isLink) R.string.meta_link else R.string.meta_text, rawText.length)
                     holder.bodyView.visibility = View.VISIBLE
                     holder.bodyView.text = rawText
                     holder.bodyView.setTextColor(
                         UiKit.color(ctx, if (isLink) R.color.brand_accent else R.color.text_primary)
                     )
-                    if (isLink) {
-                        holder.openLinkBtn.visibility = View.VISIBLE
-                        holder.openLinkBtn.setOnClickListener {
-                            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            onOpenLink(rawText.trim())
-                        }
-                    }
                 }
             }
 
             holder.card.setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                onCopy(item)
+                if (selectionMode) {
+                    toggleSelection(item.id)
+                } else {
+                    onCopy(item)
+                }
             }
             holder.card.setOnLongClickListener {
-                if (item.kind == "image") {
+                if (selectionMode) {
+                    toggleSelection(item.id)
+                } else if (item.kind == "image") {
                     onPreviewImage(item)
                 } else {
-                    onInspectText(item)
+                    inspectTextItem(item)
                 }
                 true
-            }
-            holder.favBtn.setOnClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onToggleFavorite(item)
             }
             holder.copyBtn.setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                 onCopy(item)
             }
-            holder.shareBtn.setOnClickListener {
+            holder.moreBtn.setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onShareImage(item)
-            }
-            holder.deleteBtn.setOnClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onDelete(item)
+                showItemMenu(item)
             }
         }
+    }
+
+    private fun toggleSelection(itemId: String) {
+        if (!selectedIds.remove(itemId)) selectedIds.add(itemId)
+        val idx = adapter.currentItems().indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            adapter.notifyItemChanged(idx, PAYLOAD_SELECTION)
+        } else {
+            adapter.notifyDataSetChanged()
+        }
+        renderSelectionBar()
+    }
+
+    /** 卡片「更多」菜单：置顶 / 打开链接 / 保存分享 / 查看全文 / 删除。 */
+    private fun showItemMenu(item: SyncedItem) {
+        val rawText = item.textContent.ifEmpty { item.title }
+        val isLink = item.kind == "link" ||
+            rawText.startsWith("http://", ignoreCase = true) ||
+            rawText.startsWith("https://", ignoreCase = true)
+        val starred = item.isPinned || item.isFavorite
+        val labels = ArrayList<String>()
+        val actions = ArrayList<() -> Unit>()
+
+        labels.add(getString(if (starred) R.string.menu_unpin else R.string.menu_pin))
+        actions.add { onToggleFavoriteItem(item) }
+        if (isLink) {
+            labels.add(getString(R.string.menu_open_link))
+            actions.add { onOpenLinkItem(rawText.trim()) }
+        }
+        if (item.kind == "image") {
+            labels.add(getString(R.string.menu_save_share))
+            actions.add { shareItemImage(item) }
+        } else {
+            labels.add(getString(R.string.menu_view_full))
+            actions.add { inspectTextItem(item) }
+        }
+        labels.add(getString(R.string.menu_delete))
+        actions.add { deleteItemWithConfirm(item) }
+
+        MaterialAlertDialogBuilder(this)
+            .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
+            .show()
+    }
+
+    private fun onToggleFavoriteItem(item: SyncedItem) {
+        clearComposerFocus(hideKeyboard = true)
+        val isFav = SyncBridgeClient.togglePin(this, item.id)
+        renderState()
+        showFeedback(if (isFav) getString(R.string.pin_on) else getString(R.string.pin_off))
+    }
+
+    private fun onOpenLinkItem(url: String) {
+        clearComposerFocus(hideKeyboard = true)
+        suppressNextResumeClipboardSync = true
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            .onFailure { showFeedback(getString(R.string.open_link_failed)) }
+    }
+
+    private fun inspectTextItem(item: SyncedItem) {
+        clearComposerFocus(hideKeyboard = true)
+        SyncSheets.showTextDetailSheet(
+            activity = this,
+            item = item,
+            onCopyAll = { copyItemToClipboard(item) },
+            onShareText = {
+                suppressNextResumeClipboardSync = true
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, item.textContent.ifEmpty { item.title })
+                }
+                startActivity(Intent.createChooser(share, getString(R.string.share_text_chooser)))
+            }
+        )
+    }
+
+    private fun deleteItemWithConfirm(item: SyncedItem) {
+        clearComposerFocus(hideKeyboard = true)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.delete_item_title))
+            .setMessage(getString(R.string.delete_item_body))
+            .setPositiveButton(getString(R.string.delete_item_ok)) { _, _ ->
+                SyncBridgeClient.deleteItem(this, item.id)
+                renderState()
+                showFeedback(getString(R.string.delete_item_done))
+            }
+            .setNegativeButton(getString(R.string.common_cancel), null)
+            .show()
     }
 }

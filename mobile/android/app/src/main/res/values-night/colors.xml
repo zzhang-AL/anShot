@@ -9,29 +9,42 @@
     <color name="bg_composer">#141923</color>
     <color name="stroke_subtle">#14FFFFFF</color>
     <color name="stroke_strong">#24FFFFFF</color>
+    <color name="divider">#12FFFFFF</color>
 
     <color name="text_primary">#F1F5F9</color>
     <color name="text_secondary">#9AA5B6</color>
     <color name="text_tertiary">#8B949E</color>
+    <color name="disabled">#1B2130</color>
+    <color name="on_disabled">#6B7586</color>
 
-    <color name="brand_accent">#2F81F7</color>
-    <color name="brand_accent_soft">#262F81F7</color>
+    <color name="brand_accent">#2563EB</color>
     <color name="brand_on_accent">#FFFFFF</color>
 
     <color name="switch_track_off">#2D3748</color>
     <color name="switch_thumb">#FFFFFF</color>
     <color name="star_active">#FBBF24</color>
-    <color name="star_active_soft">#26FBBF24</color>
 
     <color name="status_online">#22C55E</color>
-    <color name="status_online_soft">#2222C55E</color>
     <color name="status_warn">#F59E0B</color>
-    <color name="status_warn_soft">#22F59E0B</color>
-    <color name="status_offline">#64748B</color>
-    <color name="status_offline_soft">#2464748B</color>
+    <color name="status_offline">#94A3B8</color>
     <color name="status_danger">#F87171</color>
-    <color name="status_danger_soft">#22F87171</color>
+    <color name="status_success">#22C55E</color>
+    <color name="status_info">#3B82F6</color>
+
+    <!-- 反色表面（顶部胶囊提示、全屏预览遮罩） -->
+    <color name="bg_toast">#F2F1F5F9</color>
+    <color name="text_toast">#0F172A</color>
+    <color name="toast_check">#16A34A</color>
+    <color name="scrim">#8F000000</color>
+    <color name="scrim_heavy">#F0080C14</color>
+    <color name="scrim_notice">#E60B0F1A</color>
+    <color name="on_scrim">#D8FFFFFF</color>
+    <color name="on_scrim_secondary">#99FFFFFF</color>
+    <color name="on_scrim_fill">#2EFFFFFF</color>
 
     <color name="ripple_color">#22FFFFFF</color>
     <color name="drag_handle">#334155</color>
+    <color name="shadow_ambient">#40000000</color>
+    <color name="shadow_spot">#55000000</color>
+    <color name="switch_thumb_shadow">#24000000</color>
 </resources>

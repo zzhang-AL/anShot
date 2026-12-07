@@ -64,6 +64,86 @@ class LanDiscoveryHelperTest {
         assertFalse(list.contains("192.168.31.10"))
         assertTrue(list.contains("192.168.31.1"))
         assertTrue(list.contains("192.168.31.254"))
+
+        // 存在旧 Mac 地址提示时，优先探测其邻近 DHCP 尾号与手机同段邻近尾号，并完整覆盖高尾号（如 .180/.254）
+        val hinted = LanDiscoveryHelper.buildSubnetScanCandidates(
+            localIpv4 = "192.168.31.120",
+            excludeHost = "192.168.31.150",
+            hintHost = "192.168.31.150"
+        )
+        assertEquals(252, hinted.size)
+        assertEquals("192.168.31.151", hinted[0])
+        assertEquals("192.168.31.149", hinted[1])
+        assertTrue(hinted.take(32).contains("192.168.31.166"))
+        assertTrue(hinted.contains("192.168.31.254"))
+    }
+
+    @Test
+    fun `Port-First 分波次扫描端口序应首波优先旧端口且无重复`() {
+        assertEquals(listOf(8792, 8787, 8788, 8789, 8790), LanDiscoveryHelper.buildSubnetScanPortWaves(8792))
+        assertEquals(listOf(8788, 8787, 8789, 8790), LanDiscoveryHelper.buildSubnetScanPortWaves(8788))
+        assertEquals(listOf(8787, 8788, 8789, 8790), LanDiscoveryHelper.buildSubnetScanPortWaves(-1))
+    }
+
+    @Test
+    fun `多网卡候选 IP 排序应过滤代理假 IP 并让同网段真 IP 优先于虚拟网桥`() {
+        val ranked = LanDiscoveryHelper.rankLanIpv4Candidates(
+            ips = listOf(
+                "198.18.0.1",
+                "169.254.10.2",
+                "127.0.0.1",
+                "172.17.0.1",
+                "10.211.55.2",
+                "192.168.56.1",
+                "192.168.1.99",
+                "192.168.31.42"
+            ),
+            localWifiIp = "192.168.31.88"
+        )
+        assertEquals("192.168.31.42", ranked.first())
+        assertFalse(ranked.contains("198.18.0.1"))
+        assertFalse(ranked.contains("169.254.10.2"))
+        assertFalse(ranked.contains("127.0.0.1"))
+        assertFalse(ranked.contains("192.168.56.1"))
+        assertTrue(ranked.indexOf("192.168.1.99") < ranked.indexOf("172.17.0.1"))
+        assertTrue(ranked.indexOf("192.168.1.99") < ranked.indexOf("10.211.55.2"))
+    }
+
+    @Test
+    fun `已学习局域网多路由合并应去重置顶并严格排除公网与虚拟地址`() {
+        val merged = LanDiscoveryHelper.mergeLearnedLanUrls(
+            existing = listOf(
+                "http://192.168.1.10:8787",
+                "http://192.168.31.20:8787",
+                "https://sync.example.com"
+            ),
+            incoming = listOf(
+                "http://192.168.31.20:8787/",
+                "http://10.0.0.8:8787",
+                "http://198.18.0.1:8787",
+                "http://127.0.0.1:8787"
+            ),
+            currentPrimary = "http://192.168.31.55:8788"
+        )
+        assertEquals(
+            listOf(
+                "http://192.168.31.55:8788",
+                "http://192.168.31.20:8787",
+                "http://10.0.0.8:8787",
+                "http://192.168.1.10:8787"
+            ),
+            merged
+        )
+    }
+
+    @Test
+    fun `mDNS 本机主机名规范化应保留 local 域名并拒绝公网域名与 IP`() {
+        assertEquals("AnLins-MacBook-Pro.local", LanDiscoveryHelper.normalizeLocalHostName("AnLins-MacBook-Pro.local."))
+        assertEquals("My-Mac.local", LanDiscoveryHelper.normalizeLocalHostName("My-Mac"))
+        assertNull(LanDiscoveryHelper.normalizeLocalHostName("localhost"))
+        assertNull(LanDiscoveryHelper.normalizeLocalHostName("192.168.31.10"))
+        assertNull(LanDiscoveryHelper.normalizeLocalHostName("sync.example.com"))
+        assertNull(LanDiscoveryHelper.normalizeLocalHostName("bad host name!"))
     }
 
     @Test

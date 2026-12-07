@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 平板大屏（sw600dp+）文案覆盖：仅将指代当前设备的「手机」替换为「平板」，手机端保持零变化 -->
+    <string name="settings_local_host">让这台平板当同步中心</string>
+    <string name="settings_sync_center_title">让这台平板当同步中心</string>
+    <string name="settings_sync_center_principle">平板会在当前 Wi-Fi 或热点里开一个加密小服务，只有同一个网络下扫码的设备能进。</string>
+    <string name="settings_sync_center_off_hint">关闭后将不再由这台平板提供同步服务；若曾设置备用地址会自动切回。</string>
+    <string name="settings_auto_write_sub">别的设备复制后，这台平板可以直接粘贴</string>
+    <string name="settings_clear_history_sub">只清这台平板上的记录，其他设备不受影响</string>
+    <string name="status_title_local_host">这台平板是同步中心 · %1$s 台设备在线</string>
+    <string name="status_detail_searching">确认 Mac 上的 anShot 已开启同步，并且和平板在同一个 Wi-Fi</string>
+    <string name="status_detail_connected_local_host">别的设备扫这台平板的码就能连</string>
+    <string name="dialog_repair_body">将连接到 %1$s。\n\n这台平板已有的同步记录会被清空，其他设备需要重新扫码。</string>
+    <string name="dialog_clear_history_body">只清空这台平板上的记录，其他设备不受影响。</string>
+    <string name="dialog_unpair_body">停止同步并清空本机记录，可随时重新扫码或让这台平板当同步中心。</string>
+    <string name="clip_text_sent">已将平板剪贴板同步发出</string>
+    <string name="clip_empty">当前平板剪贴板为空</string>
+    <string name="empty_local_host_ready">这台平板已作为同步中心就绪</string>
+    <string name="empty_waiting_desc">在任意已配对设备复制文字或截图\n将实时同步并写入平板剪贴板</string>
+    <string name="onboarding_sub">跨设备实时互通剪贴板与截图\n平板、手机与 Mac 一端复制，多端粘贴</string>
+    <string name="onboarding_f2_desc">开启「让这台平板当同步中心」或填写自建服务器，亮出二维码让手机/iPhone 扫码直连</string>
+    <string name="onboarding_local_host_cta">让这台平板当同步中心（免 Mac / 免服务器）</string>
+    <string name="qr_requires_mac">当前地址指向局域网里的 Mac；若不使用 Mac，可点下方开启「让这台平板当同步中心」或配置自建服务器。</string>
+    <string name="qr_wait_wifi_desc">连接同一 Wi-Fi 或个人热点后，点击下方刷新即可自动生成本机扫码二维码</string>
+    <string name="qr_not_ready_desc">没有 Mac 也能让这台平板当同步中心，或填写自建服务器作为独立剪贴板同步工具</string>
+    <string name="enable_local_host">让这台平板当同步中心（免服务器）</string>
+</resources>

@@ -112,10 +112,26 @@ internal class LocalLanRelayServer(
             return out
         }
 
-        fun resolvePrimaryLanUrl(port: Int): String {
+        @Volatile
+        private var cachedPrimaryLanPort: Int = -1
+        @Volatile
+        private var cachedPrimaryLanUrl: String = ""
+        @Volatile
+        private var cachedPrimaryLanAtMs: Long = 0L
+
+        /** 返回本机局域网主地址（带 3 秒短时缓存，避免高频快照刷新重复枚举全部内核网卡）。 */
+        fun resolvePrimaryLanUrl(port: Int, forceRefresh: Boolean = false): String {
             if (port !in 1..65535) return ""
-            val ip = detectLocalLanAddresses().firstOrNull()?.ipAddress ?: return ""
-            return "http://$ip:$port"
+            val now = System.currentTimeMillis()
+            if (!forceRefresh && cachedPrimaryLanPort == port && (now - cachedPrimaryLanAtMs) < 3_000L) {
+                return cachedPrimaryLanUrl
+            }
+            val ip = detectLocalLanAddresses().firstOrNull()?.ipAddress
+            val resolved = if (ip.isNullOrBlank()) "" else "http://$ip:$port"
+            cachedPrimaryLanPort = port
+            cachedPrimaryLanUrl = resolved
+            cachedPrimaryLanAtMs = now
+            return resolved
         }
 
         private fun isNonRoutableOrVirtualIp(ip: String): Boolean {
@@ -1120,14 +1136,22 @@ internal class LocalLanRelayServer(
         room.clients.add(session)
         try {
             val (seq, itemsArr) = snapshotItems(room, sinceSeq)
-            session.sendText(
-                JSONObject()
-                    .put("type", "hello")
-                    .put("seq", seq)
-                    .put("peers", room.clients.size)
-                    .put("items", itemsArr)
-                    .toString()
-            )
+            val directEndpointsArr = JSONArray()
+            val p = activePort
+            if (p > 0) {
+                detectLocalLanAddresses().take(6).forEach { addr ->
+                    directEndpointsArr.put("http://${addr.ipAddress}:$p")
+                }
+            }
+            val helloObj = JSONObject()
+                .put("type", "hello")
+                .put("seq", seq)
+                .put("peers", room.clients.size)
+                .put("items", itemsArr)
+            if (directEndpointsArr.length() > 0) {
+                helloObj.put("directEndpoints", directEndpointsArr)
+            }
+            session.sendText(helloObj.toString())
             broadcastPresence(room, exclude = session)
             readWebSocketLoop(session, input)
         } finally {

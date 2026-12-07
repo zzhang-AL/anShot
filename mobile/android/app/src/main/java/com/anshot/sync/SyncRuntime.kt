@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 
 /**
@@ -61,13 +62,41 @@ object SyncRuntime {
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            val ctx = appContext
+            val hasWifi = if (ctx != null) {
+                LanDiscoveryHelper.isWifiTransportActive(ctx)
+            } else {
+                networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            }
             synchronized(lock) { engine }?.onNetworkCapabilitiesChanged(hasWifi)
         }
 
         override fun onLost(network: Network) {
             synchronized(lock) { engine }?.onNetworkChanged()
+        }
+    }
+
+    /**
+     * 专职监听 Wi-Fi / 有线局域网传输层上下线：
+     * 解决开启 Clash/V2Ray/Tailscale VPN 或刚连上未验证 Wi-Fi 时，默认网络回调被 VPN/蜂窝遮蔽、
+     * 收不到手机重连 Wi-Fi 唤醒事件的问题（参考 T3 Code 细粒度网络传输层监听）。
+     */
+    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            synchronized(lock) { engine }?.onNetworkCapabilitiesChanged(hasWifi = true, wifiJustConnected = true)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            synchronized(lock) { engine }?.onNetworkCapabilitiesChanged(hasWifi = hasWifi, wifiJustConnected = false)
+        }
+
+        override fun onLost(network: Network) {
+            val ctx = appContext
+            val stillHasWifi = ctx != null && LanDiscoveryHelper.isWifiTransportActive(ctx)
+            synchronized(lock) { engine }?.onNetworkCapabilitiesChanged(hasWifi = stillHasWifi, wifiJustConnected = false)
         }
     }
 
@@ -83,6 +112,12 @@ object SyncRuntime {
             runCatching { clipboardManager?.addPrimaryClipChangedListener(primaryClipListener) }
             connectivityManager = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             runCatching { connectivityManager?.registerDefaultNetworkCallback(networkCallback) }
+            runCatching {
+                val wifiReq = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                connectivityManager?.registerNetworkCallback(wifiReq, wifiNetworkCallback)
+            }
         }
         engine!!
     }
@@ -156,6 +191,7 @@ object SyncRuntime {
                 listenersRegistered = false
                 runCatching { clipboardManager?.removePrimaryClipChangedListener(primaryClipListener) }
                 runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+                runCatching { connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback) }
             }
         }
         SyncForegroundService.stopNotificationKeeper(app)
@@ -199,6 +235,11 @@ object SyncRuntime {
     fun deleteItem(context: Context, itemId: String) {
         if (itemId.isBlank()) return
         ensureEngine(context.applicationContext).deleteItem(itemId)
+    }
+
+    fun deleteItems(context: Context, itemIds: List<String>) {
+        if (itemIds.isEmpty()) return
+        ensureEngine(context.applicationContext).deleteItems(itemIds)
     }
 
     fun togglePinFavorite(context: Context, item: SyncedItem): SyncedItem {

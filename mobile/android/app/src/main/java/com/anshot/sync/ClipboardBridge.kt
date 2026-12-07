@@ -25,6 +25,73 @@ object ClipboardBridge {
     }
 
     /**
+     * 轻量读取当前系统剪贴板（主线程安全）：仅解析文本或图片 Uri 与时间戳，
+     * 绝不在主线程全量读取大图字节流进堆；图片暂存与流式 SHA-256 交由后台单次流完成。
+     */
+    fun readRawClipboardLightweight(context: Context, skipOwnFileProvider: Boolean = true): LocalClipboardPayload? {
+        val appCtx = context.applicationContext
+        val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount <= 0) return null
+        val item = clip.getItemAt(0)
+        val clipTs = runCatching { clip.description?.timestamp ?: 0L }.getOrDefault(0L)
+
+        val uri = item.uri
+        if (uri != null) {
+            val mime = runCatching { appCtx.contentResolver.getType(uri) }.getOrNull() ?: ""
+            if (mime.startsWith("image/")) {
+                if (skipOwnFileProvider && uri.authority == "${appCtx.packageName}.fileprovider") {
+                    return null
+                }
+                return LocalClipboardPayload.ImageUri(uri, digest = "", clipTimestamp = clipTs)
+            }
+        }
+
+        val text = item.coerceToText(appCtx)?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        return LocalClipboardPayload.Text(text, SyncDeduplicator.textDigest(text), clipTs)
+    }
+
+    /**
+     * 后台单次流完成图片暂存与 SHA-256 计算：
+     * - 对于 `content://` 临时权限 Uri，单次 32KB 流边拷贝到共享 `cacheDir/clip_stage` 边算指纹（零整图 ByteArray 堆分配）；
+     * - 对于 `file://` 本地文件，直接流式计算指纹不重复拷贝。
+     */
+    fun stageImageUriAndComputeDigest(context: Context, uri: Uri, precomputedDigest: String = ""): Pair<File?, String> {
+        val appCtx = context.applicationContext
+        if (uri.scheme == "file") {
+            val digest = precomputedDigest.takeIf { it.isNotEmpty() } ?: runCatching {
+                val path = uri.path
+                if (!path.isNullOrEmpty()) {
+                    File(path).inputStream().use { SyncDeduplicator.imageStreamDigest(it) }
+                } else {
+                    ""
+                }
+            }.getOrDefault("").ifEmpty { SyncDeduplicator.textDigest("uri:$uri") }
+            return null to digest
+        }
+        val stagedDir = File(appCtx.cacheDir, "clip_stage").apply { mkdirs() }
+        val tmp = File(stagedDir, "clip_${System.currentTimeMillis()}_${System.nanoTime() and 0xFFFF}.bin")
+        val streamedDigest = runCatching {
+            appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { output ->
+                    SyncDeduplicator.imageStreamDigest(input, copyTo = output)
+                }
+            }.orEmpty()
+        }.getOrDefault("")
+        val stagedFile = if (tmp.exists() && tmp.length() > 0L) {
+            tmp
+        } else {
+            runCatching { tmp.delete() }
+            null
+        }
+        val finalDigest = precomputedDigest.takeIf { it.isNotEmpty() }
+            ?: streamedDigest.takeIf { it.isNotEmpty() }
+            ?: SyncDeduplicator.textDigest("uri:$uri")
+        return stagedFile to finalDigest
+    }
+
+    /**
      * 跨进程无状态读取当前系统剪贴板原始内容与时间戳（由 :sync 进程统一进行全局去重判定，杜绝多进程去重分裂）。
      */
     fun readRawClipboard(context: Context, skipOwnFileProvider: Boolean = true): LocalClipboardPayload? {
@@ -42,14 +109,9 @@ object ClipboardBridge {
                 if (skipOwnFileProvider && uri.authority == "${appCtx.packageName}.fileprovider") {
                     return null
                 }
-                val bytes = runCatching {
-                    appCtx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }.getOrNull()
-                val digest = if (bytes != null && bytes.isNotEmpty()) {
-                    SyncDeduplicator.imageBytesDigest(bytes)
-                } else {
-                    SyncDeduplicator.textDigest("uri:$uri")
-                }
+                val digest = runCatching {
+                    appCtx.contentResolver.openInputStream(uri)?.use { SyncDeduplicator.imageStreamDigest(it) }.orEmpty()
+                }.getOrDefault("").ifEmpty { SyncDeduplicator.textDigest("uri:$uri") }
                 return LocalClipboardPayload.ImageUri(uri, digest, clipTs)
             }
         }
@@ -76,7 +138,7 @@ object ClipboardBridge {
     fun writeRemoteImage(context: Context, imageFile: File, precomputedDigest: String? = null) {
         if (!imageFile.exists()) return
         val digest = precomputedDigest?.takeIf { it.isNotEmpty() }
-            ?: runCatching { SyncDeduplicator.imageBytesDigest(imageFile.readBytes()) }.getOrDefault("")
+            ?: runCatching { imageFile.inputStream().use { SyncDeduplicator.imageStreamDigest(it) } }.getOrDefault("")
         if (digest.isNotEmpty()) {
             SyncDeduplicator.markRemoteWrittenToClipboard(digest)
         }

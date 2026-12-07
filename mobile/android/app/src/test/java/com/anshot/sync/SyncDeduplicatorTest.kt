@@ -227,4 +227,15 @@ class SyncDeduplicatorTest {
         assertEquals(1, snap.size)
         assertEquals("img-new", snap.first().id)
     }
+
+    @Test
+    fun `流式图片指纹应与整字节指纹完全一致且同步写出完整字节`() {
+        val sample = ByteArray(100_000) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        val expected = SyncDeduplicator.imageBytesDigest(sample)
+        val copied = java.io.ByteArrayOutputStream()
+        val streamed = SyncDeduplicator.imageStreamDigest(java.io.ByteArrayInputStream(sample), copyTo = copied)
+        assertEquals(expected, streamed)
+        assertTrue(sample.contentEquals(copied.toByteArray()))
+        assertEquals("", SyncDeduplicator.imageStreamDigest(java.io.ByteArrayInputStream(ByteArray(0))))
+    }
 }

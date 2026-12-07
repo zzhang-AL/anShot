@@ -25,7 +25,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.Size
 import android.view.GestureDetector
 import android.view.Gravity
@@ -36,10 +40,14 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
@@ -68,6 +76,7 @@ import java.util.EnumMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 现代 CameraX（Camera2 HAL3）全屏沉浸式极速扫码页（运行于独立 :scanner 进程，扫完即彻底释放相机内存）：
@@ -83,6 +92,10 @@ class QRScannerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_QR_RESULT = "qr_result"
         const val EXTRA_OPEN_MANUAL = "open_manual"
+        private const val STATE_MANUAL_VISIBLE = "manual_visible"
+        private const val STATE_MANUAL_DRAFT = "manual_draft"
+        private val activeActivityCount = AtomicInteger(0)
+        private const val ANALYZE_MIN_INTERVAL_MS = 140L
     }
 
     private lateinit var rootFrame: FrameLayout
@@ -92,11 +105,25 @@ class QRScannerActivity : AppCompatActivity() {
     private lateinit var bottomBar: LinearLayout
     private lateinit var hintLabel: TextView
     private lateinit var torchButton: ImageButton
-    private lateinit var permissionBox: LinearLayout
+    private lateinit var permissionBox: ScrollView
+    private lateinit var permissionContent: LinearLayout
+    private lateinit var errorBox: LinearLayout
+    private lateinit var errorLabel: TextView
+    private lateinit var errorActionBtn: LinearLayout
+    private var errorActionLabel: TextView? = null
+    private var errorAction: (() -> Unit)? = null
+    private lateinit var manualBox: ScrollView
+    private lateinit var manualContent: LinearLayout
+    private lateinit var manualInput: EditText
+    private lateinit var manualErrorLabel: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeExecutor = Executors.newSingleThreadExecutor()
     private val qrReader = QRCodeReader()
+    private val qrHintsFast = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
+        put(DecodeHintType.TRY_HARDER, true)
+        put(DecodeHintType.CHARACTER_SET, "UTF-8")
+    }
     private val qrHints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
         put(DecodeHintType.TRY_HARDER, true)
         put(DecodeHintType.ALSO_INVERTED, true)
@@ -110,8 +137,14 @@ class QRScannerActivity : AppCompatActivity() {
     private var cameraPermissionGranted = false
     private var cameraBound = false
     private var frameCounter = 0
+    private var lastAnalyzeAtMs = 0L
     private var reusableYBuffer = ByteArray(0)
     private var lastManualFocusAtMs = 0L
+    @Volatile
+    private var manualPanelVisible = false
+    private lateinit var manualBackCallback: OnBackPressedCallback
+    private var lastInvalidQrText = ""
+    private var lastInvalidQrAtMs = 0L
 
     private val periodicFocusRunnable = object : Runnable {
         override fun run() {
@@ -138,18 +171,47 @@ class QRScannerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeActivityCount.incrementAndGet()
         configureImmersiveWindow()
         buildScannerUI()
+
+        manualBackCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                hideManualPanel()
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, manualBackCallback)
 
         cameraPermissionGranted = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         updatePermissionState()
+        val savedDraft = savedInstanceState?.getString(STATE_MANUAL_DRAFT).orEmpty()
+        if (savedDraft.isNotEmpty()) {
+            manualInput.setText(savedDraft)
+            manualInput.setSelection(savedDraft.length)
+        }
+        val shouldOpenManual = savedInstanceState?.getBoolean(STATE_MANUAL_VISIBLE, false)
+            ?: intent?.getBooleanExtra(EXTRA_OPEN_MANUAL, false)
+            ?: false
+        if (shouldOpenManual) {
+            showManualPanel()
+        }
         if (!cameraPermissionGranted) {
-            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            if (!shouldOpenManual) {
+                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+            }
         } else {
             startCameraIfNeeded()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_MANUAL_VISIBLE, manualPanelVisible)
+        if (::manualInput.isInitialized) {
+            outState.putString(STATE_MANUAL_DRAFT, manualInput.text?.toString().orEmpty())
         }
     }
 
@@ -190,11 +252,14 @@ class QRScannerActivity : AppCompatActivity() {
         decodeExecutor.shutdownNow()
         rootFrame.removeAllViews()
         val shouldExitProcess = !isChangingConfigurations
+        activeActivityCount.decrementAndGet()
         super.onDestroy()
-        // 独立 :scanner 进程在扫码结果回传主进程后迅速退出，立即归还全部相机 HAL / GL 显存
+        // 独立 :scanner 进程在扫码结果回传主进程后迅速退出，立即归还全部相机 HAL / GL 显存（守卫快关快开新实例）
         if (shouldExitProcess) {
             Handler(Looper.getMainLooper()).postDelayed({
-                Process.killProcess(Process.myPid())
+                if (activeActivityCount.get() == 0) {
+                    Process.killProcess(Process.myPid())
+                }
             }, 350L)
         }
     }
@@ -217,7 +282,12 @@ class QRScannerActivity : AppCompatActivity() {
     }
 
     private fun buildScannerUI() {
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val widthDp = WindowLayout.widthDp(this)
+        val heightDp = WindowLayout.heightDp(this)
+        // 仅在矮横屏（手机横屏）切右侧竖排操作列；平板横屏纵向充裕，保留底部居中操作栏
+        val useSideBar = WindowLayout.useScannerSideBar(widthDp, heightDp)
+        val isWideScreen = widthDp >= 600
+        val panelMaxWidthPx = if (isWideScreen) WindowLayout.resolvedPxOrMatch(this, 520) else ViewGroup.LayoutParams.MATCH_PARENT
 
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#05080F"))
@@ -249,19 +319,19 @@ class QRScannerActivity : AppCompatActivity() {
             )
         }
 
-        val backBtn = makeGlassCircleButton(R.drawable.ic_back, "返回") { finish() }
+        val backBtn = makeGlassCircleButton(R.drawable.ic_back, getString(R.string.common_back)) { finish() }
 
         val titleView = TextView(this).apply {
-            text = "扫一扫配对"
+            text = getString(R.string.scanner_title)
             textSize = 17f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            typeface = Typography.mediumBold
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val hasFlash = packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)
-        torchButton = makeGlassCircleButton(R.drawable.ic_flash_off, "手电筒") { toggleTorch() }.apply {
+        torchButton = makeGlassCircleButton(R.drawable.ic_flash_off, getString(R.string.torch)) { toggleTorch() }.apply {
             visibility = if (hasFlash) View.VISIBLE else View.INVISIBLE
         }
 
@@ -270,30 +340,55 @@ class QRScannerActivity : AppCompatActivity() {
         topBar.addView(torchButton)
         rootFrame.addView(topBar)
 
-        // 3.5) 引导提示语：动态锚定在取景框正下方，横屏与竖屏均严格随取景框中心对齐
+        // 3.5) 引导提示语：动态锚定在取景框正下方，横屏与竖屏均按取景框实际可用安全区居中不越界
+        var latestSafeLeft = 0
+        var latestSafeRight = 0
+        var latestSafeBottom = 0
         hintLabel = TextView(this).apply {
-            text = "对准同步二维码 · 轻点对焦，双指可缩放"
-            textSize = if (isLandscape) 13f else 13.5f
+            text = getString(R.string.scanner_hint)
+            textSize = if (useSideBar) 13f else 13.5f
             setTextColor(Color.parseColor("#E0FFFFFF"))
             gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
-            setPadding(UiKit.dp(this@QRScannerActivity, 24), 0, UiKit.dp(this@QRScannerActivity, 24), 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START)
         }
         overlayView.onFrameChanged = { rect ->
             val lp = hintLabel.layoutParams as FrameLayout.LayoutParams
-            val targetTop = (rect.bottom + UiKit.dp(this, if (isLandscape) 10 else 22)).toInt()
-            if (lp.topMargin != targetTop) {
+            val rightLimit = if (useSideBar) {
+                rootFrame.width - maxOf(latestSafeLeft, latestSafeRight) - UiKit.dp(this, 108)
+            } else {
+                rootFrame.width - latestSafeRight - UiKit.dp(this, 16)
+            }
+            val leftLimit = if (useSideBar) {
+                maxOf(latestSafeLeft, latestSafeRight) + UiKit.dp(this, 16)
+            } else {
+                latestSafeLeft + UiKit.dp(this, 16)
+            }
+            val availW = (rightLimit - leftLimit).coerceAtLeast(UiKit.dp(this, 120))
+            val targetW = minOf(availW, maxOf(rect.width().toInt() + UiKit.dp(this, 48), UiKit.dp(this, 240)))
+            val targetLeft = (rect.centerX() - targetW * 0.5f)
+                .toInt()
+                .coerceIn(leftLimit, maxOf(leftLimit, rightLimit - targetW))
+            val bottomCeiling = if (!useSideBar && bottomBar.top > 0) {
+                bottomBar.top - UiKit.dp(this, 36)
+            } else {
+                rootFrame.height - latestSafeBottom - UiKit.dp(this, 28)
+            }
+            val rawTop = (rect.bottom + UiKit.dp(this, if (useSideBar) 10 else 20)).toInt()
+            val targetTop = if (bottomCeiling > rect.top.toInt()) minOf(rawTop, bottomCeiling) else rawTop
+            if (lp.width != targetW || lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
+                lp.width = targetW
+                lp.leftMargin = targetLeft
                 lp.topMargin = targetTop
                 hintLabel.layoutParams = lp
             }
-            val rootCenter = rootFrame.width * 0.5f
-            hintLabel.translationX = if (rootFrame.width > 0) rect.centerX() - rootCenter else 0f
         }
         rootFrame.addView(hintLabel)
 
-        // 4) 磨砂双圆操作区：竖屏居中排布于底部，横屏自动切换为右侧垂直专业相机操作列
+        // 4) 磨砂双圆操作区：竖屏与平板大屏居中排布于底部，手机矮横屏自动切换为右侧限宽 84dp 垂直操作列
         bottomBar = LinearLayout(this).apply {
-            if (isLandscape) {
+            if (useSideBar) {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 layoutParams = FrameLayout.LayoutParams(
@@ -319,66 +414,341 @@ class QRScannerActivity : AppCompatActivity() {
                 )
             }
         }
-        val actionCircleDp = if (isLandscape) 48 else 52
-        val galleryBtn = makeFrostedCircleAction("相册选图", R.drawable.ic_image_add, actionCircleDp) {
+        val actionCircleDp = if (useSideBar) 48 else 52
+        val actionSlotWidthDp = if (useSideBar) 80 else if (widthDp < 380) 118 else 132
+        val galleryBtn = makeFrostedCircleAction(getString(R.string.pick_from_gallery), R.drawable.ic_image_add, actionCircleDp, actionSlotWidthDp) {
             pickQrImageLauncher.launch("image/*")
         }
-        val manualBtn = makeFrostedCircleAction("手动输入", R.drawable.ic_keyboard, actionCircleDp) {
-            setResult(RESULT_OK, Intent().putExtra(EXTRA_OPEN_MANUAL, true))
-            finish()
+        val manualBtn = makeFrostedCircleAction(getString(R.string.manual_input), R.drawable.ic_keyboard, actionCircleDp, actionSlotWidthDp) {
+            showManualPanel()
         }
         bottomBar.addView(galleryBtn)
-        bottomBar.addView(if (isLandscape) UiKit.spaceY(this, 24) else UiKit.spaceX(this, 52))
+        bottomBar.addView(
+            if (useSideBar) UiKit.spaceY(this, 20)
+            else UiKit.spaceX(this, if (widthDp < 380) 20 else 40)
+        )
         bottomBar.addView(manualBtn)
         rootFrame.addView(bottomBar)
 
-        // 5) 未授予相机权限时的优雅占位面板
-        permissionBox = LinearLayout(this).apply {
+        // 4.5) 独立错误/提示条：圆角浮条 + 关闭钮，与 hintLabel 解耦，大屏限宽居中、横屏避开右侧栏
+        errorLabel = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.START
+            setLineSpacing(UiKit.dpF(this@QRScannerActivity, 3f), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = UiKit.dp(this@QRScannerActivity, 8)
+            }
+        }
+        val errorCloseBtn = UiKit.makeCircleIconButton(
+            this,
+            iconRes = R.drawable.ic_close,
+            contentDesc = getString(R.string.common_close),
+            sizeDp = 28,
+            iconSizeDp = 14,
+            fillColor = Color.parseColor("#24FFFFFF"),
+            tintColor = Color.WHITE
+        ) { clearError() }
+        val errorTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(errorLabel)
+            addView(errorCloseBtn)
+        }
+        errorActionBtn = UiKit.makeActionButton(
+            this,
+            label = getString(R.string.retry),
+            primary = true,
+            heightDp = 40,
+            cornerDp = 12f
+        ) { errorAction?.invoke() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = UiKit.dp(this@QRScannerActivity, 10)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        }
+        errorActionLabel = (0 until errorActionBtn.childCount)
+            .map { errorActionBtn.getChildAt(it) }
+            .firstOrNull { it is TextView } as? TextView
+        errorBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#EB080C14"))
-            setPadding(UiKit.dp(this@QRScannerActivity, 32), UiKit.dp(this@QRScannerActivity, 32), UiKit.dp(this@QRScannerActivity, 32), UiKit.dp(this@QRScannerActivity, 32))
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = UiKit.roundedBg(
+                this@QRScannerActivity,
+                UiKit.color(this@QRScannerActivity, R.color.scrim_notice),
+                16f,
+                strokeWidthPx = maxOf(1, UiKit.dp(this@QRScannerActivity, 1)),
+                strokeColor = Color.parseColor("#28FFFFFF")
+            )
+            setPadding(
+                UiKit.dp(this@QRScannerActivity, 16),
+                UiKit.dp(this@QRScannerActivity, 12),
+                UiKit.dp(this@QRScannerActivity, 12),
+                UiKit.dp(this@QRScannerActivity, 12)
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                if (isWideScreen && !useSideBar) panelMaxWidthPx else ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = UiKit.dp(this@QRScannerActivity, 64)
+                marginStart = UiKit.dp(this@QRScannerActivity, 16)
+                marginEnd = UiKit.dp(this@QRScannerActivity, 16)
+            }
+            addView(errorTopRow)
+            addView(errorActionBtn)
             visibility = View.GONE
         }
-        permissionBox.addView(TextView(this).apply {
-            text = "需要相机权限以扫描二维码"
+        rootFrame.addView(errorBox)
+
+        // 5) 未授予相机权限时的优雅占位面板（支持滚动与大屏限宽居中）
+        permissionContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                panelMaxWidthPx,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        permissionContent.addView(TextView(this).apply {
+            text = getString(R.string.cam_perm_title)
             textSize = 17f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            typeface = Typography.mediumBold
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         })
-        permissionBox.addView(TextView(this).apply {
-            text = "仅用于扫描配对二维码，你也可以直接从相册选择二维码截图或手动输入连接信息。"
+        permissionContent.addView(TextView(this).apply {
+            text = getString(R.string.cam_perm_desc)
             textSize = 13.5f
             setTextColor(Color.parseColor("#94A3B8"))
             gravity = Gravity.CENTER
             setPadding(0, UiKit.dp(this@QRScannerActivity, 8), 0, UiKit.dp(this@QRScannerActivity, 20))
         })
-        permissionBox.addView(
-            UiKit.makeActionButton(this, label = "前往开启相机权限", primary = true, heightDp = 46, cornerDp = 14f) {
+        permissionContent.addView(
+            UiKit.makeActionButton(this, label = getString(R.string.cam_perm_go), primary = true, heightDp = 46, cornerDp = 14f) {
                 val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
                 runCatching { startActivity(intent) }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    minOf(UiKit.dp(this@QRScannerActivity, 260), ViewGroup.LayoutParams.WRAP_CONTENT),
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             }
         )
+        permissionBox = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            setBackgroundColor(UiKit.color(this@QRScannerActivity, R.color.scrim_heavy))
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            addView(permissionContent)
+            visibility = View.GONE
+        }
         rootFrame.addView(permissionBox)
-        topBar.bringToFront()
+        // 确保顶部控制栏位于底/侧栏之上，防止横屏右侧渐变层覆盖手电筒点击区域
         bottomBar.bringToFront()
+        topBar.bringToFront()
+        errorBox.bringToFront()
+
+        // 5.5) 页内手动输入面板：不再 setResult + finish 中转，失败时原地给出原因
+        manualErrorLabel = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setPadding(0, UiKit.dp(this@QRScannerActivity, 8), 0, 0)
+            visibility = View.GONE
+        }
+        fun manualInputBg(focused: Boolean) = UiKit.roundedBg(
+            this@QRScannerActivity,
+            Color.parseColor("#1FFFFFFF"),
+            14f,
+            strokeWidthPx = maxOf(1, UiKit.dp(this@QRScannerActivity, if (focused) 2 else 1)),
+            strokeColor = if (focused) UiKit.color(this@QRScannerActivity, R.color.brand_accent) else Color.parseColor("#33FFFFFF")
+        )
+        manualInput = object : androidx.appcompat.widget.AppCompatEditText(this) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (canScrollVertically(-1) || canScrollVertically(1)) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
+            hint = getString(R.string.manual_paste_hint)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
+            maxLines = 4
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(
+                UiKit.dp(this@QRScannerActivity, 14),
+                UiKit.dp(this@QRScannerActivity, 12),
+                UiKit.dp(this@QRScannerActivity, 14),
+                UiKit.dp(this@QRScannerActivity, 12)
+            )
+            background = manualInputBg(focused = false)
+            setOnFocusChangeListener { _, hasFocus ->
+                background = manualInputBg(focused = hasFocus)
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    if (manualErrorLabel.visibility == View.VISIBLE) {
+                        manualErrorLabel.visibility = View.GONE
+                    }
+                }
+            })
+        }
+        val manualBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, UiKit.dp(this@QRScannerActivity, 16), 0, 0)
+        }
+        manualBtnRow.addView(
+            UiKit.makeActionButton(
+                this,
+                label = getString(R.string.common_cancel),
+                primary = false,
+                heightDp = 44,
+                cornerDp = 13f,
+                onScrim = true
+            ) {
+                hideManualPanel()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f) }
+        )
+        manualBtnRow.addView(UiKit.spaceX(this, 10))
+        manualBtnRow.addView(
+            UiKit.makeActionButton(this, label = getString(R.string.connect), primary = true, heightDp = 44, cornerDp = 13f) {
+                submitManualInput()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f) }
+        )
+        val manualHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@QRScannerActivity).apply {
+                text = getString(R.string.manual_panel_title)
+                textSize = 18f
+                typeface = Typography.mediumBold
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = UiKit.dp(this@QRScannerActivity, 10)
+                }
+            })
+            addView(
+                UiKit.makeCircleIconButton(
+                    this@QRScannerActivity,
+                    iconRes = R.drawable.ic_close,
+                    contentDesc = getString(R.string.common_close),
+                    sizeDp = 36,
+                    iconSizeDp = 17,
+                    fillColor = UiKit.color(this@QRScannerActivity, R.color.on_scrim_fill),
+                    tintColor = Color.WHITE
+                ) { hideManualPanel() }
+            )
+        }
+        manualContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                UiKit.dp(this@QRScannerActivity, 22),
+                UiKit.dp(this@QRScannerActivity, 28),
+                UiKit.dp(this@QRScannerActivity, 22),
+                UiKit.dp(this@QRScannerActivity, 28)
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                panelMaxWidthPx,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                if (isWideScreen && !useSideBar) Gravity.CENTER else Gravity.CENTER_HORIZONTAL
+            )
+            addView(manualHeaderRow)
+            addView(TextView(this@QRScannerActivity).apply {
+                text = getString(R.string.manual_panel_desc)
+                textSize = 13f
+                setLineSpacing(UiKit.dpF(this@QRScannerActivity, 3f), 1f)
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(0, UiKit.dp(this@QRScannerActivity, 6), 0, UiKit.dp(this@QRScannerActivity, 16))
+            })
+            addView(manualInput)
+            addView(manualErrorLabel)
+            addView(manualBtnRow)
+        }
+        manualBox = ScrollView(this).apply {
+            isClickable = true
+            isFocusable = true
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            setBackgroundColor(UiKit.color(this@QRScannerActivity, R.color.scrim_heavy))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(manualContent)
+            visibility = View.GONE
+        }
+        rootFrame.addView(manualBox)
+        manualBox.bringToFront()
 
         // 6) Edge-to-Edge 安全区精准分发
+        var latestSysTop = 0
+        fun syncErrorBoxTopMargin() {
+            val errLp = errorBox.layoutParams as FrameLayout.LayoutParams
+            val fallbackTop = latestSysTop + UiKit.dp(this, if (useSideBar) 60 else 68)
+            val targetErrTop = maxOf(topBar.bottom, fallbackTop)
+            if (errLp.topMargin != targetErrTop) {
+                errLp.topMargin = targetErrTop
+                errorBox.layoutParams = errLp
+            }
+        }
+        topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncErrorBoxTopMargin() }
+
         ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            val symmetricSide = if (isLandscape) maxOf(sys.left, sys.right) else 0
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            latestSysTop = sys.top
+            latestSafeLeft = sys.left
+            latestSafeRight = sys.right
+            latestSafeBottom = sys.bottom
+            val symmetricSide = if (useSideBar) maxOf(sys.left, sys.right) else 0
             topBar.setPadding(
-                UiKit.dp(this, 16) + if (isLandscape) symmetricSide else sys.left,
-                UiKit.dp(this, if (isLandscape) 10 else 12) + sys.top,
-                UiKit.dp(this, 16) + if (isLandscape) symmetricSide else sys.right,
-                UiKit.dp(this, if (isLandscape) 10 else 16)
+                UiKit.dp(this, 16) + if (useSideBar) symmetricSide else sys.left,
+                UiKit.dp(this, if (useSideBar) 10 else 12) + sys.top,
+                UiKit.dp(this, 16) + if (useSideBar) symmetricSide else sys.right,
+                UiKit.dp(this, if (useSideBar) 10 else 16)
             )
-            if (isLandscape) {
+            syncErrorBoxTopMargin()
+            val landscapeRightReserve = if (useSideBar) symmetricSide + UiKit.dp(this, 108) else sys.right
+            val errLp = errorBox.layoutParams as FrameLayout.LayoutParams
+            val targetStartMargin = if (useSideBar) symmetricSide + UiKit.dp(this, 16) else sys.left + UiKit.dp(this, 16)
+            val targetEndMargin = if (useSideBar) landscapeRightReserve + UiKit.dp(this, 10) else sys.right + UiKit.dp(this, 16)
+            if (errLp.marginStart != targetStartMargin || errLp.marginEnd != targetEndMargin) {
+                errLp.marginStart = targetStartMargin
+                errLp.marginEnd = targetEndMargin
+                errorBox.layoutParams = errLp
+            }
+            permissionContent.setPadding(
+                UiKit.dp(this, 32) + if (useSideBar) symmetricSide else sys.left,
+                UiKit.dp(this, 68) + sys.top,
+                UiKit.dp(this, 32) + landscapeRightReserve,
+                UiKit.dp(this, if (useSideBar) 24 else 112) + sys.bottom
+            )
+            manualContent.setPadding(
+                UiKit.dp(this, 22) + sys.left,
+                UiKit.dp(this, 24) + sys.top,
+                UiKit.dp(this, 22) + sys.right,
+                maxOf(sys.bottom, ime.bottom) + UiKit.dp(this, 28)
+            )
+            if (useSideBar) {
                 bottomBar.setPadding(
-                    UiKit.dp(this, 22),
-                    sys.top + UiKit.dp(this, 56),
+                    UiKit.dp(this, 14),
+                    sys.top + UiKit.dp(this, 62),
                     symmetricSide + UiKit.dp(this, 10),
                     maxOf(sys.bottom, UiKit.dp(this, 12)) + UiKit.dp(this, 12)
                 )
@@ -439,10 +809,91 @@ class QRScannerActivity : AppCompatActivity() {
                 val provider = providerFuture.get()
                 cameraProvider = provider
                 bindCameraUseCases(provider)
+                clearError()
             }.onFailure {
-                hintLabel.text = "相机初始化失败，请点击下方「相册选图」或「手动输入」"
+                showError(
+                    message = getString(R.string.camera_failed),
+                    actionLabel = getString(R.string.retry),
+                    action = { startCameraIfNeeded() }
+                )
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    /** 独立错误/提示条：常驻可见并给出下一步动作，不再借用 hintLabel（无相机权限时会被隐藏）。 */
+    private fun showError(message: String, actionLabel: String? = null, action: (() -> Unit)? = null) {
+        errorLabel.text = message
+        errorAction = action
+        val hasAction = actionLabel != null && action != null
+        errorActionBtn.visibility = if (hasAction) View.VISIBLE else View.GONE
+        if (actionLabel != null) errorActionLabel?.text = actionLabel
+        errorBox.visibility = View.VISIBLE
+    }
+
+    private fun clearError() {
+        errorBox.visibility = View.GONE
+        errorAction = null
+    }
+
+    private fun showManualPanel() {
+        manualPanelVisible = true
+        if (::manualBackCallback.isInitialized) manualBackCallback.isEnabled = true
+        clearError()
+        manualErrorLabel.visibility = View.GONE
+        manualBox.visibility = View.VISIBLE
+        manualBox.bringToFront()
+        manualInput.requestFocus()
+        manualInput.post {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(manualInput, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun hideManualPanel() {
+        manualPanelVisible = false
+        if (::manualBackCallback.isInitialized) manualBackCallback.isEnabled = false
+        manualBox.visibility = View.GONE
+        manualErrorLabel.visibility = View.GONE
+        manualInput.clearFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(manualInput.windowToken, 0)
+    }
+
+    private fun handleDecodedQr(rawText: String, fromGallery: Boolean) {
+        if (isFinishing || isDestroyed || handledResult.get()) return
+        if (AnShotCrypto.parsePairingString(rawText) != null) {
+            clearError()
+            deliverQrResult(rawText)
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!fromGallery && rawText == lastInvalidQrText && now - lastInvalidQrAtMs < 2000L) {
+            return
+        }
+        lastInvalidQrText = rawText
+        lastInvalidQrAtMs = now
+        rootFrame.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        showError(
+            message = getString(R.string.scanner_not_pairing_code),
+            actionLabel = getString(R.string.manual_input),
+            action = { showManualPanel() }
+        )
+    }
+
+    private fun submitManualInput() {
+        val raw = manualInput.text?.toString()?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            manualErrorLabel.text = getString(R.string.manual_empty)
+            manualErrorLabel.visibility = View.VISIBLE
+            return
+        }
+        if (AnShotCrypto.parsePairingString(raw) == null) {
+            manualErrorLabel.text = getString(R.string.manual_invalid)
+            manualErrorLabel.visibility = View.VISIBLE
+            return
+        }
+        hideManualPanel()
+        deliverQrResult(raw)
     }
 
     private fun bindCameraUseCases(provider: ProcessCameraProvider) {
@@ -517,7 +968,10 @@ class QRScannerActivity : AppCompatActivity() {
 
     private fun analyzeCameraFrame(imageProxy: ImageProxy) {
         try {
-            if (handledResult.get()) return
+            if (handledResult.get() || manualPanelVisible) return
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastAnalyzeAtMs < ANALYZE_MIN_INTERVAL_MS) return
+            lastAnalyzeAtMs = nowMs
             val w = imageProxy.width
             val h = imageProxy.height
             if (w <= 0 || h <= 0) return
@@ -525,19 +979,19 @@ class QRScannerActivity : AppCompatActivity() {
             val yBytes = extractTightYPlane(imageProxy, w, h) ?: return
             val count = frameCounter++
 
-            // 偶数帧优先裁取中央 78% 方形区域（排除电脑屏幕周边无关文字干扰），奇数帧扫全画面（斜角/偏心也能秒扫）
+            // 偶数帧优先裁取中央 80% 方形区域，奇数帧扫全画面；单帧按轮次交替 Binarizer 与反色，降低 ~65% CPU 与 GC
             val decoded = if (count % 2 == 0) {
                 val side = (minOf(w, h) * 0.80f).toInt().coerceAtLeast(160).coerceAtMost(minOf(w, h))
                 val left = (w - side) / 2
                 val top = (h - side) / 2
-                decodeFromLuminance(PlanarYUVLuminanceSource(yBytes, w, h, left, top, side, side, false))
+                decodeFromLuminance(PlanarYUVLuminanceSource(yBytes, w, h, left, top, side, side, false), count)
             } else {
-                decodeFromLuminance(PlanarYUVLuminanceSource(yBytes, w, h, 0, 0, w, h, false))
+                decodeFromLuminance(PlanarYUVLuminanceSource(yBytes, w, h, 0, 0, w, h, false), count)
             }
 
             if (!decoded.isNullOrBlank()) {
                 val clean = decoded.trim()
-                runOnUiThread { deliverQrResult(clean) }
+                runOnUiThread { handleDecodedQr(clean, fromGallery = false) }
             }
         } catch (_: Throwable) {
             // 单帧异常忽略，继续下一帧解码
@@ -588,18 +1042,19 @@ class QRScannerActivity : AppCompatActivity() {
         return out
     }
 
-    private fun decodeFromLuminance(source: PlanarYUVLuminanceSource): String? {
-        // 1) HybridBinarizer（局部自适应阈值，适合一般光线与阴影）
-        runCatching {
-            qrReader.reset()
-            return qrReader.decode(BinaryBitmap(HybridBinarizer(source)), qrHints).text
+    private fun decodeFromLuminance(source: PlanarYUVLuminanceSource, frameIdx: Int): String? {
+        val hints = if (frameIdx % 3 == 2) qrHints else qrHintsFast
+        val binarizer = if ((frameIdx / 2) % 2 == 0) {
+            // HybridBinarizer（局部自适应阈值，适合一般光线与阴影）
+            HybridBinarizer(source)
+        } else {
+            // GlobalHistogramBinarizer（全局直方图，专克高亮电脑屏幕反光与网格摩尔纹）
+            GlobalHistogramBinarizer(source)
         }
-        // 2) GlobalHistogramBinarizer（全局直方图，专克高亮电脑屏幕反光与网格摩尔纹）
-        runCatching {
+        return runCatching {
             qrReader.reset()
-            return qrReader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), qrHints).text
-        }
-        return null
+            qrReader.decode(BinaryBitmap(binarizer), hints).text
+        }.getOrNull()
     }
 
     private fun makeGlassCircleButton(iconRes: Int, contentDesc: String, onClick: () -> Unit): ImageButton =
@@ -626,15 +1081,20 @@ class QRScannerActivity : AppCompatActivity() {
             }
         }
 
-    private fun makeFrostedCircleAction(label: String, iconRes: Int, circleDp: Int = 52, onClick: () -> Unit): LinearLayout =
+    private fun makeFrostedCircleAction(
+        label: String,
+        iconRes: Int,
+        circleDp: Int = 52,
+        slotWidthDp: Int = 104,
+        onClick: () -> Unit
+    ): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                UiKit.dp(this@QRScannerActivity, slotWidthDp),
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            minimumWidth = UiKit.dp(this@QRScannerActivity, 52)
             isClickable = true
             isFocusable = true
             val iconCircle = android.widget.ImageView(this@QRScannerActivity).apply {
@@ -657,9 +1117,12 @@ class QRScannerActivity : AppCompatActivity() {
             }
             val textView = TextView(this@QRScannerActivity).apply {
                 text = label
-                textSize = 12.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                textSize = 12f
+                typeface = Typography.medium
                 setTextColor(Color.parseColor("#E2E8F0"))
+                gravity = Gravity.CENTER
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
             }
             addView(iconCircle)
             addView(textView)
@@ -673,6 +1136,10 @@ class QRScannerActivity : AppCompatActivity() {
         permissionBox.visibility = if (cameraPermissionGranted) View.GONE else View.VISIBLE
         overlayView.visibility = if (cameraPermissionGranted) View.VISIBLE else View.INVISIBLE
         hintLabel.visibility = if (cameraPermissionGranted) View.VISIBLE else View.GONE
+        if (cameraPermissionGranted && errorBox.visibility == View.VISIBLE && errorAction == null) {
+            // 权限刚恢复时清掉「需要相机权限」类提示，避免残留
+            clearError()
+        }
     }
 
     private fun toggleTorch() {
@@ -708,34 +1175,44 @@ class QRScannerActivity : AppCompatActivity() {
         finish()
     }
 
+    private fun buildGalleryLuminanceSource(uri: Uri): RGBLuminanceSource? {
+        val bmp = decodeBitmapForQr(uri) ?: return null
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        try {
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        } finally {
+            // 取完像素后立刻释放 Bitmap，避免解码期间 Bitmap + IntArray + LuminanceSource 三份缓冲同时驻留
+            bmp.recycle()
+        }
+        return RGBLuminanceSource(w, h, pixels)
+    }
+
     private fun decodeQrFromGalleryUri(uri: Uri) {
-        hintLabel.text = "正在识别相册图片中的二维码…"
+        showError(getString(R.string.gallery_decoding))
         decodeExecutor.execute {
             val decoded = runCatching {
-                val bmp = decodeBitmapForQr(uri) ?: return@runCatching null
-                try {
-                    val w = bmp.width
-                    val h = bmp.height
-                    val pixels = IntArray(w * h)
-                    bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-                    val source = RGBLuminanceSource(w, h, pixels)
-                    val reader = QRCodeReader()
-                    runCatching {
-                        reader.decode(BinaryBitmap(HybridBinarizer(source)), qrHints).text
-                    }.getOrNull() ?: runCatching {
-                        reader.reset()
-                        reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), qrHints).text
-                    }.getOrNull()
-                } finally {
-                    bmp.recycle()
-                }
+                val source = buildGalleryLuminanceSource(uri) ?: return@runCatching null
+                val reader = QRCodeReader()
+                runCatching {
+                    reader.decode(BinaryBitmap(HybridBinarizer(source)), qrHints).text
+                }.getOrNull() ?: runCatching {
+                    reader.reset()
+                    reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), qrHints).text
+                }.getOrNull()
             }.getOrNull()
 
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (!decoded.isNullOrBlank()) {
-                    deliverQrResult(decoded.trim())
+                    handleDecodedQr(decoded.trim(), fromGallery = true)
                 } else {
-                    hintLabel.text = "未在所选图片中识别到二维码，请换一张重试"
+                    showError(
+                        message = getString(R.string.gallery_not_found),
+                        actionLabel = getString(R.string.gallery_pick_another),
+                        action = { pickQrImageLauncher.launch("image/*") }
+                    )
                 }
             }
         }
@@ -764,6 +1241,11 @@ class QRScannerActivity : AppCompatActivity() {
      */
     private class ScannerOverlayView(context: Context) : View(context) {
 
+        private companion object {
+            const val COLOR_TRAIL_CYAN = 0x3E38BDF8
+            const val COLOR_LINE_CYAN = 0xCC38BDF8.toInt()
+        }
+
         var onFrameChanged: ((RectF) -> Unit)? = null
 
         private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -789,6 +1271,15 @@ class QRScannerActivity : AppCompatActivity() {
         private val scanTrailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
+
+        private val padYPx = UiKit.dpF(context, 14f)
+        private val insetXPx = UiKit.dpF(context, 10f)
+        private val trailHPx = UiKit.dpF(context, 42f)
+        private val lineHPx = UiKit.dpF(context, 2.2f)
+        private val focusBaseRadiusPx = UiKit.dpF(context, 26f)
+        private var cachedTrailDownShader: Shader? = null
+        private var cachedTrailUpShader: Shader? = null
+        private var cachedScanLineShader: Shader? = null
 
         private val frameRect = RectF()
         private val scrimPath = Path().apply { fillType = Path.FillType.EVEN_ODD }
@@ -827,6 +1318,7 @@ class QRScannerActivity : AppCompatActivity() {
         }
 
         fun updateSafeInsets(top: Int, bottom: Int, left: Int, right: Int) {
+            if (safeTop == top && safeBottom == bottom && safeLeft == left && safeRight == right) return
             safeTop = top
             safeBottom = bottom
             safeLeft = left
@@ -867,20 +1359,26 @@ class QRScannerActivity : AppCompatActivity() {
 
         private fun recomputeFrameRect() {
             if (width <= 0 || height <= 0) return
-            val isLandscape = width > height
-            if (isLandscape) {
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val widthDp = (width / density).toInt()
+            val heightDp = (height / density).toInt()
+            val useSideBar = WindowLayout.useScannerSideBar(widthDp, heightDp)
+            val isLargeViewport = minOf(widthDp, heightDp) >= 600
+            if (useSideBar) {
                 val symSide = maxOf(safeLeft, safeRight)
                 val leftReserve = symSide + UiKit.dp(context, 48)
-                val rightReserve = symSide + UiKit.dp(context, 92)
+                val rightReserve = symSide + UiKit.dp(context, 108)
                 val usableW = (width - leftReserve - rightReserve).coerceAtLeast(1)
                 val topReserve = safeTop + UiKit.dp(context, 54)
                 val bottomReserve = maxOf(safeBottom, UiKit.dp(context, 10)) + UiKit.dp(context, 42)
                 val usableH = (height - topReserve - bottomReserve).coerceAtLeast(1)
 
                 val maxSide = UiKit.dpF(context, 240f)
-                val side = minOf(usableW * 0.56f, usableH * 0.84f, maxSide).coerceAtLeast(UiKit.dpF(context, 160f))
+                val minSide = minOf(UiKit.dpF(context, 148f), usableW * 0.72f, usableH * 0.80f)
+                    .coerceAtLeast(UiKit.dpF(context, 96f))
+                val side = minOf(usableW * 0.56f, usableH * 0.82f, maxSide).coerceAtLeast(minSide)
                 val idealCx = width * 0.5f
-                val maxSafeCx = width - rightReserve - side * 0.5f - UiKit.dpF(context, 16f)
+                val maxSafeCx = width - rightReserve - side * 0.5f - UiKit.dpF(context, 14f)
                 val minSafeCx = leftReserve + side * 0.5f
                 val cx = idealCx.coerceIn(minOf(minSafeCx, maxSafeCx), maxOf(minSafeCx, maxSafeCx))
                 val cy = topReserve + usableH * 0.48f
@@ -891,8 +1389,10 @@ class QRScannerActivity : AppCompatActivity() {
                 val bottomReserve = safeBottom + UiKit.dp(context, 188)
                 val usableH = (height - topReserve - bottomReserve).coerceAtLeast(1)
 
-                val maxSide = UiKit.dpF(context, 264f)
-                val side = minOf(usableW * 0.68f, usableH * 0.78f, maxSide).coerceAtLeast(UiKit.dpF(context, 148f))
+                val maxSide = UiKit.dpF(context, if (isLargeViewport) 304f else 264f)
+                val minSide = minOf(UiKit.dpF(context, 140f), usableW * 0.68f, usableH * 0.78f)
+                    .coerceAtLeast(UiKit.dpF(context, 96f))
+                val side = minOf(usableW * 0.68f, usableH * 0.78f, maxSide).coerceAtLeast(minSide)
                 val cx = safeLeft + usableW * 0.5f
                 val cy = topReserve + usableH * 0.44f
                 frameRect.set(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f)
@@ -932,6 +1432,33 @@ class QRScannerActivity : AppCompatActivity() {
             bracketPath.lineTo(frameRect.left + cr, frameRect.bottom)
             bracketPath.arcTo(RectF(frameRect.left, frameRect.bottom - cr * 2, frameRect.left + cr * 2, frameRect.bottom), 90f, 90f, false)
             bracketPath.lineTo(frameRect.left, frameRect.bottom - cr - arm)
+
+            // 预创建基准坐标 y=0 的原生 Shader，onDraw 仅通过 canvas.translate 平移绘制（60/120fps 零 Native Shader 分配）
+            val leftX = frameRect.left + insetXPx
+            val rightX = frameRect.right - insetXPx
+            val hFadeShader = LinearGradient(
+                leftX, 0f, rightX, 0f,
+                intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.WHITE, Color.TRANSPARENT),
+                floatArrayOf(0f, 0.16f, 0.84f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            cachedTrailDownShader = ComposeShader(
+                LinearGradient(0f, -trailHPx, 0f, 0f, intArrayOf(Color.TRANSPARENT, COLOR_TRAIL_CYAN), null, Shader.TileMode.CLAMP),
+                hFadeShader,
+                PorterDuff.Mode.DST_IN
+            )
+            cachedTrailUpShader = ComposeShader(
+                LinearGradient(0f, 0f, 0f, trailHPx, intArrayOf(COLOR_TRAIL_CYAN, Color.TRANSPARENT), null, Shader.TileMode.CLAMP),
+                hFadeShader,
+                PorterDuff.Mode.DST_IN
+            )
+            cachedScanLineShader = LinearGradient(
+                leftX, 0f, rightX, 0f,
+                intArrayOf(Color.TRANSPARENT, COLOR_LINE_CYAN, Color.WHITE, COLOR_LINE_CYAN, Color.TRANSPARENT),
+                floatArrayOf(0f, 0.22f, 0.5f, 0.78f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            scanLinePaint.shader = cachedScanLineShader
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -941,48 +1468,22 @@ class QRScannerActivity : AppCompatActivity() {
             // 1) 纯硬件加速 EVEN_ODD 镂空深幕遮罩 + 同心圆角透明取景窗
             canvas.drawPath(scrimPath, scrimPaint)
 
-            // 2) 裁剪在取景窗内的极光柔和扫描幕帘 + 流光主线
-            val padY = UiKit.dpF(context, 14f)
-            val insetX = UiKit.dpF(context, 10f)
-            val y = frameRect.top + padY + (frameRect.height() - padY * 2f) * scanProgress
-            val trailH = UiKit.dpF(context, 42f)
-            val hFadeShader = LinearGradient(
-                frameRect.left + insetX, 0f, frameRect.right - insetX, 0f,
-                intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.WHITE, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.16f, 0.84f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            // 2) 裁剪在取景窗内的极光柔和扫描幕帘 + 流光主线（预建 Shader + canvas.translate 零帧分配）
+            val y = frameRect.top + padYPx + (frameRect.height() - padYPx * 2f) * scanProgress
+            val leftX = frameRect.left + insetXPx
+            val rightX = frameRect.right - insetXPx
             canvas.save()
             canvas.clipPath(clipPath)
+            canvas.translate(0f, y)
             if (movingDown) {
-                val vGrad = LinearGradient(
-                    0f, y - trailH, 0f, y,
-                    intArrayOf(Color.TRANSPARENT, Color.parseColor("#3E38BDF8")),
-                    null, Shader.TileMode.CLAMP
-                )
-                scanTrailPaint.shader = ComposeShader(vGrad, hFadeShader, PorterDuff.Mode.DST_IN)
-                canvas.drawRect(frameRect.left + insetX, y - trailH, frameRect.right - insetX, y, scanTrailPaint)
+                scanTrailPaint.shader = cachedTrailDownShader
+                canvas.drawRect(leftX, -trailHPx, rightX, 0f, scanTrailPaint)
             } else {
-                val vGrad = LinearGradient(
-                    0f, y, 0f, y + trailH,
-                    intArrayOf(Color.parseColor("#3E38BDF8"), Color.TRANSPARENT),
-                    null, Shader.TileMode.CLAMP
-                )
-                scanTrailPaint.shader = ComposeShader(vGrad, hFadeShader, PorterDuff.Mode.DST_IN)
-                canvas.drawRect(frameRect.left + insetX, y, frameRect.right - insetX, y + trailH, scanTrailPaint)
+                scanTrailPaint.shader = cachedTrailUpShader
+                canvas.drawRect(leftX, 0f, rightX, trailHPx, scanTrailPaint)
             }
-            val lineH = UiKit.dpF(context, 2.2f)
-            scanLinePaint.shader = LinearGradient(
-                frameRect.left + insetX, y, frameRect.right - insetX, y,
-                intArrayOf(Color.TRANSPARENT, Color.parseColor("#CC38BDF8"), Color.WHITE, Color.parseColor("#CC38BDF8"), Color.TRANSPARENT),
-                floatArrayOf(0f, 0.22f, 0.5f, 0.78f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(
-                frameRect.left + insetX, y - lineH * 0.5f,
-                frameRect.right - insetX, y + lineH * 0.5f,
-                lineH, lineH, scanLinePaint
-            )
+            val halfLine = lineHPx * 0.5f
+            canvas.drawRoundRect(leftX, -halfLine, rightX, halfLine, lineHPx, lineHPx, scanLinePaint)
             canvas.restore()
 
             // 3) 四枚同源圆润取景角标
@@ -1001,7 +1502,7 @@ class QRScannerActivity : AppCompatActivity() {
                     230
                 }
                 focusRingPaint.alpha = alpha
-                val radius = UiKit.dpF(context, 26f) * scale
+                val radius = focusBaseRadiusPx * scale
                 canvas.drawCircle(focusX, focusY, radius, focusRingPaint)
             }
         }

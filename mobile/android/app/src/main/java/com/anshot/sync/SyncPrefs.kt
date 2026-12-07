@@ -81,7 +81,9 @@ class SyncPrefs(context: Context) {
     var deviceName: String
         get() = sp.getString("device_name", null)?.takeIf { it.isNotBlank() }
             ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-        set(value) = sp.edit().putString("device_name", value.trim()).apply()
+        set(value) {
+            sp.edit().putString("device_name", value.trim()).commit()
+        }
 
     val deviceId: String
         get() {
@@ -145,26 +147,95 @@ class SyncPrefs(context: Context) {
         get() = sp.getLong("last_seq", 0L)
         set(value) = sp.edit().putLong("last_seq", maxOf(0L, value)).apply()
 
+    /**
+     * 从 Mac / 主机学习到的局域网多网卡直连路由池（参考 T3 Code `learnRoutes`，最多 6 条私有局域网 URL）。
+     * 当 Mac 在 Wi-Fi / 有线网卡间切换或重连路由换了旧 IP 时，可第 0ms 并发秒连无需盲扫。
+     */
+    var learnedLanUrls: List<String>
+        get() {
+            val raw = sp.getString("learned_lan_urls", "").orEmpty()
+            if (raw.isBlank()) return emptyList()
+            return LanDiscoveryHelper.mergeLearnedLanUrls(
+                existing = emptyList(),
+                incoming = raw.split('\n'),
+                currentPrimary = null
+            )
+        }
+        set(value) {
+            val cleaned = LanDiscoveryHelper.mergeLearnedLanUrls(
+                existing = emptyList(),
+                incoming = value,
+                currentPrimary = null
+            )
+            sp.edit().putString("learned_lan_urls", cleaned.joinToString("\n")).apply()
+        }
+
+    /** 从 Mac 学习到的 `.local` mDNS 主机名（如 `MacBook-Pro.local`），供系统 mDNS 直解新 DHCP IP。 */
+    var learnedLanHostName: String
+        get() = LanDiscoveryHelper.normalizeLocalHostName(sp.getString("learned_lan_host_name", "").orEmpty()).orEmpty()
+        set(value) {
+            val norm = LanDiscoveryHelper.normalizeLocalHostName(value).orEmpty()
+            sp.edit().putString("learned_lan_host_name", norm).apply()
+        }
+
+    /** 合并并持久化主机通过 WebSocket `hello`/`presence` 下发的多网卡直连地址与 `.local` 主机名。 */
+    fun recordLearnedLanEndpoints(
+        endpoints: List<String>,
+        hostName: String? = null,
+        activeUrl: String? = null
+    ) {
+        val merged = LanDiscoveryHelper.mergeLearnedLanUrls(
+            existing = learnedLanUrls,
+            incoming = endpoints,
+            currentPrimary = activeUrl
+        )
+        val editor = sp.edit().putString("learned_lan_urls", merged.joinToString("\n"))
+        val normHost = LanDiscoveryHelper.normalizeLocalHostName(hostName.orEmpty())
+        if (!normHost.isNullOrEmpty()) {
+            editor.putString("learned_lan_host_name", normHost)
+        }
+        editor.apply()
+    }
+
     val isConfigured: Boolean
         get() = (serverUrl.isNotBlank() || localHostEnabled) && passphrase.isNotBlank()
 
-    fun applyPairing(cfg: AnShotCrypto.PairingConfig) {
+    /**
+     * 更新配对配置并返回是否需要清空本机同步历史：
+     * - 仅修改门禁码或备用地址（非本机主机模式且主地址、房间口令均未变）时保留本机历史与主游标；
+     * - 更换主地址、更换房间口令或从本机主机切出时重置游标并返回 true。
+     */
+    fun applyPairing(cfg: AnShotCrypto.PairingConfig): Boolean {
         val normPrimary = AnShotCrypto.normalizeServerUrl(cfg.serverUrl)
         val normFallbackRaw = AnShotCrypto.normalizeServerUrl(cfg.fallbackUrl)
         val normFallback = if (normFallbackRaw.isNotEmpty() && normFallbackRaw != normPrimary) normFallbackRaw else ""
         val normFallbackKey = if (normFallback.isNotEmpty()) cfg.fallbackAccessKey.trim() else ""
+        val trimmedPass = cfg.passphrase.trim()
+        val sameRoom = !localHostEnabled &&
+            serverUrl.isNotEmpty() &&
+            serverUrl == normPrimary &&
+            passphrase == trimmedPass
+        val fallbackChanged = fallbackServerUrl != normFallback
         // 单事务同步 commit 落盘，彻底杜绝配对后杀进程/退后台导致的配置丢失
-        sp.edit()
+        val editor = sp.edit()
             .putBoolean("local_host_enabled", false)
             .putString("server_url", normPrimary)
-            .putString("passphrase", cfg.passphrase.trim())
+            .putString("passphrase", trimmedPass)
             .putString("access_key", cfg.accessKey.trim())
             .putString("fallback_server_url", normFallback)
             .putString("fallback_access_key", normFallbackKey)
-            .putLong("last_seq", 0L)
-            .putLong("fallback_last_seq", 0L)
             .putBoolean("enabled", true)
-            .commit()
+        if (!sameRoom) {
+            editor.putLong("last_seq", 0L)
+            editor.putLong("fallback_last_seq", 0L)
+            // 更换房间或更换目标主机时清空旧房间的已学局域网路由池，防止串房
+            editor.remove("learned_lan_urls")
+            editor.remove("learned_lan_host_name")
+        } else if (fallbackChanged) {
+            editor.putLong("fallback_last_seq", 0L)
+        }
+        editor.commit()
+        return !sameRoom
     }
 
     /**
@@ -256,6 +327,8 @@ class SyncPrefs(context: Context) {
             .remove("dedup_last_remote_digest")
             .remove("dedup_last_remote_at")
             .remove("dedup_latest_known_digest")
+            .remove("learned_lan_urls")
+            .remove("learned_lan_host_name")
             .commit()
     }
 }

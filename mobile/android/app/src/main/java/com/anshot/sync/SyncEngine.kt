@@ -65,10 +65,56 @@ class SyncEngine(private val appContext: Context) {
             maxRequests = 4
             maxRequestsPerHost = 2
         })
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
+
+    private val lanClientCacheLock = Any()
+    private var cachedLanNetwork: android.net.Network? = null
+    private var cachedLocalWifiIp: String? = null
+    private var cachedLanClient: OkHttpClient? = null
+    private var cachedLanRouteAtMs: Long = 0L
+
+    private fun invalidateLanClientCache() {
+        synchronized(lanClientCacheLock) {
+            cachedLanNetwork = null
+            cachedLocalWifiIp = null
+            cachedLanClient = null
+            cachedLanRouteAtMs = 0L
+        }
+    }
+
+    /**
+     * 为同网段局域网直连按需复用共享线程池与连接池的 Wi-Fi 专用客户端，
+     * 既能穿透全局代理（Clash/V2Ray）与双网加速，又不影响异地 VPN 跨网段或公网自部署连接。
+     * 内置 5 秒网络拓扑缓存并在网络变化时即时失效，避免每次请求重复枚举内核网卡、发 Binder IPC 与重建 OkHttpClient。
+     */
+    private fun clientForUrl(baseUrl: String): OkHttpClient {
+        if (isLocalHostMode() || !LanDiscoveryHelper.isPrivateLanUrl(baseUrl)) return client
+        val host = LanDiscoveryHelper.extractHost(baseUrl) ?: return client
+        if (host == "127.0.0.1" || host == "localhost" || host == "::1") return client
+        val now = System.currentTimeMillis()
+        val (wifiIp, lanClient) = synchronized(lanClientCacheLock) {
+            if (now - cachedLanRouteAtMs > 5_000L) {
+                val freshWifiIp = LanDiscoveryHelper.detectLocalWifiIPv4()
+                val freshNet = if (freshWifiIp != null) LanDiscoveryHelper.findActiveLanNetwork(appContext) else null
+                if (freshNet != cachedLanNetwork) {
+                    cachedLanNetwork = freshNet
+                    cachedLanClient = if (freshNet != null) {
+                        runCatching { client.newBuilder().socketFactory(freshNet.socketFactory).build() }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
+                cachedLocalWifiIp = freshWifiIp
+                cachedLanRouteAtMs = now
+            }
+            cachedLocalWifiIp to cachedLanClient
+        }
+        if (wifiIp == null || lanClient == null) return client
+        return if (LanDiscoveryHelper.isSamePrivateSubnet(host, wifiIp)) lanClient else client
+    }
 
     private val scheduler = ScheduledThreadPoolExecutor(1).apply {
         setKeepAliveTime(30L, TimeUnit.SECONDS)
@@ -87,6 +133,12 @@ class SyncEngine(private val appContext: Context) {
 
     @Volatile
     private var ws: WebSocket? = null
+
+    @Volatile
+    private var wsOpened = false
+
+    @Volatile
+    private var lastKnownWifiActive: Boolean? = null
 
     @Volatile
     private var running = false
@@ -150,6 +202,28 @@ class SyncEngine(private val appContext: Context) {
         }
     }
 
+    /** 当前实际通道的结构化表达（UI 层据此取词，不解析 label）。 */
+    private fun activeChannel(useFallbackOverride: Boolean = usingFallback): SyncChannel {
+        if (isLocalHostMode()) return SyncChannel.LOCAL_HOST
+        if (!hasFallbackConfigured()) {
+            return when {
+                LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl) -> SyncChannel.LAN
+                LanDiscoveryHelper.isTailscaleUrl(prefs.serverUrl) -> SyncChannel.TAILSCALE
+                prefs.serverUrl.isNotBlank() -> SyncChannel.FALLBACK_SELF_HOSTED
+                else -> SyncChannel.UNKNOWN
+            }
+        }
+        return if (useFallbackOverride) {
+            if (LanDiscoveryHelper.isTailscaleUrl(prefs.fallbackServerUrl)) {
+                SyncChannel.TAILSCALE
+            } else {
+                SyncChannel.FALLBACK_SELF_HOSTED
+            }
+        } else {
+            SyncChannel.LAN
+        }
+    }
+
     private var heartbeatFuture: ScheduledFuture<*>? = null
     private var reconnectFuture: ScheduledFuture<*>? = null
     private val seenKeys = ArrayDeque<String>()
@@ -159,7 +233,9 @@ class SyncEngine(private val appContext: Context) {
     fun start() {
         if (!prefs.isEnabled || !prefs.isConfigured) {
             stop()
-            SyncRepository.updateStatus(SyncStatus(false, "未配置或未开启"))
+            SyncRepository.updateStatus(
+                SyncStatus(false, "未配置或未开启", state = SyncState.IDLE)
+            )
             return
         }
         stopInternal(resetStatus = false)
@@ -206,7 +282,7 @@ class SyncEngine(private val appContext: Context) {
 
     fun triggerSyncNow() {
         val currentWs = ws
-        if (currentWs != null && running) {
+        if (currentWs != null && wsOpened && running) {
             val useFb = usingFallback && hasFallbackConfigured()
             // 若本地仓库为空（如从旧版无持久化版本升级而来），以 since=0 自动拉取房间全量最新历史
             val effectiveSince = if (SyncRepository.isEmpty()) 0L else prefs.lastSeqFor(useFb)
@@ -217,11 +293,29 @@ class SyncEngine(private val appContext: Context) {
             }
         } else if (running) {
             reconnectAttempt = 0
-            // 用户手动点击重连/刷新时，若为局域网地址允许立即触发一次自动寻找 Mac（处理端口/IP 变更）
+            // 用户手动点击重连/刷新或回到前台唤醒时，重置局域网发现冷却；
+            // 若在 Wi-Fi 下且主地址为局域网，直接多路由并发寻回 Mac，避免卡死在过期旧 IP 的 TCP 超时中。
             lastLanDiscoveryAtMs = 0L
-            usingFallback = hasFallbackConfigured() &&
-                LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl) &&
-                !LanDiscoveryHelper.isWifiTransportActive(appContext)
+            val primaryIsLan = LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl)
+            val hasWifi = LanDiscoveryHelper.isWifiTransportActive(appContext)
+            if (!isLocalHostMode() && primaryIsLan && hasWifi) {
+                if (!lanDiscoveryInFlight) {
+                    reconnectFuture?.cancel(false)
+                    reconnectFuture = null
+                    ws?.cancel()
+                    ws = null
+                    wsOpened = false
+                    usingFallback = false
+                    triggerLanAutoDiscoveryAsync(
+                        fallbackDelaySec = 2L,
+                        reason = "正在重连局域网",
+                        fallbackOnMiss = hasFallbackConfigured(),
+                        errorCode = SyncErrorCode.NETWORK
+                    )
+                }
+                return
+            }
+            usingFallback = hasFallbackConfigured() && primaryIsLan && !hasWifi
             openWebSocket()
         }
     }
@@ -231,17 +325,44 @@ class SyncEngine(private val appContext: Context) {
     fun onNetworkChanged() {
         if (!running) return
         val hasWifi = LanDiscoveryHelper.isWifiTransportActive(appContext)
-        onNetworkCapabilitiesChanged(hasWifi)
+        onNetworkCapabilitiesChanged(hasWifi, wifiJustConnected = false)
     }
 
-    fun onNetworkCapabilitiesChanged(hasWifi: Boolean) {
+    fun onNetworkCapabilitiesChanged(hasWifi: Boolean, wifiJustConnected: Boolean = false) {
         if (!running) return
+        invalidateLanClientCache()
+        val previousWifi = lastKnownWifiActive
+        lastKnownWifiActive = hasWifi
+        val becameWifi = wifiJustConnected || (previousWifi == false && hasWifi)
         val primaryIsLan = LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl)
         val hasFallback = hasFallbackConfigured()
 
-        if (ws == null) {
+        if (ws == null || !wsOpened) {
+            // 若已有一条半开握手在跑但并非刚切入 Wi-Fi，避免连续的 onCapabilitiesChanged 回调打断正常握手
+            if (ws != null && !wsOpened && !becameWifi) {
+                return
+            }
             reconnectAttempt = 0
-            lastLanDiscoveryAtMs = 0L
+            if (becameWifi) {
+                lastLanDiscoveryAtMs = 0L
+            }
+            if (!isLocalHostMode() && primaryIsLan && hasWifi && (becameWifi || shouldRunLanAutoDiscovery())) {
+                if (!lanDiscoveryInFlight) {
+                    reconnectFuture?.cancel(false)
+                    reconnectFuture = null
+                    ws?.cancel()
+                    ws = null
+                    wsOpened = false
+                    usingFallback = false
+                    triggerLanAutoDiscoveryAsync(
+                        fallbackDelaySec = 2L,
+                        reason = "Wi-Fi 已重连",
+                        fallbackOnMiss = hasFallback,
+                        errorCode = SyncErrorCode.NETWORK
+                    )
+                }
+                return
+            }
             if (hasFallback && primaryIsLan) {
                 usingFallback = !hasWifi
             }
@@ -257,7 +378,7 @@ class SyncEngine(private val appContext: Context) {
                 openWebSocket()
             } else if (hasWifi && usingFallback) {
                 // 回到 Wi-Fi：后台先探通局域网再静默回切（Make-Before-Break，探不通不打断当前兜底）。
-                probeLanFailbackIfNeeded(force = false)
+                probeLanFailbackIfNeeded(force = becameWifi)
             }
         }
     }
@@ -413,7 +534,7 @@ class SyncEngine(private val appContext: Context) {
                     .put(encryptedBlob.toRequestBody("application/octet-stream".toMediaType()))
                     .applyAuthHeaders(keys, activeAccessKey())
                     .build()
-                val blobOk = client.newCall(uploadReq).execute().use { it.isSuccessful }
+                val blobOk = clientForUrl(baseUrl).newCall(uploadReq).execute().use { it.isSuccessful }
                 if (!blobOk) return@runCatching PushStatus.FAILED
 
                 val localFile = File(imageCacheDir, "$blobId.jpg")
@@ -495,16 +616,39 @@ class SyncEngine(private val appContext: Context) {
     }
 
     fun deleteItem(itemId: String) {
-        val keys = activeKeys ?: return
+        if (itemId.isBlank()) return
         SyncRepository.remove(itemId)
+        val keys = activeKeys ?: return
         ioExecutor.execute {
             runCatching {
+                val baseUrl = activeBaseUrl()
                 val req = Request.Builder()
-                    .url("${activeBaseUrl()}/api/v1/items/$itemId")
+                    .url("$baseUrl/api/v1/items/$itemId")
                     .delete()
                     .applyAuthHeaders(keys, activeAccessKey())
                     .build()
-                client.newCall(req).execute().close()
+                clientForUrl(baseUrl).newCall(req).execute().close()
+            }
+        }
+    }
+
+    /** 批量删除：无论是否在线均先统一移除本地记录，在线时再逐条通知远端删除。 */
+    fun deleteItems(itemIds: List<String>) {
+        val cleanIds = itemIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return
+        SyncRepository.removeAll(cleanIds)
+        val keys = activeKeys ?: return
+        ioExecutor.execute {
+            for (itemId in cleanIds) {
+                runCatching {
+                    val baseUrl = activeBaseUrl()
+                    val req = Request.Builder()
+                        .url("$baseUrl/api/v1/items/$itemId")
+                        .delete()
+                        .applyAuthHeaders(keys, activeAccessKey())
+                        .build()
+                    clientForUrl(baseUrl).newCall(req).execute().close()
+                }
             }
         }
     }
@@ -570,9 +714,11 @@ class SyncEngine(private val appContext: Context) {
         reconnectFuture = null
         ws?.close(1000, "stopped")
         ws = null
+        wsOpened = false
         activeKeys = null
+        invalidateLanClientCache()
         if (resetStatus) {
-            SyncRepository.updateStatus(SyncStatus(false, "已停止"))
+            SyncRepository.updateStatus(SyncStatus(false, "已停止", state = SyncState.PAUSED))
         }
     }
 
@@ -586,6 +732,7 @@ class SyncEngine(private val appContext: Context) {
         heartbeatFuture = null
         ws?.cancel()
         ws = null
+        wsOpened = false
 
         val useFb = usingFallback && hasFallbackConfigured()
         val base = activeBaseUrl(useFb)
@@ -608,18 +755,29 @@ class SyncEngine(private val appContext: Context) {
         }
 
         val routeSuffix = if (routeLabel.isNotEmpty()) "（$routeLabel）" else ""
-        SyncRepository.updateStatus(SyncStatus(false, "连接中$routeSuffix…"))
+        SyncRepository.updateStatus(
+            SyncStatus(
+                connected = false,
+                label = "连接中$routeSuffix…",
+                state = SyncState.CONNECTING,
+                channel = activeChannel(useFb)
+            )
+        )
         val request = Request.Builder()
             .url(sb.toString())
             .applyAuthHeaders(keys, key)
             .build()
 
-        ws = client.newWebSocket(request, object : WebSocketListener() {
+        ws = clientForUrl(base).newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (webSocket !== ws) return
+                wsOpened = true
                 reconnectAttempt = 0
+                if (!isLocalHostMode() && !useFb && LanDiscoveryHelper.isPrivateLanUrl(base)) {
+                    prefs.recordLearnedLanEndpoints(emptyList(), activeUrl = base)
+                }
                 heartbeatFuture?.cancel(false)
-                heartbeatFuture = scheduler.scheduleAtFixedRate({
+                heartbeatFuture = scheduler.scheduleWithFixedDelay({
                     if (running && ws === webSocket) {
                         sendJson(JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
                         // 兜底通道保活期间若回到 Wi-Fi，低频静默探测局域网是否恢复并自动回切
@@ -641,27 +799,44 @@ class SyncEngine(private val appContext: Context) {
                 if (webSocket !== ws) return
                 val code = response?.code
                 val msg = if (code == 403) "访问密钥错误（403）" else (t.message ?: "连接中断")
-                scheduleReconnect(msg, failedOnFallback = useFb)
+                val errorCode = if (code == 403) SyncErrorCode.AUTH_403 else SyncErrorCode.NETWORK
+                scheduleReconnect(msg, failedOnFallback = useFb, errorCode = errorCode)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (webSocket !== ws) return
-                if (running) scheduleReconnect("连接已关闭", failedOnFallback = useFb)
+                if (running) {
+                    scheduleReconnect("连接已关闭", failedOnFallback = useFb, errorCode = SyncErrorCode.CLOSED)
+                }
             }
         })
     }
 
-    private fun scheduleReconnect(reason: String, failedOnFallback: Boolean) {
+    private fun scheduleReconnect(
+        reason: String,
+        failedOnFallback: Boolean,
+        errorCode: SyncErrorCode = SyncErrorCode.NETWORK
+    ) {
         if (!running) return
         heartbeatFuture?.cancel(false)
         heartbeatFuture = null
         ws = null
+        wsOpened = false
         reconnectAttempt++
         val delaySec = minOf(30L, 1L shl minOf(reconnectAttempt - 1, 5))
 
         if (isLocalHostMode()) {
             val localDelay = minOf(3L, delaySec)
-            SyncRepository.updateStatus(SyncStatus(false, "正在重连本机主机…"))
+            SyncRepository.updateStatus(
+                SyncStatus(
+                    connected = false,
+                    label = "正在重连本机主机…",
+                    state = SyncState.RECONNECTING,
+                    errorCode = errorCode,
+                    retryInSec = localDelay,
+                    channel = SyncChannel.LOCAL_HOST
+                )
+            )
             reconnectFuture?.cancel(false)
             reconnectFuture = scheduler.schedule({ openWebSocket() }, localDelay, TimeUnit.SECONDS)
             return
@@ -673,32 +848,51 @@ class SyncEngine(private val appContext: Context) {
 
         if (!failedOnFallback) {
             // 主通道（局域网）断连：
-            // 1) 若当前在 Wi-Fi 下，先尝试极速寻回 Mac（处理端口顺延或 DHCP IP 变动）；找不到则自动切兜底！
-            if (primaryIsLan && hasWifi && shouldRunLanAutoDiscovery()) {
-                triggerLanAutoDiscoveryAsync(delaySec, reason, fallbackOnMiss = hasFallback)
+            // 1) 若当前在 Wi-Fi 下且非 403 鉴权失败（403 说明服务器已可达只是密钥错误），先尝试极速寻回 Mac；
+            if (errorCode != SyncErrorCode.AUTH_403 && primaryIsLan && hasWifi && shouldRunLanAutoDiscovery()) {
+                triggerLanAutoDiscoveryAsync(delaySec, reason, fallbackOnMiss = hasFallback, errorCode = errorCode)
                 return
             }
             // 2) 若已离开 Wi-Fi 或刚扫描过仍不可达，直接无缝切到自部署/Tailscale 兜底秒连！
             if (hasFallback) {
                 usingFallback = true
                 reconnectAttempt = 0
-                SyncRepository.updateStatus(SyncStatus(false, "正在切换${activeRouteLabel(true)}…"))
+                SyncRepository.updateStatus(
+                    SyncStatus(
+                        connected = false,
+                        label = "正在切换${activeRouteLabel(true)}…",
+                        state = SyncState.SWITCHING,
+                        errorCode = SyncErrorCode.NONE,
+                        channel = activeChannel(true)
+                    )
+                )
                 openWebSocket()
                 return
             }
         } else {
             // 兜底通道断连：如果此时正连着 Wi-Fi 且主地址是局域网，优先探测能否直接回到局域网
             if (primaryIsLan && hasWifi && shouldRunLanAutoDiscovery()) {
-                triggerLanAutoDiscoveryAsync(delaySec, reason, fallbackOnMiss = false)
+                triggerLanAutoDiscoveryAsync(delaySec, reason, fallbackOnMiss = false, errorCode = errorCode)
                 return
             }
         }
 
+        // 403 鉴权失败时拉长最小重连间隔，避免状态胶囊每 1~2 秒频繁闪烁让用户点不到「修改密钥」
+        val effectiveDelaySec = if (errorCode == SyncErrorCode.AUTH_403) maxOf(8L, delaySec) else delaySec
         val routeLabel = activeRouteLabel(usingFallback)
         val prefix = if (routeLabel.isNotEmpty()) "$routeLabel · " else ""
-        SyncRepository.updateStatus(SyncStatus(false, "重连中（${delaySec}s）· $prefix$reason"))
+        SyncRepository.updateStatus(
+            SyncStatus(
+                connected = false,
+                label = "重连中（${effectiveDelaySec}s）· $prefix$reason",
+                state = SyncState.RECONNECTING,
+                errorCode = errorCode,
+                retryInSec = effectiveDelaySec,
+                channel = activeChannel(usingFallback)
+            )
+        )
         reconnectFuture?.cancel(false)
-        reconnectFuture = scheduler.schedule({ openWebSocket() }, delaySec, TimeUnit.SECONDS)
+        reconnectFuture = scheduler.schedule({ openWebSocket() }, effectiveDelaySec, TimeUnit.SECONDS)
     }
 
     private fun shouldRunLanAutoDiscovery(): Boolean {
@@ -709,11 +903,24 @@ class SyncEngine(private val appContext: Context) {
         return (now - lastLanDiscoveryAtMs) >= 8_000L
     }
 
-    private fun triggerLanAutoDiscoveryAsync(fallbackDelaySec: Long, reason: String, fallbackOnMiss: Boolean) {
+    private fun triggerLanAutoDiscoveryAsync(
+        fallbackDelaySec: Long,
+        reason: String,
+        fallbackOnMiss: Boolean,
+        errorCode: SyncErrorCode = SyncErrorCode.NETWORK
+    ) {
         val keys = activeKeys ?: return
         lanDiscoveryInFlight = true
         lastLanDiscoveryAtMs = System.currentTimeMillis()
-        SyncRepository.updateStatus(SyncStatus(false, "正在局域网寻找 Mac…"))
+        SyncRepository.updateStatus(
+            SyncStatus(
+                connected = false,
+                label = "正在局域网寻找 Mac…",
+                state = SyncState.SEARCHING,
+                errorCode = SyncErrorCode.NONE,
+                channel = SyncChannel.LAN
+            )
+        )
         ioExecutor.execute {
             val currentUrl = prefs.serverUrl
             val discovered = runCatching {
@@ -722,7 +929,9 @@ class SyncEngine(private val appContext: Context) {
                     currentServerUrl = currentUrl,
                     keys = keys,
                     accessKey = prefs.accessKey,
-                    timeoutMs = if (fallbackOnMiss) 1800L else 3600L
+                    timeoutMs = if (fallbackOnMiss) 2600L else 5500L,
+                    learnedLanUrls = prefs.learnedLanUrls,
+                    learnedLanHostName = prefs.learnedLanHostName
                 )
             }.getOrNull()
             lanDiscoveryInFlight = false
@@ -732,19 +941,45 @@ class SyncEngine(private val appContext: Context) {
                     prefs.serverUrl = discovered
                     SyncBridgeProvider.notifyStateChanged(appContext)
                 }
+                prefs.recordLearnedLanEndpoints(listOf(discovered), activeUrl = discovered)
                 usingFallback = false
                 reconnectAttempt = 0
-                SyncRepository.updateStatus(SyncStatus(false, "已自动找回 Mac，正在连接…"))
+                SyncRepository.updateStatus(
+                    SyncStatus(
+                        connected = false,
+                        label = "已自动找回 Mac，正在连接…",
+                        state = SyncState.CONNECTING,
+                        channel = SyncChannel.LAN
+                    )
+                )
                 openWebSocket()
             } else if (fallbackOnMiss && hasFallbackConfigured()) {
                 usingFallback = true
                 reconnectAttempt = 0
-                SyncRepository.updateStatus(SyncStatus(false, "局域网暂不可达，已切至${activeRouteLabel(true)}…"))
+                SyncRepository.updateStatus(
+                    SyncStatus(
+                        connected = false,
+                        label = "局域网暂不可达，已切至${activeRouteLabel(true)}…",
+                        state = SyncState.SWITCHING,
+                        errorCode = SyncErrorCode.NONE,
+                        channel = activeChannel(true)
+                    )
+                )
                 openWebSocket()
             } else {
-                SyncRepository.updateStatus(SyncStatus(false, "重连中（${fallbackDelaySec}s）· $reason"))
+                val effectiveDelaySec = if (errorCode == SyncErrorCode.AUTH_403) maxOf(8L, fallbackDelaySec) else fallbackDelaySec
+                SyncRepository.updateStatus(
+                    SyncStatus(
+                        connected = false,
+                        label = "重连中（${effectiveDelaySec}s）· $reason",
+                        state = SyncState.RECONNECTING,
+                        errorCode = errorCode,
+                        retryInSec = effectiveDelaySec,
+                        channel = activeChannel(usingFallback)
+                    )
+                )
                 reconnectFuture?.cancel(false)
-                reconnectFuture = scheduler.schedule({ openWebSocket() }, fallbackDelaySec, TimeUnit.SECONDS)
+                reconnectFuture = scheduler.schedule({ openWebSocket() }, effectiveDelaySec, TimeUnit.SECONDS)
             }
         }
     }
@@ -766,7 +1001,7 @@ class SyncEngine(private val appContext: Context) {
             try {
                 val lanUrl = prefs.serverUrl
                 var targetLan: String? = null
-                if (LanDiscoveryHelper.quickProbeEndpoint(lanUrl, keys, prefs.accessKey, timeoutMs = 1100L)) {
+                if (LanDiscoveryHelper.quickProbeEndpoint(lanUrl, keys, prefs.accessKey, timeoutMs = 1100L, context = appContext)) {
                     targetLan = lanUrl
                 } else if (LanDiscoveryHelper.isWifiTransportActive(appContext)) {
                     targetLan = runCatching {
@@ -775,7 +1010,9 @@ class SyncEngine(private val appContext: Context) {
                             currentServerUrl = lanUrl,
                             keys = keys,
                             accessKey = prefs.accessKey,
-                            timeoutMs = 1900L
+                            timeoutMs = 2600L,
+                            learnedLanUrls = prefs.learnedLanUrls,
+                            learnedLanHostName = prefs.learnedLanHostName
                         )
                     }.getOrNull()
                 }
@@ -803,6 +1040,7 @@ class SyncEngine(private val appContext: Context) {
         when (msg.optString("type")) {
             "hello", "snapshot" -> {
                 if (msg.optString("type") == "hello") {
+                    learnLanRoutesFromMessage(msg, fromFallback)
                     // 握手完成后立即发送纯长连接 ping 测算真实 RTT，不掺杂冷握手耗时
                     sendJson(JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
                 }
@@ -840,7 +1078,37 @@ class SyncEngine(private val appContext: Context) {
                 publishConnectedStatus(fromFallback)
             }
 
-            "presence" -> publishConnectedStatus(fromFallback)
+            "presence" -> {
+                learnLanRoutesFromMessage(msg, fromFallback)
+                publishConnectedStatus(fromFallback)
+            }
+        }
+    }
+
+    /**
+     * 学习服务端通过 `hello`/`presence` 下发的多网卡直连地址与 `.local` 主机名（参考 T3 Code `learnRoutes`）。
+     */
+    private fun learnLanRoutesFromMessage(msg: JSONObject, fromFallback: Boolean) {
+        if (isLocalHostMode() || fromFallback) return
+        val arr = msg.optJSONArray("directEndpoints")
+        val endpoints = if (arr != null && arr.length() > 0) {
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val hostName = msg.optString("lanHostName", "").trim().takeIf { it.isNotEmpty() }
+        val activeUrl = prefs.serverUrl.takeIf { LanDiscoveryHelper.isPrivateLanUrl(it) }
+        if (endpoints.isNotEmpty() || hostName != null || activeUrl != null) {
+            prefs.recordLearnedLanEndpoints(
+                endpoints = endpoints,
+                hostName = hostName,
+                activeUrl = activeUrl
+            )
         }
     }
 
@@ -851,13 +1119,31 @@ class SyncEngine(private val appContext: Context) {
             } else {
                 "本机主机 · ${currentPeers}台在线"
             }
-            SyncRepository.updateStatus(SyncStatus(true, label, currentPeers, currentRttMs))
+            SyncRepository.updateStatus(
+                SyncStatus(
+                    connected = true,
+                    label = label,
+                    peers = currentPeers,
+                    rttMs = currentRttMs,
+                    state = SyncState.CONNECTED,
+                    channel = SyncChannel.LOCAL_HOST
+                )
+            )
             return
         }
         val rtt = currentRttMs?.let { " · ${it}ms" } ?: ""
         val route = activeRouteLabel(fromFallback)
         val routeTag = if (route.isNotEmpty()) "（$route）" else ""
-        SyncRepository.updateStatus(SyncStatus(true, "已连接$routeTag · ${currentPeers}台在线$rtt", currentPeers, currentRttMs))
+        SyncRepository.updateStatus(
+            SyncStatus(
+                connected = true,
+                label = "已连接$routeTag · ${currentPeers}台在线$rtt",
+                peers = currentPeers,
+                rttMs = currentRttMs,
+                state = SyncState.CONNECTED,
+                channel = activeChannel(fromFallback)
+            )
+        )
     }
 
     private fun applyRemoteEnvelope(env: JSONObject, allowAutoWriteClipboard: Boolean, fromFallback: Boolean) {
@@ -979,7 +1265,7 @@ class SyncEngine(private val appContext: Context) {
                     .url("$baseUrl/api/v1/blobs/$blobId")
                     .applyAuthHeaders(keys, key)
                     .build()
-                client.newCall(req).execute().use { resp ->
+                clientForUrl(baseUrl).newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val raw = resp.body?.bytes() ?: return@use
                     val plain = if (encrypted) AnShotCrypto.decrypt(raw, keys.aesKeyBytes) else raw
@@ -1003,12 +1289,13 @@ class SyncEngine(private val appContext: Context) {
         if (currentWs != null && currentWs.send(JSONObject().put("type", "push").put("item", env).toString())) {
             return true
         }
+        val baseUrl = activeBaseUrl()
         val req = Request.Builder()
-            .url("${activeBaseUrl()}/api/v1/items")
+            .url("$baseUrl/api/v1/items")
             .post(env.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .applyAuthHeaders(keys, activeAccessKey())
             .build()
-        return runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        return runCatching { clientForUrl(baseUrl).newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
     }
 
     /**
@@ -1029,7 +1316,7 @@ class SyncEngine(private val appContext: Context) {
                 .put(body.toRequestBody(contentType.toMediaType()))
                 .applyAuthHeaders(keys, activeAccessKey())
                 .build()
-            client.newCall(req).execute().close()
+            clientForUrl(base).newCall(req).execute().close()
         }
     }
 

@@ -19,6 +19,8 @@ internal object QRCodeGenerator {
     fun generateBitmap(content: String, sizePx: Int): Bitmap? {
         val trimmed = content.trim()
         if (trimmed.isEmpty() || sizePx < 64) return null
+        // 限制最大像素边长至 640px（配合最近邻缩放清晰无锯齿，规避高 DPI 屏幕分配 10MB+ 像素数组）
+        val cappedSize = sizePx.coerceAtMost(640)
         return runCatching {
             val hints = hashMapOf<EncodeHintType, Any>(
                 EncodeHintType.CHARACTER_SET to "UTF-8",
@@ -31,12 +33,12 @@ internal object QRCodeGenerator {
             if (modW <= 0 || modH <= 0) return@runCatching null
 
             // 预留至少 4 个模块或 6% 边长的纯白静区，确保深色模式下另一台手机极速对焦
-            val minPad = maxOf(16, (sizePx * 0.06f).toInt())
-            val available = maxOf(modW, sizePx - minPad * 2)
+            val minPad = maxOf(16, (cappedSize * 0.06f).toInt())
+            val available = maxOf(modW, cappedSize - minPad * 2)
             val scale = maxOf(1, available / maxOf(modW, modH))
             val qrDrawW = modW * scale
             val qrDrawH = modH * scale
-            val finalSize = maxOf(sizePx, maxOf(qrDrawW, qrDrawH) + minPad * 2)
+            val finalSize = maxOf(cappedSize, maxOf(qrDrawW, qrDrawH) + minPad * 2)
             val offsetX = (finalSize - qrDrawW) / 2
             val offsetY = (finalSize - qrDrawH) / 2
 

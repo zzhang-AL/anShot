@@ -1,5 +1,7 @@
 package com.anshot.sync
 
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 
 /**
@@ -89,6 +91,26 @@ object SyncDeduplicator {
 
     fun imageBytesDigest(bytes: ByteArray): String =
         sha256Bytes("img:", bytes)
+
+    /**
+     * 流式计算图片字节指纹（与 `imageBytesDigest` 字节级 100% 等价），可选同步拷贝到输出流，
+     * 彻底避免把 5~15MB 原图整张读入 Java 堆或重复读盘两遍。
+     */
+    fun imageStreamDigest(input: InputStream, copyTo: OutputStream? = null): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("img:".toByteArray(Charsets.UTF_8))
+        val buf = ByteArray(32 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+            copyTo?.write(buf, 0, n)
+            total += n
+        }
+        if (total <= 0L) return ""
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     /** 计算纯字节 SHA-256（小写 hex，与 macOS `ShelfClipboardItem.imageContentHash` 格式一致）。 */
     fun rawBytesSha256(bytes: ByteArray): String {

@@ -38,6 +38,8 @@ class SyncBridgeProvider : ContentProvider() {
         const val METHOD_PUSH_TEXT = "push_text"
         const val METHOD_PUSH_IMAGE = "push_image"
         const val METHOD_DELETE_ITEM = "delete_item"
+        const val METHOD_DELETE_ITEMS = "delete_items"
+        const val METHOD_CLEAR_HISTORY = "clear_history"
         const val METHOD_TOGGLE_PIN = "toggle_pin"
         const val METHOD_MARK_CLIP_DIGEST = "mark_clip_digest"
         const val METHOD_SET_LOCAL_HOST = "set_local_host"
@@ -85,6 +87,10 @@ class SyncBridgeProvider : ContentProvider() {
                 out.putString("status_label", st.label)
                 out.putInt("peers", st.peers)
                 out.putLong("rtt_ms", st.rttMs ?: -1L)
+                out.putString("status_state", st.state.name)
+                out.putString("status_error_code", st.errorCode.name)
+                out.putLong("status_retry_in_sec", st.retryInSec)
+                out.putString("status_channel", st.channel.name)
 
                 out.putBoolean("is_enabled", prefs.isEnabled)
                 out.putBoolean("is_configured", prefs.isConfigured)
@@ -103,29 +109,39 @@ class SyncBridgeProvider : ContentProvider() {
                 out.putInt("local_host_port", hostInfo.port)
                 out.putString("local_host_lan_url", hostInfo.lanUrl)
                 out.putBoolean("allow_shortcut_latest_sync", prefs.allowShortcutLatestSync)
+                out.putBoolean("sync_images", prefs.syncImages)
 
-                val arr = JSONArray()
-                SyncRepository.snapshot().forEach { item ->
-                    arr.put(
-                        JSONObject()
-                            .put("id", item.id)
-                            .put("seq", item.seq)
-                            .put("kind", item.kind)
-                            .put("title", item.title)
-                            .put("textContent", item.textContent)
-                            .put("sourceAppName", item.sourceAppName)
-                            .put("colorHex", item.colorHex)
-                            .put("blobId", item.blobId)
-                            .put("imageMime", item.imageMime)
-                            .put("localImagePath", item.localImagePath ?: "")
-                            .put("isPinned", item.isPinned)
-                            .put("isFavorite", item.isFavorite)
-                            .put("createdAtMs", item.createdAtMs)
-                            .put("lastUsedAtMs", item.lastUsedAtMs)
-                            .put("contentDigest", item.contentDigest)
-                    )
+                val currentItemsVersion = SyncRepository.itemsVersion
+                out.putLong("items_version", currentItemsVersion)
+                val knownItemsVersion = extras?.getLong("known_items_version", -1L) ?: -1L
+                if (knownItemsVersion >= 0L && knownItemsVersion == currentItemsVersion) {
+                    // 列表数据版本未变（如心跳 RTT/状态跳变）：跳过全量 50 条 JSON 序列化与大块 Binder 拷贝
+                    out.putBoolean("items_unchanged", true)
+                } else {
+                    out.putBoolean("items_unchanged", false)
+                    val arr = JSONArray()
+                    SyncRepository.snapshot().forEach { item ->
+                        arr.put(
+                            JSONObject()
+                                .put("id", item.id)
+                                .put("seq", item.seq)
+                                .put("kind", item.kind)
+                                .put("title", item.title)
+                                .put("textContent", item.textContent)
+                                .put("sourceAppName", item.sourceAppName)
+                                .put("colorHex", item.colorHex)
+                                .put("blobId", item.blobId)
+                                .put("imageMime", item.imageMime)
+                                .put("localImagePath", item.localImagePath ?: "")
+                                .put("isPinned", item.isPinned)
+                                .put("isFavorite", item.isFavorite)
+                                .put("createdAtMs", item.createdAtMs)
+                                .put("lastUsedAtMs", item.lastUsedAtMs)
+                                .put("contentDigest", item.contentDigest)
+                        )
+                    }
+                    out.putString("items_json", arr.toString())
                 }
-                out.putString("items_json", arr.toString())
             }
 
             METHOD_UPDATE_PREFS -> {
@@ -153,6 +169,15 @@ class SyncBridgeProvider : ContentProvider() {
                 if (b.containsKey("allow_shortcut_latest_sync")) {
                     prefs.allowShortcutLatestSync = b.getBoolean("allow_shortcut_latest_sync")
                 }
+                if (b.containsKey("device_name")) {
+                    val name = b.getString("device_name")?.trim().orEmpty()
+                    if (name.isNotEmpty() && name != prefs.deviceName) {
+                        prefs.deviceName = name
+                    }
+                }
+                if (b.containsKey("sync_images")) {
+                    prefs.syncImages = b.getBoolean("sync_images")
+                }
                 if (changedEnabled) {
                     if (prefs.isEnabled && prefs.isConfigured) {
                         SyncRuntime.startOrRestart(ctx)
@@ -171,10 +196,15 @@ class SyncBridgeProvider : ContentProvider() {
                 val fallbackUrl = b.getString("fallback_server_url").orEmpty()
                 val fallbackKey = b.getString("fallback_access_key").orEmpty()
                 if (url.isNotBlank() && pass.isNotBlank()) {
-                    prefs.applyPairing(AnShotCrypto.PairingConfig(url, pass, key, fallbackUrl, fallbackKey))
-                    SyncRepository.clear()
+                    val shouldClearHistory = prefs.applyPairing(
+                        AnShotCrypto.PairingConfig(url, pass, key, fallbackUrl, fallbackKey)
+                    )
+                    if (shouldClearHistory) {
+                        SyncRepository.clear()
+                    }
                     SyncRuntime.startOrRestart(ctx)
                     out.putBoolean("ok", true)
+                    out.putBoolean("history_cleared", shouldClearHistory)
                 } else {
                     out.putBoolean("ok", false)
                 }
@@ -271,6 +301,22 @@ class SyncBridgeProvider : ContentProvider() {
                 }
             }
 
+            METHOD_DELETE_ITEMS -> {
+                val ids = extras?.getString("item_ids").orEmpty()
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (ids.isNotEmpty()) {
+                    SyncRuntime.deleteItems(ctx, ids)
+                }
+            }
+
+            METHOD_CLEAR_HISTORY -> {
+                // 只清本机记录：不解除配对、不改口令、不影响其他设备
+                SyncRepository.clear()
+                notifyStateChanged(ctx)
+            }
+
             METHOD_TOGGLE_PIN -> {
                 val id = extras?.getString("item_id").orEmpty()
                 val existing = SyncRepository.snapshot().firstOrNull { it.id == id }
@@ -356,7 +402,8 @@ internal object SyncBridgeClient {
         val localHostRunning: Boolean = false,
         val localHostPort: Int = 8787,
         val localHostLanUrl: String = "",
-        val allowShortcutLatestSync: Boolean = true
+        val allowShortcutLatestSync: Boolean = true,
+        val syncImages: Boolean = true
     )
 
     val STATE_URI: Uri = SyncBridgeProvider.STATE_URI
@@ -364,12 +411,17 @@ internal object SyncBridgeClient {
     @Volatile
     private var lastValidSnapshot: Snapshot? = null
 
+    @Volatile
+    private var lastKnownItemsVersion: Long = -1L
+
     private fun callProvider(context: Context, method: String, extras: Bundle? = null, retryOnce: Boolean = true): Bundle? {
         val appCtx = context.applicationContext
         val first = runCatching {
             appCtx.contentResolver.call(SyncBridgeProvider.STATE_URI, method, null, extras)
         }.getOrNull()
         if (first != null || !retryOnce) return first
+        // 严禁在 UI 主线程执行 Thread.sleep 阻塞渲染，仅后台线程允许短暂退避重试
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
         runCatching { Thread.sleep(80L) }
         return runCatching {
             appCtx.contentResolver.call(SyncBridgeProvider.STATE_URI, method, null, extras)
@@ -377,15 +429,26 @@ internal object SyncBridgeClient {
     }
 
     fun fetchSnapshot(context: Context): Snapshot {
-        val b = callProvider(context, SyncBridgeProvider.METHOD_GET_SNAPSHOT)
+        val reqExtras = if (lastValidSnapshot != null && lastKnownItemsVersion >= 0L) {
+            Bundle().apply { putLong("known_items_version", lastKnownItemsVersion) }
+        } else {
+            null
+        }
+        val b = callProvider(context, SyncBridgeProvider.METHOD_GET_SNAPSHOT, reqExtras)
         if (b == null) {
             // 严禁因跨进程 Binder 偶发超时返回 isConfigured=false 而把用户误踢回扫码引导页！
             lastValidSnapshot?.let { cached ->
-                return cached.copy(status = SyncStatus(false, "同步服务恢复中…"))
+                return cached.copy(
+                    status = SyncStatus(false, "同步服务恢复中…", state = SyncState.RECONNECTING)
+                )
             }
             val diskPrefs = SyncPrefs(context.applicationContext)
             return Snapshot(
-                status = SyncStatus(false, if (diskPrefs.isConfigured) "正在唤醒同步服务…" else "未连接"),
+                status = SyncStatus(
+                    connected = false,
+                    label = if (diskPrefs.isConfigured) "正在唤醒同步服务…" else "未连接",
+                    state = if (diskPrefs.isConfigured) SyncState.CONNECTING else SyncState.IDLE
+                ),
                 items = emptyList(),
                 isEnabled = diskPrefs.isEnabled,
                 isConfigured = diskPrefs.isConfigured,
@@ -402,17 +465,48 @@ internal object SyncBridgeClient {
                 localHostRunning = false,
                 localHostPort = diskPrefs.localHostPort,
                 localHostLanUrl = if (diskPrefs.localHostEnabled) LocalLanRelayServer.resolvePrimaryLanUrl(diskPrefs.localHostPort) else "",
-                allowShortcutLatestSync = diskPrefs.allowShortcutLatestSync
+                allowShortcutLatestSync = diskPrefs.allowShortcutLatestSync,
+                syncImages = diskPrefs.syncImages
             )
         }
         val rttRaw = b.getLong("rtt_ms", -1L)
+        val label = b.getString("status_label") ?: "未连接"
+        val connected = b.getBoolean("connected", false)
         val status = SyncStatus(
-            connected = b.getBoolean("connected", false),
-            label = b.getString("status_label") ?: "未连接",
+            connected = connected,
+            label = label,
             peers = b.getInt("peers", 1),
-            rttMs = if (rttRaw >= 0L) rttRaw else null
+            rttMs = if (rttRaw >= 0L) rttRaw else null,
+            // :sync 进程与 UI 进程可能版本不同步（覆盖升级中途），缺键时回落 label 推断
+            state = if (b.containsKey("status_state")) {
+                parseEnum(b.getString("status_state"), SyncState.IDLE)
+            } else {
+                inferStateFromLabel(label, connected)
+            },
+            errorCode = if (b.containsKey("status_error_code")) {
+                parseEnum(b.getString("status_error_code"), SyncErrorCode.NONE)
+            } else if (label.contains("403")) {
+                SyncErrorCode.AUTH_403
+            } else {
+                SyncErrorCode.NONE
+            },
+            retryInSec = b.getLong("status_retry_in_sec", 0L),
+            channel = if (b.containsKey("status_channel")) {
+                parseEnum(b.getString("status_channel"), SyncChannel.UNKNOWN)
+            } else {
+                SyncChannel.UNKNOWN
+            }
         )
-        val items = parseItemsJson(b.getString("items_json").orEmpty())
+        val itemsVersion = b.getLong("items_version", -1L)
+        val cachedSnapshot = lastValidSnapshot
+        val items = if (b.getBoolean("items_unchanged", false) && cachedSnapshot != null) {
+            cachedSnapshot.items
+        } else {
+            parseItemsJson(b.getString("items_json").orEmpty())
+        }
+        if (itemsVersion >= 0L) {
+            lastKnownItemsVersion = itemsVersion
+        }
         return Snapshot(
             status = status,
             items = items,
@@ -431,7 +525,8 @@ internal object SyncBridgeClient {
             localHostRunning = b.getBoolean("local_host_running", false),
             localHostPort = b.getInt("local_host_port", 8787),
             localHostLanUrl = b.getString("local_host_lan_url").orEmpty(),
-            allowShortcutLatestSync = b.getBoolean("allow_shortcut_latest_sync", true)
+            allowShortcutLatestSync = b.getBoolean("allow_shortcut_latest_sync", true),
+            syncImages = b.getBoolean("sync_images", true)
         ).also { lastValidSnapshot = it }
     }
 
@@ -441,7 +536,9 @@ internal object SyncBridgeClient {
         autoWriteClipboard: Boolean? = null,
         keepAliveNotification: Boolean? = null,
         hideFromRecents: Boolean? = null,
-        allowShortcutLatestSync: Boolean? = null
+        allowShortcutLatestSync: Boolean? = null,
+        deviceName: String? = null,
+        syncImages: Boolean? = null
     ) {
         val extras = Bundle().apply {
             isEnabled?.let { putBoolean("is_enabled", it) }
@@ -449,6 +546,8 @@ internal object SyncBridgeClient {
             keepAliveNotification?.let { putBoolean("keep_alive_notification", it) }
             hideFromRecents?.let { putBoolean("hide_from_recents", it) }
             allowShortcutLatestSync?.let { putBoolean("allow_shortcut_latest_sync", it) }
+            deviceName?.let { putString("device_name", it) }
+            syncImages?.let { putBoolean("sync_images", it) }
         }
         callProvider(context, SyncBridgeProvider.METHOD_UPDATE_PREFS, extras)
     }
@@ -475,6 +574,7 @@ internal object SyncBridgeClient {
 
     fun clearPairing(context: Context) {
         lastValidSnapshot = null
+        lastKnownItemsVersion = -1L
         callProvider(context, SyncBridgeProvider.METHOD_CLEAR_PAIRING)
     }
 
@@ -532,6 +632,18 @@ internal object SyncBridgeClient {
         callProvider(context, SyncBridgeProvider.METHOD_DELETE_ITEM, extras)
     }
 
+    fun deleteItems(context: Context, itemIds: List<String>) {
+        val ids = itemIds.filter { it.isNotBlank() }
+        if (ids.isEmpty()) return
+        val extras = Bundle().apply { putString("item_ids", ids.joinToString(",")) }
+        callProvider(context, SyncBridgeProvider.METHOD_DELETE_ITEMS, extras)
+    }
+
+    /** 只清空本机同步记录（不解除配对、不改口令、不影响其他设备）。 */
+    fun clearHistory(context: Context) {
+        callProvider(context, SyncBridgeProvider.METHOD_CLEAR_HISTORY)
+    }
+
     fun togglePin(context: Context, itemId: String): Boolean {
         val extras = Bundle().apply { putString("item_id", itemId) }
         return callProvider(context, SyncBridgeProvider.METHOD_TOGGLE_PIN, extras)?.getBoolean("is_favorite", false) == true
@@ -547,10 +659,26 @@ internal object SyncBridgeClient {
 
     fun markClipboardImageWritten(context: Context, file: File, precomputedDigest: String?) {
         val digest = precomputedDigest?.takeIf { it.isNotEmpty() }
-            ?: runCatching { SyncDeduplicator.imageBytesDigest(file.readBytes()) }.getOrDefault("")
+            ?: runCatching { file.inputStream().use { SyncDeduplicator.imageStreamDigest(it) } }.getOrDefault("")
         if (digest.isEmpty()) return
         val extras = Bundle().apply { putString("digest", digest) }
         callProvider(context, SyncBridgeProvider.METHOD_MARK_CLIP_DIGEST, extras)
+    }
+
+    private inline fun <reified T : Enum<T>> parseEnum(raw: String?, fallback: T): T {
+        if (raw.isNullOrBlank()) return fallback
+        return runCatching { enumValueOf<T>(raw) }.getOrDefault(fallback)
+    }
+
+    /** 旧版 :sync 进程未提供结构化状态时的兜底推断（仅用于跨版本兼容，正常路径不依赖 label）。 */
+    private fun inferStateFromLabel(label: String, connected: Boolean): SyncState = when {
+        connected -> SyncState.CONNECTED
+        label.contains("寻找") -> SyncState.SEARCHING
+        label.contains("切换") || label.contains("切至") -> SyncState.SWITCHING
+        label.contains("重连") -> SyncState.RECONNECTING
+        label.contains("已停止") -> SyncState.PAUSED
+        label.contains("连接中") || label.contains("正在连接") -> SyncState.CONNECTING
+        else -> SyncState.IDLE
     }
 
     private fun parseItemsJson(raw: String): List<SyncedItem> {

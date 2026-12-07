@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 圆角：全仓只用这 5 档（历史非标值见 docs/mobile-ux/task.md 待收敛清单） -->
+    <dimen name="radius_s">8dp</dimen>
+    <dimen name="radius_m">12dp</dimen>
+    <dimen name="radius_l">18dp</dimen>
+    <dimen name="radius_xl">23dp</dimen>
+    <dimen name="radius_pill">99dp</dimen>
+
+    <!-- 间距 -->
+    <dimen name="space_xs">4dp</dimen>
+    <dimen name="space_s">8dp</dimen>
+    <dimen name="space_m">12dp</dimen>
+    <dimen name="space_l">16dp</dimen>
+    <dimen name="space_xl">20dp</dimen>
+    <dimen name="space_xxl">24dp</dimen>
+
+    <!-- 图标显示尺寸 -->
+    <dimen name="icon_s">16dp</dimen>
+    <dimen name="icon_m">20dp</dimen>
+    <dimen name="icon_l">24dp</dimen>
+
+    <!-- 触控热区下限 -->
+    <dimen name="touch_min">44dp</dimen>
+</resources>

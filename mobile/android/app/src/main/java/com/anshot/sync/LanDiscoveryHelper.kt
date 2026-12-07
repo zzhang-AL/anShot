@@ -12,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
@@ -42,8 +43,9 @@ internal object LanDiscoveryHelper {
 
     private const val SERVICE_TYPE = "_anshot-sync._tcp."
     private val LAN_PORT_POOL = intArrayOf(8787, 8788, 8789, 8790, 8791, 8792, 8793, 8794, 8795, 8796, 8797, 8798)
-    private const val SUBNET_SCAN_DELAY_MS = 650L
-    private const val SUBNET_TCP_PROBE_TIMEOUT_MS = 220
+    private const val SUBNET_SCAN_DELAY_MS = 280L
+    private const val SUBNET_TCP_PROBE_TIMEOUT_MS = 130
+    // 控制瞬时线程峰值（32 线程兼顾 0.7~1.0s 扫完 1..254 主端口与低后台 RSS 占用）
     private const val SUBNET_SCAN_WORKERS = 32
     private val nonceRandom = SecureRandom()
 
@@ -106,18 +108,153 @@ internal object LanDiscoveryHelper {
     }
 
     /**
-     * 生成 `/24` 子网的待探测主机 IP 列表（自动排除本机 IP 与已优先扫描的旧 IP，并把常见 DHCP 低位主机排在前面）。
+     * 判断两个 IPv4 地址是否位于同一个私网 `/24` 子网。
      */
-    internal fun buildSubnetScanCandidates(localIpv4: String, excludeHost: String? = null): List<String> {
+    internal fun isSamePrivateSubnet(ipA: String?, ipB: String?): Boolean {
+        if (ipA.isNullOrBlank() || ipB.isNullOrBlank()) return false
+        val prefixA = extractPrivateSubnetPrefix(ipA) ?: return false
+        val prefixB = extractPrivateSubnetPrefix(ipB) ?: return false
+        return prefixA == prefixB
+    }
+
+    /**
+     * 规范化 `.local` mDNS 主机名（如 `MacBook-Pro.local`），拒绝非法字符、IP 字面量及非 `.local` 多段域名。
+     */
+    internal fun normalizeLocalHostName(raw: String?): String? {
+        val trimmed = raw.orEmpty().trim().trimEnd('.')
+        if (trimmed.isEmpty() || trimmed.length > 128) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower == "localhost" || lower == "127.0.0.1" || lower == "::1") return null
+        if (trimmed.contains(':') || trimmed.all { it.isDigit() || it == '.' }) return null
+        val normalized = when {
+            lower.endsWith(".local") -> trimmed
+            !trimmed.contains('.') -> "$trimmed.local"
+            else -> return null
+        }
+        val valid = normalized.all { it.isLetterOrDigit() || it == '-' || it == '.' }
+        return if (valid) normalized else null
+    }
+
+    /**
+     * 合并并去重已学习的局域网多网卡直连路由池（参考 T3 Code `mergeLearnedRoutes`）：
+     * 优先保留当前活跃地址与最新下发的多网卡地址，仅收录合法私有局域网 URL，上限默认 6 条。
+     */
+    internal fun mergeLearnedLanUrls(
+        existing: List<String>,
+        incoming: List<String>,
+        currentPrimary: String?,
+        maxEntries: Int = 6
+    ): List<String> {
+        val result = ArrayList<String>(maxEntries)
+        val seen = LinkedHashSet<String>()
+        fun appendIfValid(raw: String?) {
+            if (result.size >= maxEntries) return
+            val norm = AnShotCrypto.normalizeServerUrl(raw.orEmpty())
+            if (norm.isEmpty()) return
+            val host = extractHost(norm)?.lowercase(Locale.ROOT) ?: return
+            if (host == "localhost" || host == "127.0.0.1" || host == "::1") return
+            if (!isPrivateLanUrl(norm)) return
+            if (host.count { it == '.' } == 3 && isProxyOrVirtualIPv4(host)) return
+            if (seen.add(norm)) {
+                result.add(norm)
+            }
+        }
+        appendIfValid(currentPrimary)
+        for (url in incoming) appendIfValid(url)
+        for (url in existing) appendIfValid(url)
+        return result
+    }
+
+    /**
+     * 对一组候选局域网 IPv4（如 NSD 返回的多网卡地址或 `.local` 解析结果）过滤虚拟/代理 IP 并按可达概率排序：
+     * 1) 与手机当前 Wi-Fi 同 `/24` 网段排最前；
+     * 2) 常见真实局域网段（排除常见虚拟机默认桥接如 `172.17.0.1` / `10.211.55.x` / `10.37.129.x`）次之；
+     * 3) 其余合法私网地址保底，绝不因首个 IP 是虚拟网卡而丢弃真实局域网 IP。
+     */
+    internal fun rankLanIpv4Candidates(ips: List<String>, localWifiIp: String?): List<String> {
+        val localPrefix = localWifiIp?.let { extractPrivateSubnetPrefix(it) }
+        val unique = LinkedHashSet<String>()
+        for (ip in ips) {
+            val clean = ip.trim()
+            if (clean.isEmpty() || isProxyOrVirtualIPv4(clean)) continue
+            if (extractPrivateSubnetPrefix(clean) == null) continue
+            unique.add(clean)
+        }
+        return unique.sortedWith(compareBy<String> { ip ->
+            when {
+                localPrefix != null && ip.startsWith(localPrefix) -> 0
+                isLikelyVmBridgeIPv4(ip) -> 2
+                ip.startsWith("192.168.") -> 1
+                else -> 1
+            }
+        })
+    }
+
+    private fun isLikelyVmBridgeIPv4(ip: String): Boolean {
+        return ip == "172.17.0.1" ||
+            ip.startsWith("10.211.55.") ||
+            ip.startsWith("10.37.129.") ||
+            ip.startsWith("192.168.64.") ||
+            ip.startsWith("192.168.122.")
+    }
+
+    /**
+     * 生成 `/24` 子网的待探测主机 IP 列表（自动排除本机 IP 与已优先扫描的旧 IP）：
+     * 优先探测上次旧 IP 周围 ±16 与手机自身 IP 周围 ±16（路由器 DHCP 池往往连续分配），
+     * 再覆盖其余 1..254 全网段，大幅缩短命中时间。
+     */
+    internal fun buildSubnetScanCandidates(
+        localIpv4: String,
+        excludeHost: String? = null,
+        hintHost: String? = null
+    ): List<String> {
         val prefix = extractPrivateSubnetPrefix(localIpv4) ?: return emptyList()
+        val localOctet = localIpv4.substringAfterLast('.').toIntOrNull()
+        val hintOctet = if (isSamePrivateSubnet(hintHost, localIpv4)) {
+            hintHost?.substringAfterLast('.')?.toIntOrNull()
+        } else {
+            null
+        }
+        val addedOctets = BooleanArray(255)
         val out = ArrayList<String>(253)
-        for (hostOctet in 1..254) {
-            val candidate = "$prefix$hostOctet"
-            if (candidate == localIpv4) continue
-            if (!excludeHost.isNullOrBlank() && candidate.equals(excludeHost, ignoreCase = true)) continue
+
+        fun tryAddOctet(octet: Int) {
+            if (octet !in 1..254 || addedOctets[octet]) return
+            addedOctets[octet] = true
+            val candidate = "$prefix$octet"
+            if (candidate == localIpv4) return
+            if (!excludeHost.isNullOrBlank() && candidate.equals(excludeHost, ignoreCase = true)) return
             out.add(candidate)
         }
+
+        fun addNeighborhood(center: Int?, radius: Int) {
+            if (center == null || center !in 1..254) return
+            for (delta in 1..radius) {
+                tryAddOctet(center + delta)
+                tryAddOctet(center - delta)
+            }
+        }
+
+        // 1) 上次 Mac IP 邻近段（DHCP 续租漂移最常见）
+        addNeighborhood(hintOctet, 16)
+        // 2) 本机 Wi-Fi IP 邻近段（同路由器同 DHCP 池分配区，如 .100 起跳）
+        addNeighborhood(localOctet, 16)
+        // 3) 全段 1..254 完整覆盖
+        for (hostOctet in 1..254) {
+            tryAddOctet(hostOctet)
+        }
         return out
+    }
+
+    /**
+     * 构建 Port-First 分波次子网扫描端口序：第 1 波先扫全网段的主端口（0.7s 内扫满 1..254），
+     * 彻底避免单 IP 串行试 4 个端口导致尾号 > 40 / > 100 的主机在超时前根本扫不到的缺陷。
+     */
+    internal fun buildSubnetScanPortWaves(oldPort: Int): List<Int> = buildList {
+        if (oldPort in 1024..65535) add(oldPort)
+        for (p in intArrayOf(8787, 8788, 8789, 8790)) {
+            if (p !in this) add(p)
+        }
     }
 
     /**
@@ -139,8 +276,8 @@ internal object LanDiscoveryHelper {
         }.getOrDefault(false)
     }
 
-    /** 查找当前活跃的 Wi-Fi / 有线局域网 Network，供双网设备将通道 C 绑定到局域网接口。 */
-    private fun findActiveLanNetwork(context: Context): Network? {
+    /** 查找当前活跃的 Wi-Fi / 有线局域网 Network，供双网与代理环境下将同网段连接直连到物理局域网接口。 */
+    internal fun findActiveLanNetwork(context: Context): Network? {
         val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return null
         val active = cm.activeNetwork
@@ -223,8 +360,13 @@ internal object LanDiscoveryHelper {
 
     /**
      * 检查当前手机是否连接到局域网传输层（Wi-Fi 或有线以太网）；纯 5G/蜂窝网络下返回 false。
+     *
+     * 关键修复：同时检查全部活跃 Network 与底层物理 Wi-Fi/有线网卡私有 IPv4，
+     * 彻底解决手机开启 Clash/V2Ray/Tailscale VPN 或刚连上未验证 Wi-Fi 时 `activeNetwork` 被遮蔽误判为无 Wi-Fi 的问题。
      */
     fun isWifiTransportActive(context: Context): Boolean {
+        if (findActiveLanNetwork(context) != null) return true
+        if (detectLocalWifiIPv4() != null) return true
         val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return true
         val active = cm.activeNetwork ?: return false
@@ -235,21 +377,30 @@ internal object LanDiscoveryHelper {
 
     /**
      * 轻量单点极速探测（用于 Make-Before-Break 自动回切局域网：先确认通了再切，绝不误断活跃兜底通道）。
+     * 当传入 `context` 且目标与本机 Wi-Fi 同网段时自动绑定物理局域网 SocketFactory，穿透 VPN 与双网加速。
      */
     fun quickProbeEndpoint(
         baseUrl: String,
         keys: AnShotCrypto.DerivedKeys,
         accessKey: String,
-        timeoutMs: Long = 1200L
+        timeoutMs: Long = 1200L,
+        context: Context? = null
     ): Boolean {
         val norm = AnShotCrypto.normalizeServerUrl(baseUrl)
         if (norm.isEmpty()) return false
-        val probeClient = OkHttpClient.Builder()
+        val builder = OkHttpClient.Builder()
             .cache(null)
             .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .callTimeout(timeoutMs + 400L, TimeUnit.MILLISECONDS)
-            .build()
+        if (context != null && isPrivateLanUrl(norm)) {
+            val host = extractHost(norm)
+            val localWifiIp = detectLocalWifiIPv4()
+            if (isSamePrivateSubnet(host, localWifiIp)) {
+                findActiveLanNetwork(context)?.socketFactory?.let { builder.socketFactory(it) }
+            }
+        }
+        val probeClient = builder.build()
         return try {
             probeEndpoint(probeClient, norm, keys, accessKey) != ProbeMatch.NONE
         } finally {
@@ -267,7 +418,12 @@ internal object LanDiscoveryHelper {
     }.getOrDefault(-1)
 
     /**
-     * 在局域网内自动搜寻与当前口令匹配的 Mac anShot 同步服务。
+     * 在局域网内自动搜寻与当前口令匹配的 Mac anShot 同步服务（多通道并发竞争）：
+     * - 通道 0：第 0ms 并发探测已学习的多网卡直连路由池（参考 T3 Code 路由学习）与 `.local` mDNS 主机名直解；
+     * - 通道 A：在原局域网 IP 上顺延探测 8787..8798 常用端口；
+     * - 通道 B：Android 原生 NsdManager 发现 `_anshot-sync._tcp.` 并提交全部合法多网卡 IPv4（同网段优先）；
+     * - 通道 C：Port-First 分波次 `/24` 全子网轻探活兜底（0.7s 即可扫满 1..254 主端口，突破路由器屏蔽 mDNS）。
+     *
      * @return 新发现的可用服务端地址（如 `http://192.168.31.36:8789`），未找到返回 null。
      */
     fun discoverLanServer(
@@ -275,27 +431,46 @@ internal object LanDiscoveryHelper {
         currentServerUrl: String,
         keys: AnShotCrypto.DerivedKeys,
         accessKey: String,
-        timeoutMs: Long = 3800L
+        timeoutMs: Long = 5200L,
+        learnedLanUrls: List<String> = emptyList(),
+        learnedLanHostName: String = ""
     ): String? {
         val appCtx = context.applicationContext
+        val localWifiIp = detectLocalWifiIPv4()
         val lanNetwork = findActiveLanNetwork(appCtx)
         val lanSocketFactory = lanNetwork?.socketFactory
-        val probeClientBuilder = OkHttpClient.Builder()
+        val defaultProbeClient = OkHttpClient.Builder()
             .cache(null)
-            .connectTimeout(850, TimeUnit.MILLISECONDS)
-            .readTimeout(1100, TimeUnit.MILLISECONDS)
-            .callTimeout(1700, TimeUnit.MILLISECONDS)
-        if (lanSocketFactory != null) {
-            probeClientBuilder.socketFactory(lanSocketFactory)
+            .connectTimeout(800, TimeUnit.MILLISECONDS)
+            .readTimeout(1050, TimeUnit.MILLISECONDS)
+            .callTimeout(1600, TimeUnit.MILLISECONDS)
+            .build()
+        val lanProbeClient = if (lanSocketFactory != null) {
+            defaultProbeClient.newBuilder().socketFactory(lanSocketFactory).build()
+        } else {
+            defaultProbeClient
         }
-        val probeClient = probeClientBuilder.build()
 
-        val probePool: ExecutorService = Executors.newFixedThreadPool(4)
+        val probePool: ExecutorService = Executors.newFixedThreadPool(6) { r ->
+            Thread(r, "anshot-lan-probe").apply { isDaemon = true }
+        }
         val visited = ConcurrentHashMap.newKeySet<String>()
         val bestExact = AtomicReference<String?>(null)
         val bestCompat = AtomicReference<String?>(null)
         val doneLatch = CountDownLatch(1)
         val finished = AtomicBoolean(false)
+
+        val oldHost = extractHost(currentServerUrl)
+        val oldPort = extractPort(currentServerUrl)
+
+        fun clientForCandidate(normalizedUrl: String): OkHttpClient {
+            val host = extractHost(normalizedUrl)
+            return if (lanSocketFactory != null && isSamePrivateSubnet(host, localWifiIp)) {
+                lanProbeClient
+            } else {
+                defaultProbeClient
+            }
+        }
 
         fun submitCandidate(rawUrl: String, requireProof: Boolean = false) {
             if (finished.get()) return
@@ -304,7 +479,13 @@ internal object LanDiscoveryHelper {
             runCatching {
                 probePool.execute {
                     if (finished.get()) return@execute
-                    when (probeEndpoint(probeClient, normalized, keys, accessKey, requireProof = requireProof)) {
+                    val clientToUse = clientForCandidate(normalized)
+                    var match = probeEndpoint(clientToUse, normalized, keys, accessKey, requireProof = requireProof)
+                    // 若绑定物理 Wi-Fi SocketFactory 未命中但存在默认路由，做一次非阻塞补测（兼容特殊双网/热点拓扑）
+                    if (match == ProbeMatch.NONE && clientToUse !== defaultProbeClient && !finished.get()) {
+                        match = probeEndpoint(defaultProbeClient, normalized, keys, accessKey, requireProof = requireProof)
+                    }
+                    when (match) {
                         ProbeMatch.MATCH_ACTIVE_ROOM -> {
                             if (bestExact.compareAndSet(null, normalized)) {
                                 finished.set(true)
@@ -315,7 +496,6 @@ internal object LanDiscoveryHelper {
                         ProbeMatch.MATCH_COMPAT -> {
                             bestCompat.compareAndSet(null, normalized)
                             // 兼容旧版未下发 roomProof/roomActive 字段的 Mac：同 IP 端口顺延命中可立即返回
-                            val oldHost = extractHost(currentServerUrl)
                             val newHost = extractHost(normalized)
                             if (oldHost != null && oldHost.equals(newHost, ignoreCase = true)) {
                                 if (bestExact.compareAndSet(null, normalized)) {
@@ -331,19 +511,67 @@ internal object LanDiscoveryHelper {
             }
         }
 
-        // 通道 A：先在原局域网 IP 上顺延探测 8787..8798，毫秒级解决 Mac 端口顺延漂移（如 8788 → 8789）
-        val oldHost = extractHost(currentServerUrl)
-        val oldPort = extractPort(currentServerUrl)
+        // 通道 0：第 0ms 并发探测已学习的多网卡直连地址（与当前 Wi-Fi 同网段优先）
+        val rankedLearned = mergeLearnedLanUrls(
+            existing = learnedLanUrls,
+            incoming = emptyList(),
+            currentPrimary = currentServerUrl
+        ).sortedBy { url ->
+            val h = extractHost(url)
+            if (isSamePrivateSubnet(h, localWifiIp)) 0 else 1
+        }
+        for (url in rankedLearned) {
+            submitCandidate(url)
+            val h = extractHost(url)
+            val p = extractPort(url)
+            if (!h.isNullOrBlank() && oldPort in 1024..65535 && oldPort != p) {
+                submitCandidate("http://$h:$oldPort")
+            }
+        }
+
+        // 通道 M：异步通过系统原生 mDNS 解析已学习的 Mac `.local` 主机名（绕过 NsdManager 偶发延迟）
+        val normHostName = normalizeLocalHostName(learnedLanHostName)
+        if (!normHostName.isNullOrBlank()) {
+            runCatching {
+                probePool.execute {
+                    if (finished.get()) return@execute
+                    val resolvedIps = ArrayList<String>()
+                    fun collectAddresses(addrs: Array<InetAddress>?) {
+                        addrs?.forEach { addr ->
+                            if (addr is Inet4Address) {
+                                addr.hostAddress?.let { resolvedIps.add(it) }
+                            }
+                        }
+                    }
+                    if (lanNetwork != null) {
+                        runCatching { collectAddresses(lanNetwork.getAllByName(normHostName)) }
+                    }
+                    if (resolvedIps.isEmpty() && !finished.get()) {
+                        runCatching { collectAddresses(InetAddress.getAllByName(normHostName)) }
+                    }
+                    val rankedIps = rankLanIpv4Candidates(resolvedIps, localWifiIp)
+                    val hostPorts = buildSubnetScanPortWaves(oldPort)
+                    for (ip in rankedIps) {
+                        if (finished.get()) break
+                        for (port in hostPorts) {
+                            submitCandidate("http://$ip:$port")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 通道 A：在原局域网 IP 上顺延探测 8787..8798，毫秒级解决 Mac 端口顺延漂移（如 8788 → 8789）
         if (!oldHost.isNullOrBlank() && oldHost != "localhost" && oldHost != "127.0.0.1") {
             val orderedPorts = buildList {
                 if (oldPort in 1024..65535) {
+                    add(oldPort)
                     if (oldPort + 1 in 1024..65535) add(oldPort + 1)
                     if (oldPort - 1 in 1024..65535) add(oldPort - 1)
                 }
                 for (p in LAN_PORT_POOL) {
-                    if (p != oldPort && p !in this) add(p)
+                    if (p !in this) add(p)
                 }
-                if (oldPort in 1024..65535 && oldPort !in this) add(oldPort)
             }
             for (p in orderedPorts) {
                 submitCandidate("http://$oldHost:$p")
@@ -358,38 +586,59 @@ internal object LanDiscoveryHelper {
         val resolveQueue = LinkedBlockingQueue<NsdServiceInfo>()
         val resolving = AtomicBoolean(false)
         var subnetScanPool: ExecutorService? = null
+        var subnetWaveDriver: Thread? = null
         val subnetScanStarted = AtomicBoolean(false)
 
         fun startSubnetFallbackScanIfNeeded() {
             if (finished.get() || !subnetScanStarted.compareAndSet(false, true)) return
-            val localIp = detectLocalWifiIPv4() ?: return
-            val candidates = buildSubnetScanCandidates(localIp, excludeHost = oldHost)
+            val localIp = localWifiIp ?: detectLocalWifiIPv4() ?: return
+            val candidates = buildSubnetScanCandidates(localIp, excludeHost = oldHost, hintHost = oldHost)
             if (candidates.isEmpty()) return
 
-            // 优先扫描原端口及常用顺延端口 8787..8790（去重最多 4 个），配合 32 并发快速完成 /24 兜底；
-            // 所有盲扫候选必须通过 /healthz HMAC 挑战-响应证明，严禁向未知主机发送 Authorization 令牌。
-            val scanPorts = buildList {
-                if (oldPort in 1024..65535) add(oldPort)
-                for (p in intArrayOf(8787, 8788, 8789, 8790)) {
-                    if (p !in this) add(p)
-                }
+            // Port-First 按波次惰性投递：先只投递第 1 波主端口（253 任务，32 并发 × 130ms ≈ 0.7~1.0s 扫完全段），
+            // 第 1 波完成且尚未命中再投递第 2 波，避免一次性向队列堆入 1265 个闭包对象并严控后台线程栈内存峰值。
+            val portWaves = buildSubnetScanPortWaves(oldPort)
+            val pool = Executors.newFixedThreadPool(SUBNET_SCAN_WORKERS) { r ->
+                Thread(r, "anshot-subnet-scan").apply { isDaemon = true }
             }
-            val pool = Executors.newFixedThreadPool(SUBNET_SCAN_WORKERS)
             subnetScanPool = pool
-            for (ip in candidates) {
-                if (finished.get()) break
-                runCatching {
-                    pool.execute {
-                        if (finished.get()) return@execute
-                        for (port in scanPorts) {
-                            if (finished.get()) return@execute
-                            if (quickTcpReachable(ip, port, SUBNET_TCP_PROBE_TIMEOUT_MS, socketFactory = lanSocketFactory)) {
-                                submitCandidate("http://$ip:$port", requireProof = true)
+            val driver = Thread({
+                for (port in portWaves) {
+                    if (finished.get()) break
+                    val waveLatch = CountDownLatch(candidates.size)
+                    for (ip in candidates) {
+                        if (finished.get()) {
+                            waveLatch.countDown()
+                            continue
+                        }
+                        val submitted = runCatching {
+                            pool.execute {
+                                try {
+                                    if (!finished.get() &&
+                                        quickTcpReachable(ip, port, SUBNET_TCP_PROBE_TIMEOUT_MS, socketFactory = lanSocketFactory)
+                                    ) {
+                                        submitCandidate("http://$ip:$port", requireProof = true)
+                                    }
+                                } finally {
+                                    waveLatch.countDown()
+                                }
                             }
+                            true
+                        }.getOrDefault(false)
+                        if (!submitted) {
+                            waveLatch.countDown()
+                        }
+                    }
+                    // 等待当前波次完成或发现提前终止（每 120ms 轮询一次 finished 避免阻塞退出）
+                    while (!finished.get()) {
+                        if (runCatching { waveLatch.await(120L, TimeUnit.MILLISECONDS) }.getOrDefault(true)) {
+                            break
                         }
                     }
                 }
-            }
+            }, "anshot-subnet-driver").apply { isDaemon = true }
+            subnetWaveDriver = driver
+            driver.start()
         }
 
         fun drainLegacyResolveQueue(mgr: NsdManager) {
@@ -413,7 +662,7 @@ internal object LanDiscoveryHelper {
                         if (resolved != null) {
                             val ip = resolved.host?.hostAddress
                             val port = resolved.port
-                            if (!ip.isNullOrBlank() && port in 1..65535 && !ip.startsWith("169.254.") && !ip.contains(':')) {
+                            if (!ip.isNullOrBlank() && port in 1..65535 && !ip.contains(':') && !isProxyOrVirtualIPv4(ip)) {
                                 submitCandidate("http://$ip:$port")
                             }
                         }
@@ -458,11 +707,16 @@ internal object LanDiscoveryHelper {
                                     if (finished.get()) return
                                     val port = updated.port
                                     if (port !in 1..65535) return
-                                    val ipv4 = updated.hostAddresses
-                                        .filterIsInstance<Inet4Address>()
-                                        .mapNotNull { it.hostAddress }
-                                        .firstOrNull { !it.startsWith("127.") && !it.startsWith("169.254.") }
-                                    if (!ipv4.isNullOrBlank()) {
+                                    // API 34+ 可能返回 Mac 全部多网卡 IP（含 Docker/Parallels/Fake-IP），
+                                    // 过滤虚拟网卡并按同网段优先排序后提交全部合法 IPv4 并发探测。
+                                    val rankedIps = rankLanIpv4Candidates(
+                                        ips = updated.hostAddresses
+                                            .filterIsInstance<Inet4Address>()
+                                            .mapNotNull { it.hostAddress },
+                                        localWifiIp = localWifiIp
+                                    )
+                                    for (ipv4 in rankedIps) {
+                                        if (finished.get()) break
                                         submitCandidate("http://$ipv4:$port")
                                     }
                                 }
@@ -481,7 +735,7 @@ internal object LanDiscoveryHelper {
                 runCatching { mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
             }
 
-            // 若精确命中房间活跃的主机会立即唤醒；若通道 A/B 短窗内无果则启动通道 C (/24 子网轻探测兜底)
+            // 若精确命中房间活跃的主机会立即唤醒；若通道 0/M/A/B 短窗内无果则启动通道 C (Port-First /24 全子网兜底)
             val startAt = System.currentTimeMillis()
             val deadline = startAt + timeoutMs
             while (!finished.get()) {
@@ -491,7 +745,7 @@ internal object LanDiscoveryHelper {
                 if (bestExact.get() == null && now - startAt >= SUBNET_SCAN_DELAY_MS) {
                     startSubnetFallbackScanIfNeeded()
                 }
-                val waitSlice = if (bestCompat.get() != null) minOf(remain, 900L) else minOf(remain, 320L)
+                val waitSlice = if (bestCompat.get() != null) minOf(remain, 700L) else minOf(remain, 240L)
                 if (doneLatch.await(waitSlice, TimeUnit.MILLISECONDS)) break
                 if (bestCompat.get() != null && System.currentTimeMillis() + 1800L >= deadline) {
                     break
@@ -499,6 +753,7 @@ internal object LanDiscoveryHelper {
             }
         } finally {
             finished.set(true)
+            runCatching { subnetWaveDriver?.interrupt() }
             runCatching { subnetScanPool?.shutdownNow() }
             if (nsdManager != null && discoveryListener != null) {
                 runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
@@ -517,8 +772,8 @@ internal object LanDiscoveryHelper {
                 if (multicastLock?.isHeld == true) multicastLock.release()
             }
             runCatching { probePool.shutdownNow() }
-            runCatching { probeClient.connectionPool.evictAll() }
-            runCatching { probeClient.dispatcher.executorService.shutdownNow() }
+            runCatching { defaultProbeClient.connectionPool.evictAll() }
+            runCatching { defaultProbeClient.dispatcher.executorService.shutdownNow() }
         }
 
         return bestExact.get() ?: bestCompat.get()
