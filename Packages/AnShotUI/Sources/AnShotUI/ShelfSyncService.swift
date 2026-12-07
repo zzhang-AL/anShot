@@ -1054,6 +1054,8 @@ public final class ShelfSyncService {
     private var activeMode: ShelfSyncMode?
     private var lanRelayServer: ShelfLANRelayServer?
     private var lanStartTask: Task<Void, Never>?
+    private var lanRecoveryTask: Task<Void, Never>?
+    private var lanRecoveryAttempt: Int = 0
     private var didSeedLANHistory = false
     private var reconnectAttempt = 0
     private var primaryConnected = false
@@ -1716,8 +1718,19 @@ public final class ShelfSyncService {
                 self?.handleIncomingLANReceivedFile(info)
             }
         }
+        relay.onListenerFailed = { [weak self, weak relay] error in
+            Task { @MainActor [weak self, weak relay] in
+                guard let self, let relay else { return }
+                self.handleLANRelayUnexpectedFailure(error, failedRelay: relay)
+            }
+        }
         lanRelayServer = relay
         lanStartTask = Task { @MainActor [weak self, weak relay] in
+            defer {
+                if let self, let relay, self.lanRelayServer === relay {
+                    self.lanStartTask = nil
+                }
+            }
             guard let self, let relay else { return }
             do {
                 let boundPort = try await relay.start(preferredPort: preferredPort)
@@ -1783,8 +1796,19 @@ public final class ShelfSyncService {
                 self?.handleIncomingLANReceivedFile(info)
             }
         }
+        relay.onListenerFailed = { [weak self, weak relay] error in
+            Task { @MainActor [weak self, weak relay] in
+                guard let self, let relay else { return }
+                self.handleLANRelayUnexpectedFailure(error, failedRelay: relay)
+            }
+        }
         lanRelayServer = relay
         lanStartTask = Task { @MainActor [weak self, weak relay] in
+            defer {
+                if let self, let relay, self.lanRelayServer === relay {
+                    self.lanStartTask = nil
+                }
+            }
             guard let self, let relay else { return }
             do {
                 let boundPort = try await relay.start(preferredPort: preferredPort)
@@ -1833,6 +1857,9 @@ public final class ShelfSyncService {
         didSeedLANHistory = false
         lanStartTask?.cancel()
         lanStartTask = nil
+        lanRecoveryTask?.cancel()
+        lanRecoveryTask = nil
+        lanRecoveryAttempt = 0
         lanSeedTask?.cancel()
         lanSeedTask = nil
         lanRelayServer?.stop()
@@ -1915,9 +1942,111 @@ public final class ShelfSyncService {
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, !Task.isCancelled, self.isRunning else { return }
             let nextSignature = Self.currentNetworkSnapshotSignature()
-            guard nextSignature != self.lastNetworkSnapshotSignature else { return }
-            self.lastNetworkSnapshotSignature = nextSignature
-            self.onNetworkInterfacesChange?()
+            let interfaceChanged = (nextSignature != self.lastNetworkSnapshotSignature)
+            if interfaceChanged {
+                self.lastNetworkSnapshotSignature = nextSignature
+            }
+            // 网卡拓扑变动或监听器已意外失效时，立即自愈并刷新 Bonjour 广播与多网卡路由表
+            self.ensureLANRelayHealthyAndRefreshAdvertisement(forceRefresh: interfaceChanged)
+            if interfaceChanged {
+                self.onNetworkInterfacesChange?()
+            }
+        }
+    }
+
+    /// 监听运行中意外进入 `.failed` 时按指数退避重建局域网中继（保留双活兜底通道不中断，防止极端网络抖动引发高频震荡）。
+    private func handleLANRelayUnexpectedFailure(_ error: Error, failedRelay: ShelfLANRelayServer) {
+        guard isRunning,
+              activeMode?.usesLANRelay == true,
+              lanRelayServer === failedRelay
+        else { return }
+        let backoffStepsMs = [800, 2_000, 5_000, 10_000]
+        let stepIndex = min(lanRecoveryAttempt, backoffStepsMs.count - 1)
+        lanRecoveryAttempt += 1
+        scheduleLANRelayRecovery(delayMs: backoffStepsMs[stepIndex])
+    }
+
+    /// 检查本机局域网中继是否仍存活：若失效则原地自愈重建；若正在启动中则等待启动完成；若存活且需要刷新则重推 Bonjour 广播与多网卡端点。
+    private func ensureLANRelayHealthyAndRefreshAdvertisement(forceRefresh: Bool) {
+        guard isRunning, activeMode?.usesLANRelay == true else { return }
+        if lanRelayServer?.isRunning == true {
+            lanRecoveryAttempt = 0
+            if forceRefresh {
+                lanRelayServer?.refreshNetworkAdvertisement()
+            }
+        } else if lanStartTask == nil {
+            // 仅在没有进行中的启动任务时触发自愈，避免打断刚发起的冷启动监听
+            lanRecoveryAttempt = 0
+            scheduleLANRelayRecovery(delayMs: 350)
+        }
+    }
+
+    private func scheduleLANRelayRecovery(delayMs: Int) {
+        guard isRunning, activeMode?.usesLANRelay == true, lanRecoveryTask == nil, lanStartTask == nil else { return }
+        lanRecoveryTask = Task { @MainActor [weak self] in
+            defer { self?.lanRecoveryTask = nil }
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.isRunning,
+                  self.activeMode?.usesLANRelay == true,
+                  let keys = self.activeKeys,
+                  self.lanRelayServer?.isRunning != true
+            else { return }
+
+            let desiredPort = self.lanPortOverrideForTesting ?? UInt16(self.preferences.lanPort)
+            let oldRelay = self.lanRelayServer
+            oldRelay?.onListenerFailed = nil
+            oldRelay?.stop()
+
+            let relay = ShelfLANRelayServer(
+                bonjourServiceName: self.bonjourEnabledForLAN ? self.preferences.deviceName : nil,
+                pairedRoomID: keys.roomID,
+                pairedAuthToken: keys.authToken,
+                allowPublicIPv6Connections: self.shouldAllowPublicIPv6Connections
+            )
+            let snapshotBox = self.latestShortcutSnapshotBox
+            relay.latestClipboardProvider = { [weak snapshotBox] in
+                snapshotBox?.get()
+            }
+            relay.onFileReceived = { [weak self] info in
+                Task { @MainActor [weak self] in
+                    self?.handleIncomingLANReceivedFile(info)
+                }
+            }
+            relay.onListenerFailed = { [weak self, weak relay] error in
+                Task { @MainActor [weak self, weak relay] in
+                    guard let self, let relay else { return }
+                    self.handleLANRelayUnexpectedFailure(error, failedRelay: relay)
+                }
+            }
+            self.lanRelayServer = relay
+            do {
+                let boundPort = try await relay.start(preferredPort: desiredPort)
+                guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else {
+                    relay.stop()
+                    return
+                }
+                self.lanRecoveryAttempt = 0
+                self.activeLANPort = boundPort
+                if let localURL = URL(string: "http://127.0.0.1:\(boundPort)") {
+                    self.activeServerURL = localURL
+                }
+                self.reconnectAttempt = 0
+                self.openWebSocketIfRunning()
+                self.onNetworkInterfacesChange?()
+                self.onStateChange?(self.state)
+            } catch {
+                guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else { return }
+                self.primaryConnected = false
+                if self.activeMode != .lanWithSelfHosted || !self.fallbackConnected {
+                    self.state = .error("本机局域网服务恢复失败：\(error.localizedDescription)")
+                } else {
+                    self.refreshAggregatedState()
+                }
+            }
         }
     }
 
@@ -2005,6 +2134,8 @@ public final class ShelfSyncService {
             MainActor.assumeIsolated {
                 guard let self, self.isRunning else { return }
                 self.reconnectAttempt = 0
+                // 休眠唤醒后先自检/自愈局域网监听器并重发 Bonjour 广播，避免手机切回 Wi-Fi 后搜不到沉寂的 Mac
+                self.ensureLANRelayHealthyAndRefreshAdvertisement(forceRefresh: true)
                 self.openWebSocketIfRunning()
                 if self.activeMode == .lanWithSelfHosted {
                     self.fallbackReconnectAttempt = 0

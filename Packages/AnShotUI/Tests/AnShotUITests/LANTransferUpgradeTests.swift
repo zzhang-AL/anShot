@@ -661,4 +661,66 @@ final class LANTransferUpgradeTests: XCTestCase {
         XCTAssertTrue(store.items.contains { $0.kind == .color })
         XCTAssertTrue(store.items.contains { $0.kind == .text })
     }
+
+    // MARK: 7. 多网卡直连路由下发与 .local 主机名规范化
+
+    func testLocalHostNameNormalizationAndDirectEndpointsGeneration() throws {
+        XCTAssertEqual(ShelfLANRelayServer.normalizeLocalHostName("AnLins-MacBook-Pro.local."), "AnLins-MacBook-Pro.local")
+        XCTAssertEqual(ShelfLANRelayServer.normalizeLocalHostName("Studio-Mac"), "Studio-Mac.local")
+        XCTAssertNil(ShelfLANRelayServer.normalizeLocalHostName("localhost"))
+        XCTAssertNil(ShelfLANRelayServer.normalizeLocalHostName("127.0.0.1"))
+        XCTAssertNil(ShelfLANRelayServer.normalizeLocalHostName("192.168.31.15"))
+        XCTAssertNil(ShelfLANRelayServer.normalizeLocalHostName("sync.example.com"))
+        XCTAssertNil(ShelfLANRelayServer.normalizeLocalHostName("bad host!"))
+
+        XCTAssertTrue(ShelfLANRelayServer.currentAdvertisedLanEndpoints(port: 0).isEmpty)
+        let advertised = ShelfLANRelayServer.currentAdvertisedLanEndpoints(port: 8787)
+        for url in advertised {
+            XCTAssertTrue(url.hasPrefix("http://"))
+            XCTAssertTrue(url.hasSuffix(":8787"))
+        }
+    }
+
+    func testWebSocketHelloIncludesLearnedLanMetadataAndRefreshDoesNotCrash() async throws {
+        let keys = ShelfSyncCrypto.deriveKeys(passphrase: "hello-direct-endpoints-test-pass")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("anshot-ws-hello-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let server = ShelfLANRelayServer(
+            blobDirectory: tmpDir.appendingPathComponent("blobs", isDirectory: true),
+            receiveDirectory: tmpDir.appendingPathComponent("recv", isDirectory: true),
+            bonjourServiceName: nil,
+            pairedRoomID: keys.roomID,
+            pairedAuthToken: keys.authToken
+        )
+        let port = try await server.start(preferredPort: 0)
+        defer { server.stop() }
+
+        let wsURL = URL(string: "ws://127.0.0.1:\(port)/ws?room=\(keys.roomID)&token=\(keys.authToken)&since=0&deviceId=test-dev&deviceName=TestPhone&platform=android")!
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.webSocketTask(with: wsURL)
+        task.resume()
+        defer { task.cancel(with: .goingAway, reason: nil) }
+
+        let firstMsg = try await task.receive()
+        guard case .string(let jsonText) = firstMsg,
+              let data = jsonText.data(using: .utf8),
+              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            XCTFail("应收到合法 JSON hello 消息")
+            return
+        }
+        XCTAssertEqual(obj["type"] as? String, "hello")
+        if let expectedHost = ShelfLANRelayServer.currentLocalHostName() {
+            XCTAssertEqual(obj["lanHostName"] as? String, expectedHost)
+        }
+        let expectedEndpoints = ShelfLANRelayServer.currentAdvertisedLanEndpoints(port: port)
+        if !expectedEndpoints.isEmpty {
+            XCTAssertEqual(obj["directEndpoints"] as? [String], expectedEndpoints)
+        }
+
+        // 调用刷新广播与推送多网卡端点，验证不会崩溃且能安全推送 presence
+        server.refreshNetworkAdvertisement()
+    }
 }

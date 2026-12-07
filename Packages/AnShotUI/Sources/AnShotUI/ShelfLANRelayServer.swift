@@ -581,6 +581,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     private var isStopped = true
     private var latestClipboardProviderStorage: (@Sendable () -> LANShortcutClipboardSnapshot?)?
     private var onFileReceivedStorage: (@Sendable (LANReceivedFileInfo) -> Void)?
+    private var onListenerFailedStorage: (@Sendable (Error) -> Void)?
+    private var lastAdvertisementRefreshAt: Date = .distantPast
 
     /// 是否允许来自公网单播 IPv6（`2000::/3`）的入站连接；默认关闭，与「启用公网 IPv6 兜底」开关严格一致。
     public var allowPublicIPv6Connections: Bool {
@@ -630,6 +632,100 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     public var onFileReceived: (@Sendable (LANReceivedFileInfo) -> Void)? {
         get { queue.sync { onFileReceivedStorage } }
         set { queue.async { self.onFileReceivedStorage = newValue } }
+    }
+
+    /// 当已就绪运行中的局域网监听因系统休眠或网络切换异常进入 `.failed` 时触发，供上层自动重建自愈。
+    public var onListenerFailed: (@Sendable (Error) -> Void)? {
+        get { queue.sync { onListenerFailedStorage } }
+        set { queue.async { self.onListenerFailedStorage = newValue } }
+    }
+
+    /// 采集当前 Mac 全部适合局域网直连的私有 IPv4 端点（按 Wi-Fi / 有线优先级排序，最多 6 条，参考 T3 Code 多网卡直连路由表）。
+    public static func currentAdvertisedLanEndpoints(port: UInt16) -> [String] {
+        guard port > 0 else { return [] }
+        let interfaces = ShelfLANNetworkInspector.detectLocalIPv4Interfaces()
+        var urls: [String] = []
+        var seen = Set<String>()
+        for iface in interfaces {
+            let url = "http://\(iface.ipAddress):\(port)"
+            if seen.insert(url).inserted {
+                urls.append(url)
+                if urls.count >= 6 { break }
+            }
+        }
+        return urls
+    }
+
+    /// 规范化本机 mDNS `.local` 主机名（供移动端在 DHCP 变更 IP 后直接通过系统 mDNS 毫秒解析新地址）。
+    public static func normalizeLocalHostName(_ rawHostName: String) -> String? {
+        let trimmed = rawHostName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" {
+            return nil
+        }
+        // 排除纯 IPv4 / IPv6 字面量
+        var in4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &in4) == 1 { return nil }
+        var in6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &in6) == 1 { return nil }
+
+        let normalized: String
+        if lower.hasSuffix(".local") {
+            normalized = trimmed
+        } else if !trimmed.contains(".") {
+            normalized = "\(trimmed).local"
+        } else {
+            // 非 `.local` 的公网/企业多段 FQDN 不作为局域网 mDNS 主机名下发
+            return nil
+        }
+        guard normalized.count <= 128 else { return nil }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-."))
+        guard normalized.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return normalized
+    }
+
+    /// 获取当前 Mac 的 `.local` 局域网主机名。
+    public static func currentLocalHostName() -> String? {
+        normalizeLocalHostName(ProcessInfo.processInfo.hostName)
+    }
+
+    /// 在 Mac 休眠唤醒或切换 Wi-Fi / 插拔网线后调用：刷新 Bonjour 服务广播，并向所有在线客户端推送最新多网卡直连端点。
+    /// 内置 1.5s 最小节流间隔，防止休眠唤醒与网卡路径变更事件连发造成重复 Bonjour 重注册震荡。
+    public func refreshNetworkAdvertisement() {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped, let activeListener = self.listener else { return }
+            let now = Date()
+            guard now.timeIntervalSince(self.lastAdvertisementRefreshAt) >= 1.5 else { return }
+            self.lastAdvertisementRefreshAt = now
+            if let bonjourName = self.bonjourServiceName, !bonjourName.isEmpty {
+                // 重新赋值 service 以触发 mDNSResponder 主动重发广播包，避免唤醒/换网后广播沉寂或残留旧 IP
+                activeListener.service = nil
+                activeListener.service = NWListener.Service(name: bonjourName, type: "_anshot-sync._tcp")
+            }
+            let endpoints = Self.currentAdvertisedLanEndpoints(port: self.listeningPortStorage)
+            let localHost = Self.currentLocalHostName()
+            guard !endpoints.isEmpty || localHost != nil else { return }
+            let nowMs = Self.epochMsNow()
+            for roomClients in self.wsClientsByRoom.values where !roomClients.isEmpty {
+                let msg = LANWSOutbound(
+                    type: "presence",
+                    seq: nil,
+                    peers: roomClients.count,
+                    item: nil,
+                    items: nil,
+                    ts: nowMs,
+                    directEndpoints: endpoints.isEmpty ? nil : endpoints,
+                    lanHostName: localHost
+                )
+                guard let payload = try? JSONEncoder().encode(msg) else { continue }
+                for client in roomClients.values {
+                    client.sendWSText(payload)
+                }
+            }
+        }
     }
 
     /// 实际监听端口（未运行时为 0）。
@@ -780,6 +876,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         queue.sync {
             isStopped = true
             listeningPortStorage = 0
+            lastAdvertisementRefreshAt = .distantPast
+            onListenerFailedStorage = nil
             listener?.stateUpdateHandler = nil
             listener?.newConnectionHandler = nil
             listener?.cancel()
@@ -1084,6 +1182,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
                 final class ResumeOnceBox: @unchecked Sendable {
                     private var resumed = false
+                    var didBecomeReady = false
                     private let continuation: CheckedContinuation<UInt16, Error>
                     init(_ c: CheckedContinuation<UInt16, Error>) { self.continuation = c }
                     func resume(_ result: Result<UInt16, Error>) {
@@ -1098,6 +1197,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                     guard let self, let newListener else { return }
                     switch state {
                     case .ready:
+                        resumeBox.didBecomeReady = true
                         let bound = newListener.port?.rawValue ?? port
                         self.listeningPortStorage = bound
                         self.startedAt = Date()
@@ -1106,11 +1206,19 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                         resumeBox.resume(.success(bound))
                     case .failed(let error):
                         newListener.cancel()
-                        if self.listener === newListener {
+                        let wasActiveListener = (self.listener === newListener)
+                        if wasActiveListener {
                             self.listener = nil
                             self.listeningPortStorage = 0
                         }
                         resumeBox.resume(.failure(error))
+                        if wasActiveListener && resumeBox.didBecomeReady && !self.isStopped,
+                           let failureHandler = self.onListenerFailedStorage
+                        {
+                            DispatchQueue.global(qos: .utility).async {
+                                failureHandler(error)
+                            }
+                        }
                     case .cancelled:
                         resumeBox.resume(.failure(NSError(domain: "ShelfLANRelayServer", code: -3, userInfo: [NSLocalizedDescriptionKey: "监听已取消"])))
                     default:
@@ -1353,13 +1461,17 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
         let sinceSeq = Int64(req.query["since"] ?? "0") ?? 0
         let (items, latestSeq) = listEnvelopesSince(roomID: roomID, sinceSeq: sinceSeq, limit: 100)
+        let directEndpoints = Self.currentAdvertisedLanEndpoints(port: listeningPortStorage)
+        let lanHostName = Self.currentLocalHostName()
         let hello = LANWSOutbound(
             type: "hello",
             seq: latestSeq,
             peers: peers,
             item: nil,
             items: items,
-            ts: Self.epochMsNow()
+            ts: Self.epochMsNow(),
+            directEndpoints: directEndpoints.isEmpty ? nil : directEndpoints,
+            lanHostName: lanHostName
         )
         if let data = try? JSONEncoder().encode(hello) {
             client.sendWSText(data)
@@ -2994,6 +3106,8 @@ private struct LANWSOutbound: Encodable {
     let item: SyncEnvelopeDTO?
     let items: [SyncEnvelopeDTO]?
     let ts: Int64?
+    var directEndpoints: [String]? = nil
+    var lanHostName: String? = nil
 }
 
 private struct LANItemsResponse: Encodable {
