@@ -264,7 +264,196 @@ struct UXGateSnapshotTests {
             }
         }
 
+        // 17–21. OCR 全家桶高清双外观快照（经典单区+二维码 / 经典翻译对照 / 窄窗失败卡 / 原位原文 / 原位译文 / 浅色识别设置页）
+        do {
+            let lightAppearance = try #require(NSAppearance(named: .aqua))
+            let (sampleOCRImage, sampleLines) = makeOCRSampleCardImageAndLines(width: 680, height: 340)
+            let sampleResult = OCRResult(
+                lines: sampleLines,
+                imagePixelSize: PixelSize(width: 680, height: 340)
+            )
+            let sampleBarcodeResult = OCRResult(
+                lines: sampleLines,
+                imagePixelSize: PixelSize(width: 680, height: 340),
+                barcodes: [BarcodeItem(payload: "https://github.com/zzhang-AL/anShot", symbology: "VNBarcodeSymbologyQR")]
+            )
+            let sampleTranslation = TranslationAligner.align(
+                lines: sampleLines,
+                translations: [
+                    "anShot 智能 OCR 工作台",
+                    "直接在截图原位精准划词选字，高亮与复制严丝合缝。",
+                    "长按空格键或眼睛按钮可随时透视对比原图。",
+                ],
+                sourceLanguage: "en",
+                targetLanguage: "zh-Hans"
+            )
+
+            // 17. 经典 OCR 卡片：纯 OCR + 二维码（深色 / 浅色）
+            for (suffix, app) in [("dark", darkAppearance), ("light", lightAppearance)] {
+                NSApp.appearance = app
+                let panel = OCRResultPanel()
+                defer { panel.discard() }
+                panel.applyTranslationAvailability(.available)
+                panel.setInPlaceOverlayAvailable(true)
+                panel.show(result: sampleBarcodeResult, near: CGRect(x: 100, y: 100, width: 200, height: 120))
+                let win = panel.windowForDiagnostics
+                win.appearance = app
+                if let cv = win.contentView {
+                    cv.appearance = app
+                    cv.layoutSubtreeIfNeeded()
+                    let wrapped = wrapOnBackdrop(cv, padding: 18, appearance: app)
+                    try renderPNG(of: wrapped, to: outDir.appendingPathComponent("17-ocr-panel-pure-\(suffix).png"))
+                }
+            }
+
+            // 18. 经典 OCR 卡片：上下翻译对照态（深色 / 浅色）
+            for (suffix, app) in [("dark", darkAppearance), ("light", lightAppearance)] {
+                NSApp.appearance = app
+                let panel = OCRResultPanel()
+                defer { panel.discard() }
+                panel.applyTranslationAvailability(.available)
+                panel.setInPlaceOverlayAvailable(true)
+                panel.show(result: sampleResult, near: CGRect(x: 100, y: 100, width: 200, height: 120))
+                panel.showTranslation(sampleTranslation)
+                let win = panel.windowForDiagnostics
+                win.appearance = app
+                if let cv = win.contentView {
+                    cv.appearance = app
+                    cv.layoutSubtreeIfNeeded()
+                    let wrapped = wrapOnBackdrop(cv, padding: 18, appearance: app)
+                    try renderPNG(of: wrapped, to: outDir.appendingPathComponent("18-ocr-panel-translate-\(suffix).png"))
+                }
+            }
+
+            // 19. 经典 OCR 卡片：390pt 最小窄窗失败恢复卡压力测试
+            do {
+                NSApp.appearance = darkAppearance
+                let panel = OCRResultPanel()
+                defer { panel.discard() }
+                panel.onRetryOCR = {}
+                panel.onFallbackToSystemOCR = {}
+                panel.onOpenOCRSettings = {}
+                panel.showFailure(
+                    title: "云端识别失败",
+                    detail: "云端 OCR 认证失败（HTTP 401），请检查 API Key 或服务配置",
+                    allowsSystemFallback: true,
+                    near: .zero
+                )
+                let win = panel.windowForDiagnostics
+                win.setContentSize(OCRResultPanel.minimumSize)
+                win.appearance = darkAppearance
+                if let cv = win.contentView {
+                    cv.appearance = darkAppearance
+                    cv.layoutSubtreeIfNeeded()
+                    let wrapped = wrapOnBackdrop(cv, padding: 18, appearance: darkAppearance)
+                    try renderPNG(of: wrapped, to: outDir.appendingPathComponent("19-ocr-panel-failure-minwidth.png"))
+                }
+            }
+
+            // 20 & 21. 原位 OCR 浮窗：原文划词态 & 原位译文态（深色 / 浅色）
+            for (suffix, app) in [("dark", darkAppearance), ("light", lightAppearance)] {
+                NSApp.appearance = app
+                let overlay = InPlaceOCROverlayWindow()
+                defer { overlay.discard() }
+                overlay.show(result: sampleResult, sourceImage: sampleOCRImage, near: CGRect(x: 200, y: 200, width: 300, height: 180))
+                overlay.setSelectionForTesting(
+                    fromPixels: PixelPoint(x: 112, y: 132),
+                    toPixels: PixelPoint(x: 342, y: 188)
+                )
+                let win = overlay.windowForDiagnostics
+                win.appearance = app
+                if let cv = win.contentView {
+                    cv.appearance = app
+                    cv.layoutSubtreeIfNeeded()
+                    let wrapped = wrapOnBackdrop(cv, padding: 18, appearance: app)
+                    try renderPNG(of: wrapped, to: outDir.appendingPathComponent("20-inplace-ocr-original-\(suffix).png"))
+                }
+
+                // 译文覆盖态
+                let overlayTrans = InPlaceOCROverlayWindow()
+                defer { overlayTrans.discard() }
+                overlayTrans.show(result: sampleResult, sourceImage: sampleOCRImage, near: CGRect(x: 200, y: 200, width: 300, height: 180))
+                overlayTrans.showTranslation(sampleTranslation)
+                let winT = overlayTrans.windowForDiagnostics
+                winT.appearance = app
+                if let cv = winT.contentView {
+                    cv.appearance = app
+                    cv.layoutSubtreeIfNeeded()
+                    let wrapped = wrapOnBackdrop(cv, padding: 18, appearance: app)
+                    try renderPNG(of: wrapped, to: outDir.appendingPathComponent("21-inplace-ocr-translated-\(suffix).png"))
+                }
+            }
+
+            // 22. 浅色外观的「文字识别」设置页
+            do {
+                NSApp.appearance = lightAppearance
+                let host = UXDumpShortcutHost()
+                let controller = SettingsWindowController(settings: settings, shortcutHost: host)
+                let window = try #require(controller.window)
+                defer { window.close() }
+                window.appearance = lightAppearance
+                window.setContentSize(NSSize(width: SettingsTheme.windowWidth, height: SettingsTheme.windowHeight))
+                controller.showPageForDiagnostics(.recognition)
+                if let cv = window.contentView {
+                    cv.appearance = lightAppearance
+                    cv.layoutSubtreeIfNeeded()
+                    try renderPNG(of: cv, to: outDir.appendingPathComponent("11-settings-recognition-light.png"))
+                }
+            }
+
+            NSApp.appearance = darkAppearance
+        }
+
         try writeJSON(["pages": manifest], to: outDir.appendingPathComponent("manifest.json"))
+    }
+
+    private func makeOCRSampleCardImageAndLines(width: Int, height: Int) -> (CGImage, [OCRTextLine]) {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(CGColor(red: 0.965, green: 0.972, blue: 0.985, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let specs: [(text: String, topY: CGFloat, size: CGFloat, weight: NSFont.Weight)] = [
+            ("anShot Intelligent OCR Workspace", 46, 26, .semibold),
+            ("Select text directly on screenshots with crisp alignment.", 120, 18.5, .regular),
+            ("Hold Space or Eye button to compare with original image.", 174, 18.5, .regular),
+        ]
+        var lines: [OCRTextLine] = []
+        for spec in specs {
+            let font = NSFont.systemFont(ofSize: spec.size, weight: spec.weight)
+            let attr = NSAttributedString(string: spec.text, attributes: [
+                .font: font,
+                .foregroundColor: NSColor(srgbRed: 0.12, green: 0.14, blue: 0.18, alpha: 1),
+            ])
+            let ctLine = CTLineCreateWithAttributedString(attr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let lineWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+            let baselineFromBottom = CGFloat(height) - spec.topY - ascent
+            ctx.textPosition = CGPoint(x: 44, y: baselineFromBottom)
+            CTLineDraw(ctLine, ctx)
+
+            let boxHeight = ceil(ascent + descent + 4)
+            lines.append(OCRTextLine(
+                text: spec.text,
+                candidates: [],
+                confidence: 0.99,
+                boundingBox: PixelRect(
+                    origin: PixelPoint(x: 44, y: Double(spec.topY - 2)),
+                    size: PixelSize(width: Double(ceil(lineWidth)), height: Double(boxHeight))
+                )
+            ))
+        }
+        return (ctx.makeImage()!, lines)
     }
 
     // MARK: - 渲染与元数据辅助
@@ -274,7 +463,11 @@ struct UXGateSnapshotTests {
         let host = NSView(frame: NSRect(origin: .zero, size: size))
         host.appearance = appearance
         host.wantsLayer = true
-        host.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.12, alpha: 1).cgColor
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        // 浅色外观下搭配明亮桌面衬底，真实反映浅色真毛玻璃的轻盈通透感，而非在深黑背景上发闷。
+        host.layer?.backgroundColor = (isDark
+            ? NSColor(srgbRed: 0.08, green: 0.09, blue: 0.12, alpha: 1)
+            : NSColor(srgbRed: 0.91, green: 0.92, blue: 0.95, alpha: 1)).cgColor
         view.removeFromSuperview()
         view.frame.origin = NSPoint(x: padding, y: padding)
         host.addSubview(view)

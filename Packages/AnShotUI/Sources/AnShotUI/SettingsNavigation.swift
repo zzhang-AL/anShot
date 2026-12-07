@@ -105,7 +105,7 @@ enum SettingsPage: String, CaseIterable {
         case .sync:
             return L("settings.subtitle.sync", fallback: "同一 Wi-Fi 免部署直连，或通过自部署服务器跨网加密同步")
         case .recognition:
-            return L("settings.subtitle.recognition", fallback: "本地或云端文字识别引擎、默认语种与二维码扫描")
+            return L("settings.subtitle.recognition", fallback: "呈现方式、识别引擎、默认语种、合并换行与二维码扫描")
         case .translation:
             return L("settings.subtitle.translation", fallback: "系统离线翻译、云端翻译模型与划词悬浮翻译")
         case .about:
@@ -133,7 +133,7 @@ enum SettingsPage: String, CaseIterable {
         case .sync:
             return ["多端同步", "同步", "sync", "局域网", "lan", "wifi", "wi-fi", "免部署", "直连", "跨端", "安卓", "android", "ios", "iphone", "ipad", "手机", "自部署", "self-host", "一键部署", "脚本", "docker", "服务器", "server", "websocket", "二维码", "扫码", "配对", "加密", "e2ee", "快捷指令", "shortcuts", "自动化", "http", "剪贴板", "暂存坞", "deck"]
         case .recognition:
-            return ["识别", "文字", "ocr", "vision", "百度", "openai", "claude", "二维码", "qrcode", "barcode", "语言"]
+            return ["识别", "文字", "ocr", "vision", "百度", "openai", "claude", "二维码", "qrcode", "barcode", "语言", "原位", "静默复制", "文本卡片", "合并换行", "测试"]
         case .translation:
             return ["翻译", "translation", "apple", "系统", "云端", "划词", "悬浮", "目标语种", "语言"]
         case .about:

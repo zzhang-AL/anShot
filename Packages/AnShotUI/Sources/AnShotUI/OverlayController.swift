@@ -1653,12 +1653,15 @@ public final class OverlayController {
         // 静默复制开启且非自动翻译时，识别期间不创建任何窗口：
         // 纯文本结果会在完成时直接进剪贴板；若结果含二维码或识别为空，
         // 再按 `InPlaceOCRSurfacePolicy` 回落到可见窗口。
+        // 若当前云端引擎不产出精确坐标（OpenAI / Claude），识别期直接用文本卡片加载，
+        // 避免先弹原位浮窗再闪切到文本卡片。
         let silentCandidate = inPlaceOCRPreferences.silentCopyEnabled && !autoTranslate
+        let engineSupportsInPlace = forceSystemOCR || ocrService.selectedKind.coordinateCapability != .unavailable
         if silentCandidate {
             discardOCRResultPanelQuietly()
             discardInPlaceOCRWindowQuietly()
             ToastPresenter.show(loadingMessage, tone: .info)
-        } else if inPlaceOCRPreferences.preferInPlaceOverlay {
+        } else if inPlaceOCRPreferences.preferInPlaceOverlay && engineSupportsInPlace {
             // 带源图优先原位浮窗：识别中先让用户看清截了什么。
             discardOCRResultPanelQuietly()
             let window = ensureInPlaceOCRWindow()
@@ -1799,8 +1802,13 @@ public final class OverlayController {
                     isCloudConfigured: translationService.isCloudConfigured
                 )
             )
-            // 原位画布不承载二维码卡片：含码结果不提供「原位查看」，交互留在卡片。
-            panel.setInPlaceOverlayAvailable(lastOCRSourceImage != nil && result.barcodes.isEmpty)
+            // 原位画布不承载二维码卡片，且需要精确文本框坐标：
+            // 仅持有源图、无二维码且结果具备可定位坐标时提供「原位查看」。
+            panel.setInPlaceOverlayAvailable(
+                lastOCRSourceImage != nil
+                    && result.barcodes.isEmpty
+                    && InPlaceOCRSurfacePolicy.supportsInPlaceOverlay(for: result)
+            )
             panel.show(result: result, near: anchor)
             if autoTranslate, !result.lines.isEmpty {
                 translateRecognizedText(
@@ -1994,19 +2002,83 @@ public final class OverlayController {
             self.settings.setTranslationTargetLanguage(target)
             self.translateInPlaceOCR(sourceOverride: sourceOverride, to: target)
         }
-        window.onTargetLanguageChanged = { [weak self] target in
+        window.onTargetLanguageChanged = { [weak self, weak window] target in
             guard let self else { return }
             self.settings.setTranslationTargetLanguage(target)
-            self.translateInPlaceOCR(sourceOverride: nil, to: target)
+            self.translateInPlaceOCR(sourceOverride: window?.selectedSourceLanguageOverride, to: target)
+        }
+        window.onTargetLanguagePreferenceChanged = { [weak self] target in
+            self?.settings.setTranslationTargetLanguage(target)
         }
         window.onSwitchToTextCard = { [weak self] in
             self?.switchInPlaceOCRToTextCard()
+        }
+        window.onCancelRequest = { [weak self] isTranslating in
+            guard let self else { return }
+            if isTranslating {
+                self.translationRequestID = nil
+                self.translationTask?.cancel()
+                self.translationTask = nil
+                self.inPlaceOCRWindowStorage?.setTranslating(false)
+            } else {
+                self.cancelTextRequests()
+                self.inPlaceOCRWindowStorage?.hide()
+            }
+        }
+        window.onOpenOCRSettings = { [weak self] in
+            guard let self else { return }
+            self.inPlaceOCRWindowStorage?.hide()
+            self.onOpenOCRSettings?()
         }
     }
 
     private static func defaultOCRAnchorRect() -> CGRect {
         let mouse = NSEvent.mouseLocation
         return CGRect(x: mouse.x - 16, y: mouse.y - 16, width: 32, height: 32)
+    }
+
+    /// 解析自动检测源语言与可用性（带拉丁文本回落英语与系统自动检测兜底）。
+    ///
+    /// 规则：
+    /// - 用户显式指定 `sourceOverride` 时严格尊重，不静默替换；
+    /// - 自动检测给出不受支持的语言对时，先对拉丁字母为主的文本尝试回退英语 `en`，
+    ///   若仍不可用且存在本机系统翻译桥接（支持 `source == nil` 由系统自检），则放行交由系统自检。
+    private func resolveTranslationPlan(
+        lines: [OCRTextLine],
+        sourceOverride: String?,
+        target: String
+    ) async -> (source: String?, availability: TranslationAvailability) {
+        let detected = sourceOverride ?? SourceLanguageDetector.detect(in: lines)
+        let primaryAvailability = await translationService.availability(
+            source: detected,
+            target: target
+        )
+        guard sourceOverride == nil else {
+            return (detected, primaryAvailability)
+        }
+        guard case .unsupportedLanguagePair = primaryAvailability else {
+            return (detected, primaryAvailability)
+        }
+
+        // 兜底 1：拉丁文本自动检测误触小语种时，优先回退到英语（避免目标语言已是英语时循环）。
+        if SourceLanguageDetector.isPredominantlyLatin(lines),
+           !TranslationLanguage.isSameLanguage("en", target),
+           !TranslationLanguage.isSameLanguage(detected, "en") {
+            let englishAvailability = await translationService.availability(source: "en", target: target)
+            if englishAvailability.isAvailable {
+                logger.notice("translation: 自动检测源语言 \(detected ?? "nil", privacy: .public) 不受支持，拉丁文本回落为 en")
+                return ("en", englishAvailability)
+            }
+        }
+
+        // 兜底 2：若已注册系统翻译桥接（支持 `source == nil` 由系统自动识别），
+        // 放行一次交由系统翻译框架自行判定，避免被前置检测误杀。
+        if AppleTranslationBridgeRegistry.executor != nil {
+            logger.notice("translation: 自动检测源语言 \(detected ?? "nil", privacy: .public) 不受支持，交由系统翻译自动检测兜底")
+            return (nil, .available)
+        }
+
+        return (detected, primaryAvailability)
     }
 
     /// 翻译当前浮窗中的文字（支持编辑后重译与手动指定源语言）。
@@ -2017,8 +2089,6 @@ public final class OverlayController {
             NSSound.beep()
             return
         }
-        // 用户未手动指定源语言时，先由本机 NLLanguageRecognizer 检测（零联网、不限系统版本）。
-        let source = sourceOverride ?? SourceLanguageDetector.detect(in: lines)
 
         translationAvailabilityTask?.cancel()
         translationTask?.cancel()
@@ -2034,20 +2104,21 @@ public final class OverlayController {
                     self.ocrPanelStorage?.setTranslating(false)
                 }
             }
-            let availability = await self.translationService.availability(
-                source: source,
+            let plan = await self.resolveTranslationPlan(
+                lines: lines,
+                sourceOverride: sourceOverride,
                 target: target
             )
             guard !Task.isCancelled, self.translationRequestID == requestID else { return }
-            guard availability.isAvailable else {
-                logger.notice("translation: 不可用 → \(availability.explanation, privacy: .public)")
-                self.ocrPanelStorage?.showTranslationUnavailable(availability)
+            guard plan.availability.isAvailable else {
+                logger.notice("translation: 不可用 → \(plan.availability.explanation, privacy: .public)")
+                self.ocrPanelStorage?.showTranslationUnavailable(plan.availability)
                 NSSound.beep()
                 return
             }
             let execution = await self.translationService.translateWithDiagnostics(
                 lines: lines,
-                source: source,
+                source: plan.source,
                 target: target
             )
             guard !Task.isCancelled, self.translationRequestID == requestID else { return }
@@ -2066,7 +2137,6 @@ public final class OverlayController {
             NSSound.beep()
             return
         }
-        let source = sourceOverride ?? SourceLanguageDetector.detect(in: lines)
 
         translationAvailabilityTask?.cancel()
         translationTask?.cancel()
@@ -2082,20 +2152,21 @@ public final class OverlayController {
                     self.inPlaceOCRWindowStorage?.setTranslating(false)
                 }
             }
-            let availability = await self.translationService.availability(
-                source: source,
+            let plan = await self.resolveTranslationPlan(
+                lines: lines,
+                sourceOverride: sourceOverride,
                 target: target
             )
             guard !Task.isCancelled, self.translationRequestID == requestID else { return }
-            guard availability.isAvailable else {
-                logger.notice("in-place translation: 不可用 → \(availability.explanation, privacy: .public)")
-                self.inPlaceOCRWindowStorage?.showTranslationUnavailable(availability)
+            guard plan.availability.isAvailable else {
+                logger.notice("in-place translation: 不可用 → \(plan.availability.explanation, privacy: .public)")
+                self.inPlaceOCRWindowStorage?.showTranslationUnavailable(plan.availability)
                 NSSound.beep()
                 return
             }
             let execution = await self.translationService.translateWithDiagnostics(
                 lines: lines,
-                source: source,
+                source: plan.source,
                 target: target
             )
             guard !Task.isCancelled, self.translationRequestID == requestID else { return }
@@ -2106,14 +2177,25 @@ public final class OverlayController {
         }
     }
 
-    /// 原位浮窗 → 经典文本卡片：结果与译文一并带过去，绝不重跑识别或翻译。
+    /// 原位浮窗 → 经典文本卡片：结果、译文、置顶状态与在途翻译一并无缝衔接，并尽量原地打开。
     private func switchInPlaceOCRToTextCard() {
         guard let window = inPlaceOCRWindowStorage,
               let result = window.currentOCRResultForTransfer else {
             return
         }
         let translation = window.currentTranslationResultForTransfer
+        let previousFrame = window.currentFrameForTransfer
+        let wasAlwaysOnTop = window.isAlwaysOnTop
+        let targetLanguage = window.selectedTargetLanguage
+        let wasTranslating = (translationTask != nil)
         let anchor = lastOCRAnchorRect
+
+        // 若旧窗口有在途翻译，先取消再由新窗口接管，避免结果写向已销毁对象。
+        if wasTranslating {
+            translationRequestID = nil
+            translationTask?.cancel()
+            translationTask = nil
+        }
 
         // 先摘回调再销毁：卡片窗的验收不能让源图/结果被窗口的 onClose 释放。
         inPlaceOCRWindowStorage = nil
@@ -2125,41 +2207,68 @@ public final class OverlayController {
         panel.applyPreferences(
             ocrLanguage: settings.ocrLanguage,
             mergeLineBreaks: settings.ocrMergeLineBreaks,
-            targetLanguage: settings.translationTargetLanguage
+            targetLanguage: targetLanguage
         )
+        panel.setAlwaysOnTop(wasAlwaysOnTop)
         panel.applyTranslationAvailability(
             TranslationSupport.availability(
                 for: translationService.selectedStrategy,
                 isCloudConfigured: translationService.isCloudConfigured
             )
         )
-        panel.setInPlaceOverlayAvailable(lastOCRSourceImage != nil && result.barcodes.isEmpty)
+        panel.setInPlaceOverlayAvailable(
+            lastOCRSourceImage != nil
+                && result.barcodes.isEmpty
+                && InPlaceOCRSurfacePolicy.supportsInPlaceOverlay(for: result)
+        )
         panel.show(result: result, near: anchor)
+        if let previousFrame {
+            panel.presentCentered(on: previousFrame)
+        }
         if let translation {
             panel.showTranslation(translation)
+        } else if wasTranslating {
+            translateRecognizedText(sourceOverride: panel.selectedSourceLanguage, to: targetLanguage)
         }
     }
 
-    /// 经典文本卡片 → 原位浮窗：卡片持有的结果与译文直接渲染回截图。
+    /// 经典文本卡片 → 原位浮窗：结果、译文、置顶状态与在途翻译直接无缝渲染回截图。
     private func switchOCRResultPanelToInPlaceOverlay() {
         guard let panel = ocrPanelStorage,
               let result = panel.currentOCRResultForTransfer,
               result.barcodes.isEmpty,
+              InPlaceOCRSurfacePolicy.supportsInPlaceOverlay(for: result),
               let image = lastOCRSourceImage else {
             return
         }
         let translation = panel.currentTranslationResultForTransfer
+        let previousFrame = panel.currentFrameForTransfer
+        let wasAlwaysOnTop = panel.isAlwaysOnTop
+        let targetLanguage = panel.selectedTargetLanguage
+        let wasTranslating = (translationTask != nil)
         let anchor = lastOCRAnchorRect
+
+        if wasTranslating {
+            translationRequestID = nil
+            translationTask?.cancel()
+            translationTask = nil
+        }
 
         ocrPanelStorage = nil
         panel.onClose = nil
         Task { @MainActor in panel.discard() }
 
         let window = ensureInPlaceOCRWindow()
-        window.applyTargetLanguage(settings.translationTargetLanguage)
+        window.applyTargetLanguage(targetLanguage)
+        window.setAlwaysOnTop(wasAlwaysOnTop)
         window.show(result: result, sourceImage: image, near: anchor)
+        if let previousFrame {
+            window.presentCentered(on: previousFrame)
+        }
         if let translation {
             window.showTranslation(translation)
+        } else if wasTranslating {
+            translateInPlaceOCR(sourceOverride: nil, to: targetLanguage)
         }
     }
 
@@ -2168,7 +2277,6 @@ public final class OverlayController {
         guard let panel = ocrPanelStorage else { return }
         let lines = panel.linesForTranslation()
         guard !lines.isEmpty else { return }
-        let source = sourceOverride ?? SourceLanguageDetector.detect(in: lines)
 
         translationRequestID = nil
         translationTask?.cancel()
@@ -2177,12 +2285,13 @@ public final class OverlayController {
         translationAvailabilityTask?.cancel()
         translationAvailabilityTask = Task { [weak self] in
             guard let self else { return }
-            let availability = await self.translationService.availability(
-                source: source,
+            let plan = await self.resolveTranslationPlan(
+                lines: lines,
+                sourceOverride: sourceOverride,
                 target: target
             )
             guard !Task.isCancelled else { return }
-            self.ocrPanelStorage?.applyTranslationAvailability(availability)
+            self.ocrPanelStorage?.applyTranslationAvailability(plan.availability)
         }
     }
 

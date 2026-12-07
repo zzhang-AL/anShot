@@ -90,7 +90,46 @@ private final class AppleTranslationBridge: AppleTranslationBridgeExecutor, @unc
                 )
             )
         }
-        return await AppleTranslationHost.shared.translate(lines: lines, source: source, target: target)
+
+        let normalizedSource = source?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 极速直通通道（macOS 26.0+ & 语言包已安装）：
+        // 绕过隐藏 NSPanel / NSHostingView / ExtensionKit 远程 UI 握手，
+        // 实测单次翻译从 ~1000ms 降至 ~35–110ms，且 0 SwiftUI 内存驻留。
+        // 若语言包未下载（.supported）或源语言未知（nil），则继续走下方 `.translationTask`
+        // 以保留系统级语言包下载弹窗与自动检测能力。
+        #if swift(>=6.2)
+        if #available(macOS 26.0, *),
+           let resolvedSource = normalizedSource,
+           !resolvedSource.isEmpty {
+            let status = await AppleTranslationAvailabilityCache.status(from: resolvedSource, to: target)
+            if status == .installed {
+                let direct = await TextTranslator.translateWithDiagnostics(
+                    lines: lines,
+                    source: resolvedSource,
+                    target: target
+                )
+                if !direct.result.isEntirelyUntranslated {
+                    return direct
+                }
+                // 若缓存期间本机语言包被外部卸载，清除缓存并无缝回落到 `.translationTask` 弹窗下载。
+                AppleTranslationAvailabilityCache.invalidate(source: resolvedSource, target: target)
+            }
+        }
+        #endif
+
+        let execution = await AppleTranslationHost.shared.translate(
+            lines: lines,
+            source: normalizedSource?.isEmpty == true ? nil : normalizedSource,
+            target: target
+        )
+        // 若桥接弹窗刚刚完成语言包下载并翻译成功，失效旧 `.supported` 缓存，下一次直接进无视图极速通道。
+        if !execution.result.isEntirelyUntranslated,
+           let resolvedSource = normalizedSource,
+           !resolvedSource.isEmpty {
+            AppleTranslationAvailabilityCache.invalidate(source: resolvedSource, target: target)
+        }
+        return execution
     }
 }
 
@@ -121,9 +160,9 @@ private final class AppleTranslationHost {
 
     /// 宿主在「翻译队列清空」后保留多久。
     ///
-    /// 3 秒足够覆盖「连续点两次翻译 / 切换语言重译」这种成串请求，
-    /// 让第二次请求复用已经建好的宿主；又短到用户不会察觉重建耗时。
-    private static let hostReleaseDelay: Duration = .seconds(3)
+    /// 15 秒足够覆盖「连续看几张图 / 切换目标语言重译」这类成串请求，
+    /// 避免每次重新拉起 SwiftUI 宿主与远程扩展；空闲超过 15 秒后仍彻底拆解归还内存。
+    private static let hostReleaseDelay: Duration = .seconds(15)
 
     private init() {
         viewModel.onExecutionFinished = { [weak self] requestID, execution in
@@ -167,14 +206,18 @@ private final class AppleTranslationHost {
             : nil
         let targetLanguage = Locale.Language(identifier: request.payload.targetIdentifier)
 
-        // 先置空再重新配置新任务，确保同语言对连续多次翻译也能稳定触发 `.translationTask`。
-        viewModel.activePayload = request.payload
-        viewModel.configuration = nil
         let nextConfig = TranslationSession.Configuration(source: sourceLanguage, target: targetLanguage)
         let requestID = request.payload.id
-        Task { @MainActor [weak self] in
-            guard let self, self.activeRequest?.payload.id == requestID else { return }
-            self.viewModel.configuration = nextConfig
+        viewModel.activePayload = request.payload
+        if viewModel.configuration == nil {
+            // 首次挂载直接赋值，减少一次额外异步 RunLoop 延迟。
+            viewModel.configuration = nextConfig
+        } else if viewModel.configuration?.source == sourceLanguage,
+                  viewModel.configuration?.target == targetLanguage {
+            // 同语言对原地失效触发重跑，无需拆建会话。
+            viewModel.configuration?.invalidate()
+        } else {
+            viewModel.configuration = nextConfig
         }
 
         // 兜底超时：防止系统弹窗异常或非窗口化测试环境导致 continuation 永久挂起。
@@ -199,12 +242,11 @@ private final class AppleTranslationHost {
         timeoutTask = nil
         activeRequest = nil
         viewModel.activePayload = nil
-        viewModel.configuration = nil
         request.continuation.resume(returning: execution)
 
         if queue.isEmpty {
             // 先移出屏幕、再安排延迟拆解：这一步之后宿主不再可见，
-            // 但 SwiftUI 视图树与 AttributeGraph 仍占着内存，必须等 3 秒。
+            // 但 SwiftUI 视图树与 AttributeGraph 仍占着内存，空闲 15 秒后彻底拆掉。
             hostPanel?.orderOut(nil)
             scheduleHostRelease()
         } else {
@@ -234,10 +276,11 @@ private final class AppleTranslationHost {
         hostReleaseTask = nil
         guard let panel = hostPanel else { return }
         hostPanel = nil
+        viewModel.configuration = nil
         panel.orderOut(nil)
         panel.contentView = nil
         panel.close()
-        logger.notice("AppleTranslationBridge 宿主面板已释放（空闲 3 秒）")
+        logger.notice("AppleTranslationBridge 宿主面板已释放（空闲 15 秒）")
         IdleMemoryReclaimer.shared.schedule()
     }
 
@@ -291,6 +334,9 @@ private final class AppleTranslationHost {
         let description = error.localizedDescription
         if description.isEmpty {
             return "本机系统翻译失败，请确认对应语言包已下载，或在设置中改用云端翻译。"
+        }
+        if description.localizedCaseInsensitiveContains("Unable to Translate") {
+            return "本机系统翻译不可用：可能缺少目标语言包或已取消下载，请在系统设置中下载语言包或改用云端翻译。"
         }
         return "本机系统翻译不可用：\(description)"
     }
@@ -351,6 +397,34 @@ private struct TranslationBridgeView: View {
                    index >= 0,
                    index < translations.count {
                     translations[index] = response.targetText
+                }
+            }
+
+            // 针对原样吐回的代码标识符行（如 `InPlaceOCRCanvasView`），复用同一会话拆词补翻一次。
+            let retryRequests: [TranslationSession.Request] = payload.lines.enumerated().compactMap { index, line in
+                guard let retrySource = SourceLanguageDetector.retryTextForUnchangedTranslation(
+                    source: line.text,
+                    translated: translations[index]
+                ) else {
+                    return nil
+                }
+                return TranslationSession.Request(
+                    sourceText: retrySource,
+                    clientIdentifier: String(index)
+                )
+            }
+            if !retryRequests.isEmpty,
+               let retryResponses = try? await session.translations(from: retryRequests) {
+                for response in retryResponses {
+                    if let identifier = response.clientIdentifier,
+                       let index = Int(identifier),
+                       index >= 0,
+                       index < translations.count {
+                        let cleaned = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            translations[index] = cleaned
+                        }
+                    }
                 }
             }
 

@@ -138,6 +138,39 @@ struct OCRResultPanelTests {
         #expect(bubble.contentView?.acceptsFirstMouse(for: nil) == true)
     }
 
+    @Test("编辑原文后仍支持无损合并换行，取消翻译不残留加载占位")
+    func mergeLineBreaksWorksAfterEditingAndCancelClearsPlaceholder() throws {
+        _ = NSApplication.shared
+        let panel = OCRResultPanel()
+        defer { panel.hide() }
+
+        let line = OCRTextLine(text: "原始行", candidates: [], confidence: 1, boundingBox: .zero)
+        panel.show(result: OCRResult(lines: [line], imagePixelSize: .zero), near: .zero)
+
+        // 模拟用户手工编辑原文为两行折断中文
+        let textView = try #require(firstTextView(in: panel.windowForDiagnostics.contentView))
+        textView.string = "这是人工编辑的\n折断中文段落。"
+        panel.textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
+
+        panel.setMergeLineBreaks(true)
+        #expect(panel.text == "这是人工编辑的折断中文段落。", "编辑原文后开启合并换行必须立即生效")
+        panel.setMergeLineBreaks(false)
+        #expect(panel.text == "这是人工编辑的\n折断中文段落。", "关闭合并换行后应无损恢复编辑态换行")
+
+        // 取消翻译后译文区不再残留「正在翻译中…」
+        panel.applyTranslationAvailability(.available)
+        panel.setTranslating(true)
+        #expect(panel.debugTranslationTextForDiagnostics.contains("正在翻译"))
+        panel.setTranslating(false)
+        #expect(!panel.debugTranslationTextForDiagnostics.contains("正在翻译"))
+    }
+
+    private func firstTextView(in view: NSView?) -> NSTextView? {
+        guard let view else { return nil }
+        if let tv = view as? NSTextView { return tv }
+        return view.subviews.lazy.compactMap { firstTextView(in: $0) }.first
+    }
+
     private func button(title: String, in view: NSView?) -> NSButton? {
         guard let view else { return nil }
         if let button = view as? NSButton, button.title == title { return button }

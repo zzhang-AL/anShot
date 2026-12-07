@@ -91,13 +91,24 @@ enum InPlaceOCRSurfacePolicy {
         case resultCard
     }
 
+    /// 判断一份 OCR 结果是否具备可用于原位覆盖的坐标框。
+    ///
+    /// 云端多模态模型（OpenAI 兼容 / Claude）不返回文本框坐标（`coordinateCapability == .unavailable`），
+    /// 此时所有行的 `boundingBox` 恒为零矩形。若强行送入原位浮窗，画布上会一片空白、无法划词也无法覆写译文；
+    /// 必须回落到经典文本卡片展示。
+    static func supportsInPlaceOverlay(for result: OCRResult) -> Bool {
+        guard result.coordinateCapability != .unavailable else { return false }
+        if result.lines.isEmpty { return true }
+        return result.lines.contains { $0.boundingBox.isNonEmpty }
+    }
+
     /// 决定本次识别结果的呈现方式。
     ///
     /// 优先级与理由：
     /// 1. **静默复制**只在「纯文本 + 非自动翻译 + 开关开启」时成立；
     ///    空结果与二维码结果必须可见，否则用户既看不到反馈也无法操作。
-    /// 2. **原位浮窗**需要源图才能把文字画回原位置；没有源图时唯一
-    ///    合理的去处是经典卡片。
+    /// 2. **原位浮窗**需要源图且结果具备可定位坐标框；无源图或云端无坐标结果
+    ///    只能回到经典卡片，避免弹出无框可划的空白画布。
     /// 3. 其余情况（含二维码、关闭原位偏好）一律走经典卡片。
     static func surface(
         result: OCRResult,
@@ -110,7 +121,10 @@ enum InPlaceOCRSurfacePolicy {
         if silentCopyEnabled, !autoTranslate, !needsInteraction {
             return .silentCopy
         }
-        if preferInPlaceOverlay, hasSourceImage, result.barcodes.isEmpty {
+        if preferInPlaceOverlay,
+           hasSourceImage,
+           result.barcodes.isEmpty,
+           supportsInPlaceOverlay(for: result) {
             return .inPlaceOverlay
         }
         return .resultCard

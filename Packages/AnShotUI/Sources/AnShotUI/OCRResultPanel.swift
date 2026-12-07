@@ -3,10 +3,12 @@
 //  AnShotUI
 //
 //  独立的现代 OCR 与翻译悬浮卡片：
-//    - 无红绿灯通透圆角浮窗，支持自由缩放、背景拖拽、跟随系统浅/深语义主题与置顶图钉；
-//    - 场景化顶栏（「文字识别」/「截图翻译」/「划词翻译」）与彩色微光泽语义徽章；
-//    - 单卡自适应布局：纯 OCR 态单区大字舒展排版；翻译态自动在同卡内展开「可编辑原文 → 语种流向条 → 高对比译文」上下对照；
-//    - 原文区支持直接编辑与 `⌘Enter` 重译、无损「合并换行」胶囊切换、二维码/条码内嵌操作卡、`⇧⌘C` 智能复制与原地「✓ 已复制」反馈。
+//    - 底层采用全域统一 `AnShotGlassSurfaceView` 原生真毛玻璃，无红绿灯圆角浮窗，
+//      支持自由缩放、背景拖拽、浅/深语义外观实时响应与置顶图钉；
+//    - 场景化清爽顶栏（「文字识别」/「截图翻译」/「划词翻译」），390pt 窄窗绝不挤压；
+//    - 单卡自适应上下对照：纯 OCR 单区大字舒展排版；翻译态展开「原文 → 可拖拽语种桥梁 → 译文」，
+//      支持拖拽中腰调整上下高度比例、一键互换语种、一键收起译文与 `⌘F` 文本内搜索；
+//    - 编辑原文后无损支持「合并换行」并实时提示重译、二维码可滚动操作卡、`⇧⌘C` 智能复制与原地反馈。
 //
 
 import AnShotCore
@@ -54,699 +56,66 @@ private final class OCRFloatingPanel: NSPanel {
     }
 }
 
-// MARK: - 现代微控件组件
+// MARK: - 可拖拽调节高度的中腰语种桥梁表面
 
-/// 顶栏 22×22 彩色微光泽圆角语义徽章（与设置侧栏共享 `AnShotTheme.drawBadgeTile` 视觉语言）。
-private final class OCRHeaderBadgeView: NSView {
+/// 软着陆中腰语种桥梁表面：
+/// - 跟随浅/深外观动态解析柔和底色；
+/// - 鼠标按住空白区上下拖拽时可实时调整原文区与译文区的高度比例，并绘制极克制的居中微握把。
+private final class OCRDraggableBridgeView: NSView {
 
-    var symbolName: String {
-        didSet { if oldValue != symbolName { needsDisplay = true } }
-    }
-
-    var badgeColor: NSColor {
-        didSet { needsDisplay = true }
-    }
-
-    init(symbolName: String, badgeColor: NSColor) {
-        self.symbolName = symbolName
-        self.badgeColor = badgeColor
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 22),
-            heightAnchor.constraint(equalToConstant: 22),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
+    var onDragDeltaY: ((CGFloat) -> Void)?
+    private var lastDragScreenY: CGFloat?
+    private var isDraggingDivider = false
 
     override var isFlipped: Bool { true }
+    /// 中腰语种桥梁条用于上下拖拽调节原文/译文比例，不能触发整窗拖动。
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        AnShotTheme.drawBadgeTile(
-            in: bounds,
-            radius: 6,
-            baseColor: badgeColor,
-            symbolName: symbolName,
-            symbolPointSize: 11,
-            symbolWeight: .semibold,
-            in: ctx
+        let isDark = AnShotTheme.isDark(for: effectiveAppearance)
+        let bg = AnShotTheme.insetBackground.withAlphaComponent(isDark ? 0.56 : 0.62)
+        ctx.setFillColor(bg.cgColor)
+        ctx.fill(bounds)
+
+        // 顶部居中极克制横向微握把，低干扰暗示可上下拖拽调比例。
+        let gripWidth: CGFloat = 28
+        let gripHeight: CGFloat = 2.5
+        let gripRect = CGRect(
+            x: bounds.midX - gripWidth / 2,
+            y: 4.5,
+            width: gripWidth,
+            height: gripHeight
         )
-    }
-}
-
-/// 顶栏置顶图钉按钮：激活态自动呈现强调色柔和圆角底 + 填充图钉。
-private final class OCRPinToggleButton: NSButton {
-
-    var isPinned: Bool = true {
-        didSet {
-            if oldValue != isPinned { needsDisplay = true }
-        }
+        let gripColor = (isDark ? NSColor.white : NSColor.black).withAlphaComponent(isDraggingDivider ? 0.36 : 0.16)
+        AnShotTheme.fillRoundedRect(gripRect, radius: gripHeight / 2, color: gripColor, in: ctx)
     }
 
-    private var isHovered = false {
-        didSet { if oldValue != isHovered { needsDisplay = true } }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeUpDown)
     }
 
-    init(target: AnyObject?, action: Selector?) {
-        super.init(frame: .zero)
-        self.target = target
-        self.action = action
-        isBordered = false
-        bezelStyle = .regularSquare
-        setButtonType(.momentaryChange)
-        focusRingType = .default
-        translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 26),
-            heightAnchor.constraint(equalToConstant: 26),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
-
-    override var focusRingMaskBounds: NSRect { bounds }
-
-    override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: bounds, xRadius: 6.5, yRadius: 6.5).fill()
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self
-        ))
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovered = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        if isPinned {
-            AnShotTheme.fillRoundedRect(
-                bounds,
-                radius: 6.5,
-                color: isHovered ? AnShotTheme.accent.withAlphaComponent(0.22) : AnShotTheme.accentSoft,
-                in: ctx
-            )
-        } else if isHovered || isHighlighted {
-            AnShotTheme.fillRoundedRect(
-                bounds,
-                radius: 6.5,
-                color: AnShotTheme.hoverSurface,
-                in: ctx
-            )
-        }
-
-        let symbolName = isPinned ? "pin.fill" : "pin"
-        let tint: NSColor = isPinned
-            ? AnShotTheme.accent
-            : (isHovered ? .labelColor : .secondaryLabelColor)
-        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
-        guard let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip)?
-            .withSymbolConfiguration(config) else { return }
-        let s = image.size
-        image.draw(in: CGRect(
-            x: bounds.midX - s.width / 2,
-            y: bounds.midY - s.height / 2,
-            width: s.width,
-            height: s.height
-        ))
-    }
-}
-
-/// 精致内嵌胶囊外壳，用于包裹无边框 `NSPopUpButton`，消除旧式灰凹凸下拉框的陈旧感。
-private final class OCRCompactPopUpContainer: NSView {
-
-    let popUp: NSPopUpButton
-
-    init(popUp: NSPopUpButton, leadingSymbol: String? = nil, minWidth: CGFloat = 78) {
-        self.popUp = popUp
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-
-        popUp.isBordered = false
-        popUp.bezelStyle = .inline
-        popUp.controlSize = .small
-        popUp.font = .systemFont(ofSize: 12, weight: .medium)
-        popUp.setContentHuggingPriority(.required, for: .horizontal)
-        popUp.translatesAutoresizingMaskIntoConstraints = false
-
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        if let leadingSymbol {
-            let icon = NSImageView()
-            let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [.secondaryLabelColor]))
-            icon.image = NSImage(systemSymbolName: leadingSymbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(config)
-            icon.translatesAutoresizingMaskIntoConstraints = false
-            stack.addArrangedSubview(icon)
-        }
-        stack.addArrangedSubview(popUp)
-        addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 25),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: leadingSymbol == nil ? 7 : 8),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        layer?.backgroundColor = AnShotTheme.insetBackground.cgColor
-        layer?.cornerRadius = 7
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = 1
-        layer?.borderColor = AnShotTheme.cardBorder.cgColor
-    }
-}
-
-/// 轻量胶囊切换按钮（用于「合并换行」无损切换，取代原生复选框）。
-private final class OCRPillToggleButton: NSButton {
-
-    var isActive: Bool {
-        get { state == .on }
-        set {
-            let next: NSControl.StateValue = newValue ? .on : .off
-            if state != next {
-                state = next
-                needsDisplay = true
-            }
-        }
-    }
-
-    private let symbolName: String
-    private var isHovered = false {
-        didSet { if oldValue != isHovered { needsDisplay = true } }
-    }
-
-    private static let height: CGFloat = 22
-    private static let radius: CGFloat = 6
-
-    init(title: String, symbolName: String, target: AnyObject?, action: Selector?) {
-        self.symbolName = symbolName
-        super.init(frame: .zero)
-        self.title = title
-        self.target = target
-        self.action = action
-        isBordered = false
-        bezelStyle = .regularSquare
-        setButtonType(.toggle)
-        focusRingType = .default
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
-
-    override var isFlipped: Bool { true }
-
-    override var intrinsicContentSize: NSSize {
-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        let textW = (title as NSString).size(withAttributes: [.font: font]).width
-        return NSSize(width: ceil(textW) + 28, height: Self.height)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self
-        ))
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovered = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let active = state == .on
-
-        let bg: NSColor
-        let border: NSColor?
-        if active {
-            bg = isHovered ? AnShotTheme.accent.withAlphaComponent(0.20) : AnShotTheme.accentSoft
-            border = AnShotTheme.accent.withAlphaComponent(0.32)
-        } else {
-            bg = isHovered ? AnShotTheme.hoverSurface : AnShotTheme.insetBackground.withAlphaComponent(0.75)
-            border = AnShotTheme.cardBorder
-        }
-
-        AnShotTheme.fillRoundedRect(bounds, radius: Self.radius, color: bg, in: ctx)
-        if let border {
-            AnShotTheme.strokeRoundedRect(bounds, radius: Self.radius, color: border, lineWidth: 1, in: ctx)
-        }
-
-        let fg: NSColor = active ? AnShotTheme.accent : (isHovered ? .labelColor : .secondaryLabelColor)
-        let font = NSFont.systemFont(ofSize: 11, weight: active ? .semibold : .medium)
-        let textAttr = NSAttributedString(string: title, attributes: [
-            .font: font,
-            .foregroundColor: fg,
-        ])
-        let textSize = textAttr.size()
-
-        let symConfig = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [fg]))
-        let icon = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(symConfig)
-        let iconW = icon?.size.width ?? 0
-        let gap: CGFloat = icon == nil ? 0 : 4
-        let totalW = iconW + gap + textSize.width
-        var x = bounds.midX - totalW / 2
-
-        if let icon {
-            let s = icon.size
-            icon.draw(in: CGRect(
-                x: x,
-                y: bounds.midY - s.height / 2,
-                width: s.width,
-                height: s.height
-            ))
-            x += s.width + gap
-        }
-        textAttr.draw(at: CGPoint(x: x, y: bounds.midY - textSize.height / 2))
-    }
-}
-
-/// 轻量化无框微操作按钮（用于「复制原文」、「复制双语」及二维码行操作），支持原地瞬态成功反馈。
-private final class OCRGhostActionButton: NSButton {
-
-    enum Style {
-        case neutral
-        case accent
-    }
-
-    private let style: Style
-    private var defaultSymbolName: String?
-    private var defaultTitle: String
-    private var isShowingSuccess = false
-    private var resetTask: Task<Void, Never>?
-
-    private var isHovered = false {
-        didSet { if oldValue != isHovered { needsDisplay = true } }
-    }
-
-    private static let height: CGFloat = 22
-    private static let radius: CGFloat = 6
-
-    init(
-        title: String,
-        symbolName: String? = nil,
-        style: Style = .neutral,
-        target: AnyObject?,
-        action: Selector?
-    ) {
-        self.defaultTitle = title
-        self.defaultSymbolName = symbolName
-        self.style = style
-        super.init(frame: .zero)
-        self.title = title
-        self.target = target
-        self.action = action
-        isBordered = false
-        bezelStyle = .regularSquare
-        setButtonType(.momentaryChange)
-        focusRingType = .default
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
-
-    override var isFlipped: Bool { true }
-
-    /// 触发原地「已复制」微反馈，1.2 秒后自动恢复默认态。
-    func flashCopiedFeedback() {
-        resetTask?.cancel()
-        isShowingSuccess = true
-        invalidateIntrinsicContentSize()
-        needsDisplay = true
-        resetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard !Task.isCancelled, let self else { return }
-            self.isShowingSuccess = false
-            self.invalidateIntrinsicContentSize()
-            self.needsDisplay = true
-        }
-    }
-
-    func resetFeedback() {
-        resetTask?.cancel()
-        resetTask = nil
-        if isShowingSuccess {
-            isShowingSuccess = false
-            invalidateIntrinsicContentSize()
-            needsDisplay = true
-        }
-    }
-
-    private var activeTitle: String {
-        isShowingSuccess ? "已复制" : defaultTitle
-    }
-
-    private var activeSymbol: String? {
-        isShowingSuccess ? "checkmark" : defaultSymbolName
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let font = NSFont.systemFont(ofSize: 11.5, weight: style == .accent ? .semibold : .medium)
-        let w = (activeTitle as NSString).size(withAttributes: [.font: font]).width
-        let iconExtra: CGFloat = activeSymbol == nil ? 0 : 15
-        return NSSize(width: ceil(w) + iconExtra + 14, height: Self.height)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self
-        ))
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovered = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-
-        let bg: NSColor?
-        let fg: NSColor
-        if isShowingSuccess {
-            bg = AnShotTheme.success.withAlphaComponent(0.14)
-            fg = AnShotTheme.dynamic(
-                light: NSColor(srgbRed: 0.08, green: 0.50, blue: 0.28, alpha: 1),
-                dark: NSColor(srgbRed: 0.36, green: 0.88, blue: 0.56, alpha: 1)
-            )
-        } else {
-            switch style {
-            case .neutral:
-                bg = (isHovered || isHighlighted) ? AnShotTheme.hoverSurface : nil
-                fg = isHovered ? .labelColor : .secondaryLabelColor
-            case .accent:
-                bg = isHovered
-                    ? AnShotTheme.accent.withAlphaComponent(0.20)
-                    : AnShotTheme.accentSoft
-                fg = AnShotTheme.accent
-            }
-        }
-
-        if let bg {
-            AnShotTheme.fillRoundedRect(bounds, radius: Self.radius, color: bg, in: ctx)
-        }
-
-        let font = NSFont.systemFont(ofSize: 11.5, weight: (style == .accent || isShowingSuccess) ? .semibold : .medium)
-        let attr = NSAttributedString(string: activeTitle, attributes: [
-            .font: font,
-            .foregroundColor: fg,
-        ])
-        let textSize = attr.size()
-
-        var icon: NSImage?
-        if let sym = activeSymbol {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [fg]))
-            icon = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?
-                .withSymbolConfiguration(cfg)
-        }
-
-        let iconW = icon?.size.width ?? 0
-        let gap: CGFloat = icon == nil ? 0 : 4
-        let totalW = iconW + gap + textSize.width
-        var x = bounds.midX - totalW / 2
-
-        if let icon {
-            let s = icon.size
-            icon.draw(in: CGRect(
-                x: x,
-                y: bounds.midY - s.height / 2,
-                width: s.width,
-                height: s.height
-            ))
-            x += s.width + gap
-        }
-        attr.draw(at: CGPoint(x: x, y: bounds.midY - textSize.height / 2))
-    }
-}
-
-/// 底栏主操作按钮：支持带图标的强调色主按钮、次要按钮，以及原地「✓ 已复制」绿色瞬态反馈。
-private final class OCRFooterButton: NSButton {
-
-    enum Emphasis {
-        case primary
-        case secondary
-    }
-
-    private let emphasis: Emphasis
-    private var defaultSymbolName: String?
-    private var isShowingSuccess = false
-    private var resetTask: Task<Void, Never>?
-
-    private var isHovered = false {
-        didSet { if oldValue != isHovered { needsDisplay = true } }
-    }
-
-    static let height: CGFloat = 30
-    private static let radius: CGFloat = 8
-    private static let horizontalPadding: CGFloat = 14
-
-    init(
-        title: String,
-        symbolName: String? = nil,
-        emphasis: Emphasis,
-        target: AnyObject?,
-        action: Selector?
-    ) {
-        self.emphasis = emphasis
-        self.defaultSymbolName = symbolName
-        super.init(frame: .zero)
-        self.title = title
-        self.target = target
-        self.action = action
-        isBordered = false
-        bezelStyle = .regularSquare
-        setButtonType(.momentaryChange)
-        focusRingType = .default
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
-
-    override var isFlipped: Bool { true }
-
-    override var title: String {
-        didSet {
-            if oldValue != title {
-                invalidateIntrinsicContentSize()
-                needsDisplay = true
-            }
-        }
-    }
-
-    override var isEnabled: Bool {
-        didSet { if oldValue != isEnabled { needsDisplay = true } }
-    }
-
-    override var isHighlighted: Bool {
-        didSet { if oldValue != isHighlighted { needsDisplay = true } }
-    }
-
-    func setSymbolName(_ symbol: String?) {
-        guard defaultSymbolName != symbol else { return }
-        defaultSymbolName = symbol
-        invalidateIntrinsicContentSize()
+    override func mouseDown(with event: NSEvent) {
+        isDraggingDivider = true
+        lastDragScreenY = NSEvent.mouseLocation.y
         needsDisplay = true
     }
 
-    func flashCopiedFeedback() {
-        resetTask?.cancel()
-        isShowingSuccess = true
-        invalidateIntrinsicContentSize()
+    override func mouseDragged(with event: NSEvent) {
+        guard isDraggingDivider, let lastY = lastDragScreenY else { return }
+        let currentY = NSEvent.mouseLocation.y
+        // 屏幕 Y 向上为正；向下拖（currentY 变小）意味着原文区变高（delta > 0）。
+        let delta = lastY - currentY
+        lastDragScreenY = currentY
+        if abs(delta) > 0.25 {
+            onDragDeltaY?(delta)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        isDraggingDivider = false
+        lastDragScreenY = nil
         needsDisplay = true
-        resetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard !Task.isCancelled, let self else { return }
-            self.isShowingSuccess = false
-            self.invalidateIntrinsicContentSize()
-            self.needsDisplay = true
-        }
-    }
-
-    func resetFeedback() {
-        resetTask?.cancel()
-        resetTask = nil
-        if isShowingSuccess {
-            isShowingSuccess = false
-            invalidateIntrinsicContentSize()
-            needsDisplay = true
-        }
-    }
-
-    private var displayTitle: String {
-        isShowingSuccess ? "已复制" : title
-    }
-
-    private var displaySymbol: String? {
-        isShowingSuccess ? "checkmark" : defaultSymbolName
-    }
-
-    private var textFont: NSFont {
-        .systemFont(ofSize: 12.5, weight: emphasis == .primary ? .semibold : .medium)
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let textW = (displayTitle as NSString).size(withAttributes: [.font: textFont]).width
-        let symW: CGFloat = displaySymbol == nil ? 0 : 17
-        return NSSize(width: max(76, ceil(textW) + symW + Self.horizontalPadding * 2), height: Self.height)
-    }
-
-    override var focusRingMaskBounds: NSRect { bounds }
-
-    override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: bounds, xRadius: Self.radius, yRadius: Self.radius).fill()
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self
-        ))
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovered = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let stateAlpha: CGFloat = isEnabled ? (isHighlighted ? 0.78 : 1.0) : 0.42
-
-        let bg: NSColor
-        let border: NSColor?
-        let fg: NSColor
-
-        if isShowingSuccess {
-            bg = AnShotTheme.success
-            border = nil
-            fg = .white
-        } else {
-            switch emphasis {
-            case .primary:
-                bg = AnShotTheme.accent.withAlphaComponent(isHovered ? 0.90 : 1.0)
-                border = nil
-                fg = AnShotTheme.onAccent
-            case .secondary:
-                bg = isHovered ? AnShotTheme.hoverSurface : AnShotTheme.cardBackground
-                border = AnShotTheme.cardBorder
-                fg = .labelColor
-            }
-        }
-
-        AnShotTheme.fillRoundedRect(
-            bounds,
-            radius: Self.radius,
-            color: bg.withAlphaComponent(bg.alphaComponent * stateAlpha),
-            in: ctx
-        )
-        if let border {
-            AnShotTheme.strokeRoundedRect(
-                bounds,
-                radius: Self.radius,
-                color: border.withAlphaComponent(border.alphaComponent * (isEnabled ? 1 : 0.45)),
-                lineWidth: 1,
-                in: ctx
-            )
-        }
-
-        let textColor = isEnabled ? fg : fg.withAlphaComponent(0.48)
-        let attr = NSAttributedString(string: displayTitle, attributes: [
-            .font: textFont,
-            .foregroundColor: textColor,
-        ])
-        let textSize = attr.size()
-
-        var icon: NSImage?
-        if let sym = displaySymbol {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [textColor]))
-            icon = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?
-                .withSymbolConfiguration(cfg)
-        }
-
-        let iconW = icon?.size.width ?? 0
-        let gap: CGFloat = icon == nil ? 0 : 5
-        let totalW = iconW + gap + textSize.width
-        var x = bounds.midX - totalW / 2
-
-        if let icon {
-            let s = icon.size
-            icon.draw(in: CGRect(
-                x: x,
-                y: bounds.midY - s.height / 2,
-                width: s.width,
-                height: s.height
-            ))
-            x += s.width + gap
-        }
-        attr.draw(at: CGPoint(x: x, y: bounds.midY - textSize.height / 2))
-    }
-}
-
-/// 软着陆中腰语种桥梁表面（跟随系统明暗主题动态刷新）。
-private final class OCRBridgeSurfaceView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        layer?.backgroundColor = AnShotTheme.insetBackground.withAlphaComponent(0.68).cgColor
     }
 }
 
@@ -764,10 +133,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     /// 浮窗默认初始尺寸（纯 OCR 态清爽紧凑，翻译展开态自动适度拉高）。
-    static let defaultSize = CGSize(width: 480, height: 396)
+    static let defaultSize = CGSize(width: 492, height: 404)
     /// 浮窗允许缩放的最小尺寸。
     static let minimumSize = CGSize(width: 390, height: 270)
     private static let margin: CGFloat = 14
+    private static let defaultSourceHeightRatio: CGFloat = 0.40
 
     /// 语义徽章配色：OCR 青碧、翻译珊瑚粉（与设置页导航语义色严格一致）。
     private static let ocrBadgeColor = NSColor(srgbRed: 0.08, green: 0.64, blue: 0.60, alpha: 1)
@@ -799,56 +169,64 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var onOpenOCRSettings: (() -> Void)?
     /// 加载态「取消」：中止本次识别并收起面板。
     var onCancelOCR: (() -> Void)?
-    /// 「原位查看」：切回原位覆盖浮窗（仅持有源图上下文时展示入口）。
+    /// 「原位查看」：切回原位覆盖浮窗（仅持有源图且结果具备精确坐标时展示入口）。
     var onShowInPlaceOverlay: (() -> Void)?
     var onClose: (() -> Void)?
 
     // MARK: - 视图与控件
 
     private let panel: OCRFloatingPanel
+    private let glassContent = AnShotGlassSurfaceView(
+        cornerRadius: AnShotTheme.floatingRadius,
+        isSecondaryPanel: true,
+        drawsTopHighlight: false
+    )
 
     // 顶栏
     private let headerBadgeView = OCRHeaderBadgeView(symbolName: "text.viewfinder", badgeColor: ocrBadgeColor)
     private let headerTitleLabel = NSTextField(labelWithString: "文字识别")
-    private let ocrLanguagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
-    private var ocrLanguageContainer: OCRCompactPopUpContainer!
-    private var pinOnTopButton: OCRPinToggleButton!
+    private let headerDivider = OCRVerticalDivider(height: 14)
+    private var showInPlaceOverlayButton: OCRPillButton!
+    private var pinOnTopButton: OCRPillButton!
     private var closeHeaderButton: SettingsIconButton!
-    /// 「原位查看」入口：默认隐藏，由持有源图的调用方按上下文开启。
-    private var showInPlaceOverlayButton: OCRGhostActionButton!
 
-    // 二维码卡片容器
+    // 二维码卡片容器（带限高滚动，避免多码挤扁正文区）
+    private let barcodeScrollView = NSScrollView()
     private let barcodeStackView = NSStackView()
+    private var barcodeHeightConstraint: NSLayoutConstraint!
 
     // 主统一卡片内部
     private let mainCard = ThemedSurfaceView(kind: .card, cornerRadius: AnShotTheme.cardRadius)
 
     // 原文区（上半区）
     private let sourceHeaderLabel = NSTextField(labelWithString: "原文")
-    private var mergeLineBreaksButton: OCRPillToggleButton!
-    private var copyOriginalButton: OCRGhostActionButton!
+    private let ocrLanguagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var ocrLanguageContainer: OCRCompactPopUpContainer!
+    private var mergeLineBreaksButton: OCRPillButton!
+    private var copyOriginalButton: OCRPillButton!
     private let sourceScrollView = NSScrollView()
     private let sourceTextView = NSTextView()
+    private var sourceSectionHeightConstraint: NSLayoutConstraint!
     private var sourceScrollMinHeightConstraint: NSLayoutConstraint!
-    private var sourceScrollMaxHeightConstraint: NSLayoutConstraint!
 
-    // 中腰语种桥梁条（仅翻译展开态可见）
+    // 中腰语种桥梁条（仅翻译展开态可见，支持上下拖拽调比例）
     private let bridgeTopDivider = SettingsRowDivider()
-    private let translationBridgeView = OCRBridgeSurfaceView()
+    private let translationBridgeView = OCRDraggableBridgeView()
     private let bridgeBottomDivider = SettingsRowDivider()
     private let bridgeLanguageStack = NSStackView()
     private let sourceLanguagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private var sourceLanguageContainer: OCRCompactPopUpContainer!
-    private let bridgeArrowIcon = NSImageView()
+    private var swapLanguagesButton: OCRPillButton!
     private let languagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private var targetLanguageContainer: OCRCompactPopUpContainer!
-    private let bridgeStatusLabel = NSTextField(labelWithString: "")
+    private let bridgeStatusIndicator = OCRStatusIndicatorView()
 
     // 译文区（下半区，翻译展开态主角）
     private let translationSectionView = NSView()
     private let translationHeaderLabel = NSTextField(labelWithString: "译文")
     private let translationSpinner = NSProgressIndicator()
-    private var copyBilingualButton: OCRGhostActionButton!
+    private var copyBilingualButton: OCRPillButton!
+    private var collapseTranslationButton: OCRPillButton!
     private let translationScrollView = NSScrollView()
     private let translationTextView = NSTextView()
 
@@ -860,22 +238,24 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private let overlayLabel = NSTextField(wrappingLabelWithString: "")
     private let statusDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let statusActionRow = NSStackView()
-    private var cancelOCRButton: OCRGhostActionButton!
-    private var retryOCRButton: OCRFooterButton!
-    private var fallbackOCRButton: OCRFooterButton!
-    private var openOCRSettingsButton: OCRFooterButton!
+    private var cancelOCRButton: OCRPillButton!
+    private var retryOCRButton: OCRPillButton!
+    private var fallbackOCRButton: OCRPillButton!
+    private var openOCRSettingsButton: OCRPillButton!
 
     // 底部动作条
     private let footerRow = NSStackView()
-    private var copyButton: OCRFooterButton!
+    private var copyButton: OCRPillButton!
     private let footerRightStack = NSStackView()
-    private var translateButton: OCRFooterButton!
+    private var translateButton: OCRPillButton!
 
     // MARK: - 状态模型
 
     private var lastOCRResult: OCRResult?
     private var rawOriginalText = ""
     private var editedOriginalText: String?
+    /// 编辑态下点击「合并换行」前的备份，确保编辑过原文后依然能无损开关合并换行。
+    private var unmergedEditedOriginalText: String?
     private var translationResult: TranslationResult?
     private var displayMode: DisplayMode = .original
     private var displayedBarcodes: [BarcodeItem] = []
@@ -883,6 +263,9 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private var isTextOnlyMode = false
     private var isTranslationSectionExpanded = false
     private var translationErrorMessage: String?
+    private var isSourceEditedSinceTranslation = false
+    /// 翻译展开态原文区高度比例（支持拖拽中腰动态微调，限制在 0.24...0.68）。
+    private var sourceHeightRatio: CGFloat = OCRResultPanel.defaultSourceHeightRatio
 
     private var translationAvailability: TranslationAvailability = .unknown
     private var isTranslating = false
@@ -900,6 +283,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     // MARK: - 只读状态属性（对外及单测契约）
 
     var isVisible: Bool { panel.isVisible }
+
+    /// 窗口当前屏幕 frame（切换到原位浮窗时用于原地衔接，避免窗口乱飞）。
+    var currentFrameForTransfer: CGRect? {
+        panel.isVisible ? panel.frame : nil
+    }
 
     /// 当前逻辑展示文本（严格兼容 `.original` / `.translation` / `.bilingual` 三态契约）。
     var text: String {
@@ -920,7 +308,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     var isLoadingForDiagnostics: Bool { !statusOverlay.isHidden }
-    var isMergeLineBreaksEnabled: Bool { mergeLineBreaksButton.isActive }
+    var isMergeLineBreaksEnabled: Bool { mergeLineBreaksButton.isActiveState }
     var currentBarcodes: [BarcodeItem] { displayedBarcodes }
 
     // MARK: - 初始化
@@ -934,7 +322,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         )
         super.init()
 
-        // 透明隐藏标题栏与系统红绿灯，保留原生阴影、现代圆角与自由拖拽缩放。
         panel.title = "文字识别"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -946,9 +333,9 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         panel.minSize = Self.minimumSize
         panel.hidesOnDeactivate = false
         panel.hasShadow = true
-        // 跟随系统与用户设置的全局浅/深外观。
         panel.appearance = nil
         panel.backgroundColor = .clear
+        panel.isOpaque = false
         panel.delegate = self
 
         for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
@@ -965,26 +352,35 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     // MARK: - 构建界面
 
     private func buildUI() {
-        let content = ThemedSurfaceView(kind: .windowBackground)
+        glassContent.translatesAutoresizingMaskIntoConstraints = false
+        panel.contentView = glassContent
 
-        // ── 1. 场景化顶栏 ──────────────────────────────────────
+        // ── 1. 场景化清爽顶栏 ──────────────────────────────────
         headerTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         headerTitleLabel.textColor = .labelColor
         headerTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        for lang in OCRLanguagePreference.allCases {
-            ocrLanguagePopUp.addItem(withTitle: lang.displayName)
-        }
-        ocrLanguagePopUp.target = self
-        ocrLanguagePopUp.action = #selector(handleOCRLanguageChanged)
-        ocrLanguagePopUp.toolTip = "切换 OCR 识别语言（持有原图时立即重新识别）"
-        ocrLanguageContainer = OCRCompactPopUpContainer(
-            popUp: ocrLanguagePopUp,
-            leadingSymbol: "globe",
-            minWidth: 92
+        showInPlaceOverlayButton = OCRPillButton(
+            title: "原位查看",
+            symbolName: "rectangle.on.rectangle",
+            style: .subtle,
+            size: .compact,
+            target: self,
+            action: #selector(handleShowInPlaceOverlay)
         )
+        showInPlaceOverlayButton.toolTip = "在截图上原位划词并叠放译文"
+        showInPlaceOverlayButton.isHidden = true
+        headerDivider.isHidden = true
 
-        pinOnTopButton = OCRPinToggleButton(target: self, action: #selector(handleToggleAlwaysOnTop))
+        pinOnTopButton = OCRPillButton(
+            title: "",
+            symbolName: "pin.fill",
+            style: .ghost,
+            size: .toolbar,
+            target: self,
+            action: #selector(handleToggleAlwaysOnTop)
+        )
+        pinOnTopButton.setAccessibilityLabel("置顶")
         refreshPinOnTopButton()
 
         closeHeaderButton = SettingsIconButton(
@@ -994,16 +390,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             action: #selector(handleCloseButton)
         )
 
-        showInPlaceOverlayButton = OCRGhostActionButton(
-            title: "原位查看",
-            symbolName: "rectangle.on.rectangle",
-            style: .accent,
-            target: self,
-            action: #selector(handleShowInPlaceOverlay)
-        )
-        showInPlaceOverlayButton.toolTip = "在截图上原位查看识别与翻译"
-        showInPlaceOverlayButton.isHidden = true
-
         let headerSpacer = NSView()
         headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -1012,45 +398,85 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             headerTitleLabel,
             headerSpacer,
             showInPlaceOverlayButton,
-            ocrLanguageContainer,
+            headerDivider,
             pinOnTopButton,
             closeHeaderButton,
         ])
         topBar.orientation = .horizontal
         topBar.alignment = .centerY
-        topBar.spacing = 7
+        topBar.spacing = 6
         topBar.setCustomSpacing(8, after: headerBadgeView)
         topBar.translatesAutoresizingMaskIntoConstraints = false
 
-        // ── 2. 二维码 / 条码内嵌卡片栈 ─────────────────────────
+        // ── 2. 二维码 / 条码内嵌卡片栈（限高滚动，绝不压扁正文） ──
         barcodeStackView.orientation = .vertical
         barcodeStackView.alignment = .leading
         barcodeStackView.spacing = 6
-        barcodeStackView.isHidden = true
         barcodeStackView.translatesAutoresizingMaskIntoConstraints = false
 
-        // ── 3. 主统一卡片（单卡上下对照容器） ──────────────────
+        let barcodeClipContainer = FlippedDocumentView()
+        barcodeClipContainer.translatesAutoresizingMaskIntoConstraints = false
+        barcodeClipContainer.addSubview(barcodeStackView)
+        NSLayoutConstraint.activate([
+            barcodeStackView.topAnchor.constraint(equalTo: barcodeClipContainer.topAnchor),
+            barcodeStackView.leadingAnchor.constraint(equalTo: barcodeClipContainer.leadingAnchor),
+            barcodeStackView.trailingAnchor.constraint(equalTo: barcodeClipContainer.trailingAnchor),
+            barcodeStackView.bottomAnchor.constraint(equalTo: barcodeClipContainer.bottomAnchor),
+        ])
+
+        barcodeScrollView.hasVerticalScroller = true
+        barcodeScrollView.autohidesScrollers = true
+        barcodeScrollView.drawsBackground = false
+        barcodeScrollView.borderType = .noBorder
+        barcodeScrollView.documentView = barcodeClipContainer
+        barcodeScrollView.isHidden = true
+        barcodeScrollView.translatesAutoresizingMaskIntoConstraints = false
+        barcodeHeightConstraint = barcodeScrollView.heightAnchor.constraint(equalToConstant: 0)
+        barcodeHeightConstraint.isActive = true
+
+        barcodeClipContainer.widthAnchor.constraint(equalTo: barcodeScrollView.contentView.widthAnchor).isActive = true
+
+        // ── 3. 主统一卡片（单卡上下对照容器，严格按圆角裁剪子层防毛刺） ──
         mainCard.translatesAutoresizingMaskIntoConstraints = false
+        mainCard.layer?.masksToBounds = true
         mainCard.setContentHuggingPriority(.defaultLow, for: .vertical)
         mainCard.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         // 3a. 原文区（上半区）
-        sourceHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        sourceHeaderLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
         sourceHeaderLabel.textColor = .secondaryLabelColor
-        sourceHeaderLabel.setContentHuggingPriority(.required, for: .horizontal)
+        sourceHeaderLabel.lineBreakMode = .byTruncatingTail
+        sourceHeaderLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        sourceHeaderLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        mergeLineBreaksButton = OCRPillToggleButton(
+        for lang in OCRLanguagePreference.allCases {
+            ocrLanguagePopUp.addItem(withTitle: lang.displayName)
+        }
+        ocrLanguagePopUp.target = self
+        ocrLanguagePopUp.action = #selector(handleOCRLanguageChanged)
+        ocrLanguagePopUp.toolTip = "切换本机 OCR 识别语言（持有原图时立即重新识别）"
+        ocrLanguageContainer = OCRCompactPopUpContainer(
+            popUp: ocrLanguagePopUp,
+            leadingSymbol: "globe",
+            minWidth: 74,
+            height: 24
+        )
+
+        mergeLineBreaksButton = OCRPillButton(
             title: "合并换行",
             symbolName: "text.alignleft",
+            style: .subtle,
+            size: .compact,
             target: self,
             action: #selector(handleMergeLineBreaksToggled)
         )
         mergeLineBreaksButton.toolTip = "无损合并段内硬换行，保留空行与原文结构"
 
-        copyOriginalButton = OCRGhostActionButton(
+        copyOriginalButton = OCRPillButton(
             title: "复制原文",
             symbolName: "doc.on.doc",
-            style: .neutral,
+            style: .ghost,
+            size: .compact,
             target: self,
             action: #selector(handleCopyOriginal)
         )
@@ -1062,6 +488,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         let sourceHeaderRow = NSStackView(views: [
             sourceHeaderLabel,
             sourceHeaderSpacer,
+            ocrLanguageContainer,
             mergeLineBreaksButton,
             copyOriginalButton,
         ])
@@ -1070,7 +497,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         sourceHeaderRow.spacing = 6
         sourceHeaderRow.translatesAutoresizingMaskIntoConstraints = false
 
-        configureTextView(sourceTextView, editable: true, fontSize: 14, lineHeightMultiple: 1.44)
+        configureTextView(sourceTextView, editable: true, fontSize: 14, lineHeightMultiple: 1.46)
         sourceTextView.delegate = self
 
         sourceScrollView.hasVerticalScroller = true
@@ -1088,13 +515,14 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         sourceSection.addSubview(sourceScrollView)
 
         sourceScrollMinHeightConstraint = sourceScrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 120)
-        sourceScrollMaxHeightConstraint = sourceScrollView.heightAnchor.constraint(lessThanOrEqualToConstant: 118)
-        sourceScrollMaxHeightConstraint.isActive = false
+        sourceSectionHeightConstraint = sourceSection.heightAnchor.constraint(equalToConstant: 148)
+        sourceSectionHeightConstraint.priority = NSLayoutConstraint.Priority(740)
+        sourceSectionHeightConstraint.isActive = false
 
         NSLayoutConstraint.activate([
-            sourceHeaderRow.topAnchor.constraint(equalTo: sourceSection.topAnchor, constant: 10),
-            sourceHeaderRow.leadingAnchor.constraint(equalTo: sourceSection.leadingAnchor, constant: 13),
-            sourceHeaderRow.trailingAnchor.constraint(equalTo: sourceSection.trailingAnchor, constant: -11),
+            sourceHeaderRow.topAnchor.constraint(equalTo: sourceSection.topAnchor, constant: 9),
+            sourceHeaderRow.leadingAnchor.constraint(equalTo: sourceSection.leadingAnchor, constant: 12),
+            sourceHeaderRow.trailingAnchor.constraint(equalTo: sourceSection.trailingAnchor, constant: -10),
 
             sourceScrollView.topAnchor.constraint(equalTo: sourceHeaderRow.bottomAnchor, constant: 4),
             sourceScrollView.leadingAnchor.constraint(equalTo: sourceSection.leadingAnchor, constant: 6),
@@ -1103,46 +531,43 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             sourceScrollMinHeightConstraint,
         ])
 
-        // 3b. 中腰语种流向桥梁条（自动检测 → 简体中文 + 状态）
+        // 3b. 中腰语种流向桥梁条（自动检测 ⇄ 简体中文 + 状态，支持拖拽调比例）
         sourceLanguagePopUp.addItems(withTitles: Self.sourceLanguages.map(\.name))
         sourceLanguagePopUp.target = self
         sourceLanguagePopUp.action = #selector(handleTranslationLanguageChanged)
         sourceLanguagePopUp.toolTip = "源语言（默认自动检测）"
-        sourceLanguageContainer = OCRCompactPopUpContainer(popUp: sourceLanguagePopUp, minWidth: 74)
+        sourceLanguageContainer = OCRCompactPopUpContainer(popUp: sourceLanguagePopUp, minWidth: 74, height: 24)
 
-        let arrowConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [.secondaryLabelColor]))
-        bridgeArrowIcon.image = NSImage(systemSymbolName: "arrow.right", accessibilityDescription: "翻译为")?
-            .withSymbolConfiguration(arrowConfig)
-        bridgeArrowIcon.setContentHuggingPriority(.required, for: .horizontal)
-        bridgeArrowIcon.translatesAutoresizingMaskIntoConstraints = false
+        swapLanguagesButton = OCRPillButton(
+            title: "",
+            symbolName: "arrow.right",
+            style: .ghost,
+            size: .compact,
+            target: self,
+            action: #selector(handleSwapLanguages)
+        )
+        swapLanguagesButton.toolTip = "互换源语言与目标语言"
+        swapLanguagesButton.setAccessibilityLabel("互换语言")
 
         languagePopUp.addItems(withTitles: Self.targetLanguages.map(\.name))
         languagePopUp.target = self
         languagePopUp.action = #selector(handleTranslationLanguageChanged)
         languagePopUp.toolTip = "目标语言"
-        targetLanguageContainer = OCRCompactPopUpContainer(popUp: languagePopUp, minWidth: 80)
-
-        bridgeStatusLabel.font = .systemFont(ofSize: 11.5)
-        bridgeStatusLabel.textColor = .secondaryLabelColor
-        bridgeStatusLabel.lineBreakMode = .byTruncatingTail
-        bridgeStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        bridgeStatusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        bridgeStatusLabel.alignment = .right
+        targetLanguageContainer = OCRCompactPopUpContainer(popUp: languagePopUp, minWidth: 78, height: 24)
 
         bridgeLanguageStack.orientation = .horizontal
         bridgeLanguageStack.alignment = .centerY
-        bridgeLanguageStack.spacing = 6
+        bridgeLanguageStack.spacing = 4
         bridgeLanguageStack.setContentHuggingPriority(.required, for: .horizontal)
         bridgeLanguageStack.translatesAutoresizingMaskIntoConstraints = false
         bridgeLanguageStack.addArrangedSubview(sourceLanguageContainer)
-        bridgeLanguageStack.addArrangedSubview(bridgeArrowIcon)
+        bridgeLanguageStack.addArrangedSubview(swapLanguagesButton)
 
         let bridgeSpacer = NSView()
         bridgeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         bridgeSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let bridgeRow = NSStackView(views: [bridgeLanguageStack, bridgeSpacer, bridgeStatusLabel])
+        let bridgeRow = NSStackView(views: [bridgeLanguageStack, bridgeSpacer, bridgeStatusIndicator])
         bridgeRow.orientation = .horizontal
         bridgeRow.alignment = .centerY
         bridgeRow.spacing = 8
@@ -1150,16 +575,19 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         translationBridgeView.translatesAutoresizingMaskIntoConstraints = false
         translationBridgeView.wantsLayer = true
+        translationBridgeView.onDragDeltaY = { [weak self] delta in
+            self?.adjustSplitByDragging(deltaY: delta)
+        }
         translationBridgeView.addSubview(bridgeRow)
         NSLayoutConstraint.activate([
-            translationBridgeView.heightAnchor.constraint(equalToConstant: 36),
+            translationBridgeView.heightAnchor.constraint(equalToConstant: 44),
             bridgeRow.leadingAnchor.constraint(equalTo: translationBridgeView.leadingAnchor, constant: 12),
             bridgeRow.trailingAnchor.constraint(equalTo: translationBridgeView.trailingAnchor, constant: -12),
-            bridgeRow.centerYAnchor.constraint(equalTo: translationBridgeView.centerYAnchor),
+            bridgeRow.centerYAnchor.constraint(equalTo: translationBridgeView.centerYAnchor, constant: 3.5),
         ])
 
         // 3c. 译文区（下半区，视觉主角）
-        translationHeaderLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        translationHeaderLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
         translationHeaderLabel.textColor = AnShotTheme.accent
         translationHeaderLabel.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -1169,15 +597,28 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         translationSpinner.isHidden = true
         translationSpinner.translatesAutoresizingMaskIntoConstraints = false
 
-        copyBilingualButton = OCRGhostActionButton(
+        copyBilingualButton = OCRPillButton(
             title: "复制双语",
-            symbolName: "text.justify.left",
-            style: .neutral,
+            symbolName: "rectangle.split.1x2",
+            style: .ghost,
+            size: .compact,
             target: self,
             action: #selector(handleCopyBilingual)
         )
         copyBilingualButton.toolTip = "复制逐段原文与译文对照"
         copyBilingualButton.isHidden = true
+
+        collapseTranslationButton = OCRPillButton(
+            title: "",
+            symbolName: "chevron.up",
+            style: .subtle,
+            size: .compact,
+            target: self,
+            action: #selector(handleCollapseTranslation)
+        )
+        collapseTranslationButton.toolTip = "收起译文区，回到纯原文视图"
+        collapseTranslationButton.setAccessibilityLabel("收起译文")
+        collapseTranslationButton.isHidden = true
 
         let transHeaderSpacer = NSView()
         transHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1186,13 +627,14 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             translationSpinner,
             transHeaderSpacer,
             copyBilingualButton,
+            collapseTranslationButton,
         ])
         transHeaderRow.orientation = .horizontal
         transHeaderRow.alignment = .centerY
         transHeaderRow.spacing = 6
         transHeaderRow.translatesAutoresizingMaskIntoConstraints = false
 
-        configureTextView(translationTextView, editable: false, fontSize: 15, lineHeightMultiple: 1.48)
+        configureTextView(translationTextView, editable: false, fontSize: 15, lineHeightMultiple: 1.50)
 
         translationScrollView.hasVerticalScroller = true
         translationScrollView.autohidesScrollers = true
@@ -1209,9 +651,9 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         translationSectionView.addSubview(translationScrollView)
 
         NSLayoutConstraint.activate([
-            transHeaderRow.topAnchor.constraint(equalTo: translationSectionView.topAnchor, constant: 10),
-            transHeaderRow.leadingAnchor.constraint(equalTo: translationSectionView.leadingAnchor, constant: 13),
-            transHeaderRow.trailingAnchor.constraint(equalTo: translationSectionView.trailingAnchor, constant: -11),
+            transHeaderRow.topAnchor.constraint(equalTo: translationSectionView.topAnchor, constant: 9),
+            transHeaderRow.leadingAnchor.constraint(equalTo: translationSectionView.leadingAnchor, constant: 12),
+            transHeaderRow.trailingAnchor.constraint(equalTo: translationSectionView.trailingAnchor, constant: -10),
 
             translationScrollView.topAnchor.constraint(equalTo: transHeaderRow.bottomAnchor, constant: 4),
             translationScrollView.leadingAnchor.constraint(equalTo: translationSectionView.leadingAnchor, constant: 6),
@@ -1247,9 +689,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             translationSectionView.widthAnchor.constraint(equalTo: cardStack.widthAnchor),
         ])
 
-        // 加载 / 失败遮罩覆盖整个主卡片：
-        // 加载态 = 转圈 + 说明 + 克制的「取消」；失败态 = 语义图标 + 标题/说明 + 操作按钮行。
-        // 所有控件沿用本面板既有的 `AnShotTheme` 与 OCR 按钮体系，不引入系统灰框按钮。
+        // 加载 / 失败遮罩覆盖整个主卡片
         statusOverlay.isHidden = true
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
         mainCard.addSubview(statusOverlay)
@@ -1264,7 +704,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         progressIndicator.translatesAutoresizingMaskIntoConstraints = false
 
         overlayLabel.alignment = .center
-        overlayLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        overlayLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         overlayLabel.textColor = .secondaryLabelColor
         overlayLabel.lineBreakMode = .byWordWrapping
         overlayLabel.maximumNumberOfLines = 2
@@ -1275,45 +715,49 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         statusDetailLabel.alignment = .center
         statusDetailLabel.font = .systemFont(ofSize: 11.5)
         statusDetailLabel.textColor = .secondaryLabelColor
-        statusDetailLabel.lineBreakMode = .byTruncatingTail
+        statusDetailLabel.lineBreakMode = .byWordWrapping
         statusDetailLabel.maximumNumberOfLines = 3
         statusDetailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusDetailLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        cancelOCRButton = OCRGhostActionButton(
+        cancelOCRButton = OCRPillButton(
             title: "取消",
             symbolName: "xmark",
-            style: .neutral,
+            style: .subtle,
+            size: .compact,
             target: self,
             action: #selector(handleCancelOCR)
         )
         cancelOCRButton.toolTip = "取消本次文字识别"
         cancelOCRButton.isHidden = true
 
-        retryOCRButton = OCRFooterButton(
+        retryOCRButton = OCRPillButton(
             title: "重试",
             symbolName: "arrow.clockwise",
-            emphasis: .primary,
+            style: .primary,
+            size: .toolbar,
             target: self,
             action: #selector(handleRetryOCR)
         )
         retryOCRButton.toolTip = "按当前设置重新识别这张原图"
         retryOCRButton.isHidden = true
 
-        fallbackOCRButton = OCRFooterButton(
+        fallbackOCRButton = OCRPillButton(
             title: "改用本机识别",
             symbolName: "desktopcomputer",
-            emphasis: .secondary,
+            style: .subtle,
+            size: .toolbar,
             target: self,
             action: #selector(handleFallbackToSystemOCR)
         )
         fallbackOCRButton.toolTip = "本次改用本机 Apple Vision 识别，不修改长期偏好"
         fallbackOCRButton.isHidden = true
 
-        openOCRSettingsButton = OCRFooterButton(
+        openOCRSettingsButton = OCRPillButton(
             title: "打开 OCR 设置",
             symbolName: "gearshape",
-            emphasis: .secondary,
+            style: .subtle,
+            size: .toolbar,
             target: self,
             action: #selector(handleOpenOCRSettings)
         )
@@ -1332,26 +776,27 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         statusStack.orientation = .vertical
         statusStack.alignment = .centerX
-        statusStack.spacing = 8
+        statusStack.spacing = 9
         statusStack.detachesHiddenViews = true
         statusStack.translatesAutoresizingMaskIntoConstraints = false
-        let statusViews: [NSView] = [
+        for view in [
             statusIconView,
             progressIndicator,
             overlayLabel,
             statusDetailLabel,
             cancelOCRButton,
             statusActionRow,
-        ]
-        for view in statusViews {
+        ] as [NSView] {
             statusStack.addArrangedSubview(view)
         }
         statusOverlay.addSubview(statusStack)
 
-        // 文案宽度固定为最小面板下的可用宽度：换行稳定，也不会随面板拉宽而散开。
-        let statusTextWidth = Self.minimumSize.width - Self.margin * 2 - 48
-        overlayLabel.preferredMaxLayoutWidth = statusTextWidth
-        statusDetailLabel.preferredMaxLayoutWidth = statusTextWidth
+        let maxStatusWidth = statusStack.widthAnchor.constraint(lessThanOrEqualToConstant: 420)
+        maxStatusWidth.priority = .defaultHigh
+        let topLimit = statusStack.topAnchor.constraint(greaterThanOrEqualTo: statusOverlay.topAnchor, constant: 12)
+        topLimit.priority = .defaultHigh
+        let bottomLimit = statusStack.bottomAnchor.constraint(lessThanOrEqualTo: statusOverlay.bottomAnchor, constant: -12)
+        bottomLimit.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             statusOverlay.topAnchor.constraint(equalTo: mainCard.topAnchor),
@@ -1362,36 +807,34 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             statusIconView.widthAnchor.constraint(equalToConstant: 26),
             statusIconView.heightAnchor.constraint(equalToConstant: 26),
 
-            overlayLabel.widthAnchor.constraint(equalToConstant: statusTextWidth),
-            statusDetailLabel.widthAnchor.constraint(equalToConstant: statusTextWidth),
+            overlayLabel.widthAnchor.constraint(lessThanOrEqualTo: statusOverlay.widthAnchor, constant: -40),
+            statusDetailLabel.widthAnchor.constraint(lessThanOrEqualTo: statusOverlay.widthAnchor, constant: -40),
 
             statusStack.centerXAnchor.constraint(equalTo: statusOverlay.centerXAnchor),
             statusStack.centerYAnchor.constraint(equalTo: statusOverlay.centerYAnchor),
-            statusStack.leadingAnchor.constraint(greaterThanOrEqualTo: statusOverlay.leadingAnchor, constant: 20),
-            statusStack.trailingAnchor.constraint(lessThanOrEqualTo: statusOverlay.trailingAnchor, constant: -20),
+            statusStack.leadingAnchor.constraint(greaterThanOrEqualTo: statusOverlay.leadingAnchor, constant: 16),
+            statusStack.trailingAnchor.constraint(lessThanOrEqualTo: statusOverlay.trailingAnchor, constant: -16),
+            maxStatusWidth,
+            topLimit,
+            bottomLimit,
         ])
 
-        // 面板被缩到最小高度时，允许内容略微借用上下内边距，而不是让 Auto Layout 冲突。
-        let topLimit = statusStack.topAnchor.constraint(greaterThanOrEqualTo: statusOverlay.topAnchor, constant: 10)
-        topLimit.priority = .defaultHigh
-        let bottomLimit = statusStack.bottomAnchor.constraint(lessThanOrEqualTo: statusOverlay.bottomAnchor, constant: -10)
-        bottomLimit.priority = .defaultHigh
-        NSLayoutConstraint.activate([topLimit, bottomLimit])
-
         // ── 4. 聚焦底栏 ────────────────────────────────────────
-        copyButton = OCRFooterButton(
+        copyButton = OCRPillButton(
             title: "复制原文",
             symbolName: "doc.on.doc",
-            emphasis: .primary,
+            style: .primary,
+            size: .footer,
             target: self,
             action: #selector(handleCopy)
         )
         copyButton.toolTip = "智能复制（⇧⌘C，翻译后优先复制译文）"
 
-        translateButton = OCRFooterButton(
+        translateButton = OCRPillButton(
             title: "翻译",
             symbolName: "character.book.closed",
-            emphasis: .secondary,
+            style: .subtle,
+            size: .footer,
             target: self,
             action: #selector(handleTranslate)
         )
@@ -1417,7 +860,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         // ── 5. 顶层主纵栈 ──────────────────────────────────────
         let mainStack = NSStackView(views: [
             topBar,
-            barcodeStackView,
+            barcodeScrollView,
             mainCard,
             footerRow,
         ])
@@ -1425,23 +868,20 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         mainStack.alignment = .leading
         mainStack.spacing = 10
         mainStack.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(mainStack)
+        glassContent.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-            mainStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.margin),
-            mainStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.margin),
-            mainStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.margin),
+            mainStack.topAnchor.constraint(equalTo: glassContent.topAnchor, constant: 12),
+            mainStack.leadingAnchor.constraint(equalTo: glassContent.leadingAnchor, constant: Self.margin),
+            mainStack.trailingAnchor.constraint(equalTo: glassContent.trailingAnchor, constant: -Self.margin),
+            mainStack.bottomAnchor.constraint(equalTo: glassContent.bottomAnchor, constant: -Self.margin),
 
             topBar.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
-            barcodeStackView.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+            barcodeScrollView.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
             mainCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
             footerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
         ])
 
-        panel.contentView = content
-
-        // 初始落入纯 OCR 单区态
         setTranslationSectionExpanded(false)
     }
 
@@ -1456,8 +896,12 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = editable
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
         textView.drawsBackground = false
         textView.textContainerInset = NSSize(width: 7, height: 4)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -1480,7 +924,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         textView.textColor = .labelColor
     }
 
-    // MARK: - 布局形态切换（纯 OCR 单区 ↔ 翻译双栏上下对照）
+    // MARK: - 布局形态切换（纯 OCR 单区 ↔ 翻译上下对照）
 
     private func setTranslationSectionExpanded(_ expanded: Bool) {
         isTranslationSectionExpanded = expanded
@@ -1490,22 +934,50 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         bridgeBottomDivider.isHidden = !expanded
         translationSectionView.isHidden = !expanded
         copyOriginalButton.isHidden = !expanded
+        collapseTranslationButton.isHidden = (!expanded || isTextOnlyMode)
 
-        // 将目标语言下拉容器平滑摆放到当前形态最自然的位置（唯一实例，零状态失同步）
         targetLanguageContainer.removeFromSuperview()
         if expanded {
+            targetLanguageContainer.setMetrics(height: 24, cornerRadius: 7, fontSize: 11.5)
             bridgeLanguageStack.addArrangedSubview(targetLanguageContainer)
             sourceScrollMinHeightConstraint.constant = 64
-            sourceScrollMaxHeightConstraint.isActive = true
+            sourceSectionHeightConstraint.isActive = true
+            updateSourceSectionHeightForCurrentCard()
         } else {
+            // 位于底栏时与 30pt 主次按钮严丝合缝等高、同圆角。
+            targetLanguageContainer.setMetrics(height: 30, cornerRadius: 8, fontSize: 12.5)
             footerRightStack.insertArrangedSubview(targetLanguageContainer, at: 0)
-            sourceScrollMaxHeightConstraint.isActive = false
-            sourceScrollMinHeightConstraint.constant = 160
+            sourceSectionHeightConstraint.isActive = false
+            sourceScrollMinHeightConstraint.constant = 152
         }
 
         refreshHeaderAppearance()
         refreshFooterAppearance()
+        refreshSwapLanguagesButton()
         refreshSourceTypography()
+    }
+
+    private func updateSourceSectionHeightForCurrentCard() {
+        guard isTranslationSectionExpanded else { return }
+        let cardHeight = max(240, mainCard.bounds.height > 10 ? mainCard.bounds.height : (panel.frame.height - 110))
+        let availableForSections = max(170, cardHeight - 44)
+        let desired = (availableForSections * sourceHeightRatio).rounded()
+        let clamped = min(max(desired, 96), max(110, availableForSections - 124))
+        sourceSectionHeightConstraint.constant = clamped
+    }
+
+    private func adjustSplitByDragging(deltaY: CGFloat) {
+        guard isTranslationSectionExpanded else { return }
+        let cardHeight = max(240, mainCard.bounds.height)
+        let available = max(170, cardHeight - 44)
+        let nextHeight = sourceSectionHeightConstraint.constant + deltaY
+        let clamped = min(max(nextHeight, 96), max(110, available - 124))
+        sourceSectionHeightConstraint.constant = clamped
+        sourceHeightRatio = min(max(clamped / available, 0.24), 0.68)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        updateSourceSectionHeightForCurrentCard()
     }
 
     private func refreshHeaderAppearance() {
@@ -1527,6 +999,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
         ocrLanguageContainer.isHidden = isTextOnlyMode
         mergeLineBreaksButton.isHidden = isTextOnlyMode
+        collapseTranslationButton.isHidden = (!isTranslationSectionExpanded || isTextOnlyMode)
     }
 
     private func refreshFooterAppearance() {
@@ -1537,18 +1010,31 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         if isTranslating {
             translateButton.title = "翻译中…"
             translateButton.setSymbolName("hourglass")
+            translateButton.buttonStyle = .subtle
         } else if isTranslationSectionExpanded {
             translateButton.title = "重新翻译"
             translateButton.setSymbolName("arrow.clockwise")
+            translateButton.buttonStyle = isSourceEditedSinceTranslation ? .accent : .subtle
         } else {
             translateButton.title = "翻译"
             translateButton.setSymbolName("character.book.closed")
+            translateButton.buttonStyle = .subtle
         }
+    }
+
+    private func refreshSwapLanguagesButton() {
+        let canSwap = (selectedSourceLanguage != nil)
+            || (translationResult?.sourceLanguage != nil)
+        swapLanguagesButton.setSymbolName(canSwap ? "arrow.left.arrow.right" : "arrow.right")
+        swapLanguagesButton.isEnabled = canSwap && !isTranslating
+        swapLanguagesButton.toolTip = canSwap
+            ? "互换源语言与目标语言"
+            : "自动检测源语言 → 目标语言"
     }
 
     private func refreshSourceTypography() {
         let size: CGFloat = isTranslationSectionExpanded ? 13 : 14
-        let lineHeight: CGFloat = isTranslationSectionExpanded ? 1.40 : 1.46
+        let lineHeight: CGFloat = isTranslationSectionExpanded ? 1.42 : 1.48
         applyStyledText(
             sourceTextView.string,
             to: sourceTextView,
@@ -1556,6 +1042,23 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             lineHeightMultiple: lineHeight,
             color: .labelColor
         )
+    }
+
+    private func refreshSourceHeaderStats() {
+        if isTextOnlyMode {
+            let count = currentEditableOriginalText.trimmingCharacters(in: .whitespacesAndNewlines).count
+            sourceHeaderLabel.stringValue = count > 0 ? "原文 · \(count) 字 · ⌘↩ 重译" : "原文 · 可编辑后按 ⌘↩ 重译"
+            return
+        }
+        if let result = lastOCRResult {
+            sourceHeaderLabel.stringValue = Self.sourceHeaderText(
+                for: result,
+                activeText: currentEditableOriginalText,
+                isEdited: editedOriginalText != nil
+            )
+        } else {
+            sourceHeaderLabel.stringValue = "原文"
+        }
     }
 
     // MARK: - 配置同步
@@ -1569,14 +1072,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         if let index = OCRLanguagePreference.allCases.firstIndex(of: ocrLanguage) {
             ocrLanguagePopUp.selectItem(at: index)
         }
-        mergeLineBreaksButton.isActive = mergeLineBreaks
+        mergeLineBreaksButton.isActiveState = mergeLineBreaks
         selectTargetLanguage(identifier: targetLanguage)
     }
 
     /// 选中指定目标语种（不存在时保持当前或回退首项）。
-    ///
-    /// - Parameter notify: 是否按「用户手动切换」处理（清空旧译文并通知上层刷新可用性）。
-    ///   `applyPreferences` 同步持久化偏好时传 false，避免初始化阶段误触发重译。
     func selectTargetLanguage(identifier: String, notify: Bool = false) {
         if let index = Self.targetLanguages.firstIndex(where: {
             $0.id.caseInsensitiveCompare(identifier) == .orderedSame
@@ -1584,6 +1084,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }) {
             let didChange = languagePopUp.indexOfSelectedItem != index
             languagePopUp.selectItem(at: index)
+            refreshSwapLanguagesButton()
             if notify, didChange {
                 handleTranslationLanguageChanged()
             }
@@ -1592,20 +1093,25 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     /// 选中指定源语言（`nil` = 自动检测）；`notify` 语义同 `selectTargetLanguage`。
     func selectSourceLanguage(identifier: String?, notify: Bool = false) {
-        guard let index = Self.sourceLanguages.firstIndex(where: { $0.id == identifier }) else { return }
+        guard let index = Self.sourceLanguages.firstIndex(where: {
+            if let lhs = $0.id, let rhs = identifier {
+                return lhs.caseInsensitiveCompare(rhs) == .orderedSame
+                    || TranslationLanguage.isSameLanguage(lhs, rhs)
+            }
+            return $0.id == identifier
+        }) else { return }
         let didChange = sourceLanguagePopUp.indexOfSelectedItem != index
         sourceLanguagePopUp.selectItem(at: index)
+        refreshSwapLanguagesButton()
         if notify, didChange {
             handleTranslationLanguageChanged()
         }
     }
 
-    /// 设置「原位查看」入口可见性。
-    ///
-    /// 只有调用方仍持有源图时才应展示：没有源图时切过去只能看到空白画布。
-    /// - Parameter available: `true` 显示入口，`false` 隐藏（默认）。
+    /// 设置「原位查看」入口可见性（仅持有源图且结果具备可定位坐标框时开启）。
     func setInPlaceOverlayAvailable(_ available: Bool) {
         showInPlaceOverlayButton.isHidden = !available
+        headerDivider.isHidden = !available
     }
 
     /// 当前是否展示「原位查看」入口（单测/诊断契约）。
@@ -1627,7 +1133,8 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     private func refreshPinOnTopButton() {
-        pinOnTopButton.isPinned = isAlwaysOnTop
+        pinOnTopButton.isActiveState = isAlwaysOnTop
+        pinOnTopButton.setSymbolName(isAlwaysOnTop ? "pin.fill" : "pin")
         pinOnTopButton.toolTip = isAlwaysOnTop ? "已置顶（点击取消置顶）" : "未置顶（点击置顶）"
     }
 
@@ -1638,15 +1145,15 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         cancelPendingAutoRetranslation()
         isTextOnlyMode = false
         isTranslating = false
+        isSourceEditedSinceTranslation = false
         lastOCRResult = nil
         rawOriginalText = ""
         editedOriginalText = nil
+        unmergedEditedOriginalText = nil
         translationResult = nil
         translationErrorMessage = nil
         displayMode = .original
-        copyButton.resetFeedback()
-        copyOriginalButton.resetFeedback()
-        copyBilingualButton.resetFeedback()
+        resetCopyButtonFeedback()
         copyBilingualButton.isHidden = true
 
         updateBarcodeCards([])
@@ -1654,7 +1161,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         setSourceText("")
         setTranslationPlaceholder("")
         sourceHeaderLabel.stringValue = "原文"
-        bridgeStatusLabel.stringValue = ""
+        bridgeStatusIndicator.set(text: "", tone: .neutral)
         showLoadingOverlay(message: message)
         copyButton.isEnabled = false
         refreshTranslationControls(hasLines: false)
@@ -1662,9 +1169,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     /// 识别失败：浮窗留在原地展示可读原因与可恢复的操作。
-    ///
-    /// 失败卡不再只是一行原始错误：它给出简洁标题、可读说明，并按当前上下文
-    /// 摆出「重试 / 改用本机识别 / 打开 OCR 设置」三条可行动路径。
     func showFailure(
         title: String,
         detail: String?,
@@ -1673,15 +1177,15 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     ) {
         cancelPendingAutoRetranslation()
         isTranslating = false
+        isSourceEditedSinceTranslation = false
         lastOCRResult = nil
         rawOriginalText = ""
         editedOriginalText = nil
+        unmergedEditedOriginalText = nil
         translationResult = nil
         translationErrorMessage = nil
         displayMode = .original
-        copyButton.resetFeedback()
-        copyOriginalButton.resetFeedback()
-        copyBilingualButton.resetFeedback()
+        resetCopyButtonFeedback()
         copyBilingualButton.isHidden = true
 
         updateBarcodeCards([])
@@ -1689,7 +1193,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         setSourceText("")
         setTranslationPlaceholder("")
         sourceHeaderLabel.stringValue = "原文"
-        bridgeStatusLabel.stringValue = ""
+        bridgeStatusIndicator.set(text: "", tone: .neutral)
         showFailureOverlay(
             title: title,
             detail: detail,
@@ -1714,23 +1218,23 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     func show(result: OCRResult, near selectionScreenRect: CGRect) {
         cancelPendingAutoRetranslation()
         isTextOnlyMode = false
+        isSourceEditedSinceTranslation = false
         hideStatusOverlay()
         lastOCRResult = result
         rawOriginalText = result.plainText
         editedOriginalText = nil
+        unmergedEditedOriginalText = nil
         translationResult = nil
         translationErrorMessage = nil
         displayMode = .original
-        copyButton.resetFeedback()
-        copyOriginalButton.resetFeedback()
-        copyBilingualButton.resetFeedback()
+        resetCopyButtonFeedback()
         copyBilingualButton.isHidden = true
 
         updateBarcodeCards(result.barcodes)
         setTranslationSectionExpanded(false)
         refreshSourceTextView()
-        sourceHeaderLabel.stringValue = Self.sourceHeaderText(for: result)
-        bridgeStatusLabel.stringValue = ""
+        refreshSourceHeaderStats()
+        bridgeStatusIndicator.set(text: "", tone: .neutral)
 
         let hasText = !currentEditableOriginalText.isEmpty
         copyButton.isEnabled = hasText
@@ -1742,24 +1246,24 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     func showSourceText(_ text: String, near anchorScreenRect: CGRect) {
         cancelPendingAutoRetranslation()
         isTextOnlyMode = true
+        isSourceEditedSinceTranslation = false
         hideStatusOverlay()
         lastOCRResult = nil
         rawOriginalText = text
         editedOriginalText = nil
+        unmergedEditedOriginalText = nil
         translationResult = nil
         translationErrorMessage = nil
         displayMode = .original
-        copyButton.resetFeedback()
-        copyOriginalButton.resetFeedback()
-        copyBilingualButton.resetFeedback()
+        resetCopyButtonFeedback()
         copyBilingualButton.isHidden = true
 
         updateBarcodeCards([])
         setTranslationSectionExpanded(true)
         refreshSourceTextView()
-        sourceHeaderLabel.stringValue = "原文 · 可编辑后按 ⌘↩ 重译"
+        refreshSourceHeaderStats()
         setTranslationPlaceholder("准备翻译…")
-        bridgeStatusLabel.stringValue = ""
+        bridgeStatusIndicator.set(text: "", tone: .neutral)
 
         let hasText = !currentEditableOriginalText.isEmpty
         copyButton.isEnabled = hasText
@@ -1774,7 +1278,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             return []
         }
         if editedOriginalText == nil, !isMergeLineBreaksEnabled, let result = lastOCRResult, !result.lines.isEmpty {
-            return result.lines
+            return OCRParagraphGrouper.groupedLines(from: result.lines)
         }
         let rawLines = activeText
             .components(separatedBy: .newlines)
@@ -1799,13 +1303,30 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         return rawOriginalText
     }
 
-    /// 无损切换「合并换行」状态（供单元测试与外部调用）。
+    /// 无损切换「合并换行」状态（供单元测试与外部调用；支持编辑后无损切换）。
     func setMergeLineBreaks(_ enabled: Bool, notify: Bool = false) {
-        mergeLineBreaksButton.isActive = enabled
-        if editedOriginalText == nil {
+        let didChange = mergeLineBreaksButton.isActiveState != enabled
+        mergeLineBreaksButton.isActiveState = enabled
+
+        if let edited = editedOriginalText {
+            if enabled {
+                if unmergedEditedOriginalText == nil {
+                    unmergedEditedOriginalText = edited
+                }
+                let merged = OCRParagraphMerger.merge(plainText: unmergedEditedOriginalText ?? edited)
+                editedOriginalText = merged
+                refreshSourceTextView()
+            } else if let restored = unmergedEditedOriginalText {
+                editedOriginalText = restored
+                unmergedEditedOriginalText = nil
+                refreshSourceTextView()
+            }
+        } else {
             refreshSourceTextView()
         }
-        if notify {
+        refreshSourceHeaderStats()
+
+        if notify, didChange {
             onMergeLineBreaksChanged?(enabled)
         }
     }
@@ -1818,15 +1339,26 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         return currentEditableOriginalText
     }
 
-    private static func sourceHeaderText(for result: OCRResult) -> String {
+    private static func sourceHeaderText(
+        for result: OCRResult,
+        activeText: String,
+        isEdited: Bool
+    ) -> String {
         let lineCount = result.lines.count
         let codeCount = result.barcodes.count
-        if lineCount == 0 && codeCount == 0 {
+        let charCount = activeText.trimmingCharacters(in: .whitespacesAndNewlines).count
+        if lineCount == 0 && codeCount == 0 && charCount == 0 {
             return "未识别到文字或二维码"
         }
         var parts: [String] = []
-        if lineCount > 0 { parts.append("原文 · \(lineCount) 行") }
-        if codeCount > 0 { parts.append("\(codeCount) 个码") }
+        if isEdited {
+            parts.append("原文（已编辑）")
+            if charCount > 0 { parts.append("\(charCount) 字") }
+        } else {
+            if lineCount > 0 { parts.append("原文 · \(lineCount) 行") }
+            if charCount > 0 { parts.append("\(charCount) 字") }
+            if codeCount > 0 { parts.append("\(codeCount) 个码") }
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -1850,7 +1382,8 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             view.removeFromSuperview()
         }
         guard !barcodes.isEmpty else {
-            barcodeStackView.isHidden = true
+            barcodeScrollView.isHidden = true
+            barcodeHeightConstraint.constant = 0
             return
         }
         for (index, item) in barcodes.enumerated() {
@@ -1858,35 +1391,23 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             barcodeStackView.addArrangedSubview(card)
             card.widthAnchor.constraint(equalTo: barcodeStackView.widthAnchor).isActive = true
         }
-        barcodeStackView.isHidden = false
+        // 单张卡片 ~44pt，最多直接展开 2 张（96pt），超过 2 张自动开启滚动不挤扁正文区。
+        let estimatedHeight = CGFloat(barcodes.count) * 44 + CGFloat(max(0, barcodes.count - 1)) * 6
+        barcodeHeightConstraint.constant = min(estimatedHeight, 100)
+        barcodeScrollView.isHidden = false
     }
 
     private func makeBarcodeCard(_ item: BarcodeItem, index: Int) -> NSView {
         let card = ThemedSurfaceView(kind: .card, cornerRadius: 10)
         card.translatesAutoresizingMaskIntoConstraints = false
 
-        // 左侧二维码柔和圆角图标徽章
-        let iconTile = NSView()
-        iconTile.wantsLayer = true
-        iconTile.layer?.cornerRadius = 7
-        iconTile.layer?.cornerCurve = .continuous
-        iconTile.layer?.backgroundColor = Self.ocrBadgeColor.withAlphaComponent(0.14).cgColor
-        iconTile.translatesAutoresizingMaskIntoConstraints = false
-
-        let iconView = NSImageView()
         let symName = item.symbology.lowercased().contains("qr") ? "qrcode" : "barcode"
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [Self.ocrBadgeColor]))
-        iconView.image = NSImage(systemSymbolName: symName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(cfg)
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconTile.addSubview(iconView)
-        NSLayoutConstraint.activate([
-            iconTile.widthAnchor.constraint(equalToConstant: 26),
-            iconTile.heightAnchor.constraint(equalToConstant: 26),
-            iconView.centerXAnchor.constraint(equalTo: iconTile.centerXAnchor),
-            iconView.centerYAnchor.constraint(equalTo: iconTile.centerYAnchor),
-        ])
+        let iconTile = OCRTintedIconTileView(
+            symbolName: symName,
+            tintColor: Self.ocrBadgeColor,
+            size: 28,
+            symbolPointSize: 13
+        )
 
         let kindLabel = NSTextField(labelWithString: Self.symbologyDisplayName(item.symbology))
         kindLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
@@ -1907,10 +1428,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         textStack.spacing = 1
         textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let copyBtn = OCRGhostActionButton(
+        let copyBtn = OCRPillButton(
             title: "复制",
             symbolName: "doc.on.doc",
-            style: .neutral,
+            style: .ghost,
+            size: .compact,
             target: self,
             action: #selector(handleCopyBarcode(_:))
         )
@@ -1918,10 +1440,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         var views: [NSView] = [iconTile, textStack, copyBtn]
         if item.isWebURL {
-            let openBtn = OCRGhostActionButton(
+            let openBtn = OCRPillButton(
                 title: "打开",
                 symbolName: "arrow.up.right",
                 style: .accent,
+                size: .compact,
                 target: self,
                 action: #selector(handleOpenBarcodeURL(_:))
             )
@@ -1957,7 +1480,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     @objc private func handleCopyBarcode(_ sender: NSButton) {
         guard sender.tag >= 0, sender.tag < displayedBarcodes.count else { return }
         onCopyAll?(displayedBarcodes[sender.tag].payload)
-        (sender as? OCRGhostActionButton)?.flashCopiedFeedback()
+        (sender as? OCRPillButton)?.flashCopiedFeedback()
     }
 
     @objc private func handleOpenBarcodeURL(_ sender: NSButton) {
@@ -1969,8 +1492,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     // MARK: - 选区避让与展示
 
     /// 计算不遮挡选区且不越出屏幕安全区的最佳落点（纯函数，便于单元测试断言）。
-    ///
-    /// 优先级：右侧 → 左侧 → 下方 → 上方 → 屏幕居中安全区。
     static func preferredFrame(
         near selectionScreenRect: CGRect,
         panelSize: CGSize,
@@ -1992,38 +1513,30 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             return min(max(x, minX), maxX)
         }
 
-        // 1. 右侧空间充足
         let rightX = selectionScreenRect.maxX + gap
         if rightX + size.width <= visibleFrame.maxX - gap {
-            let y = clampY(selectionScreenRect.maxY - size.height)
-            return CGRect(origin: CGPoint(x: rightX, y: y), size: size)
+            return CGRect(origin: CGPoint(x: rightX, y: clampY(selectionScreenRect.maxY - size.height)), size: size)
         }
 
-        // 2. 左侧空间充足
         let leftX = selectionScreenRect.minX - gap - size.width
         if leftX >= visibleFrame.minX + gap {
-            let y = clampY(selectionScreenRect.maxY - size.height)
-            return CGRect(origin: CGPoint(x: leftX, y: y), size: size)
+            return CGRect(origin: CGPoint(x: leftX, y: clampY(selectionScreenRect.maxY - size.height)), size: size)
         }
 
-        // 3. 下方空间充足（宽选区避让核心：放下方而不覆盖选区本体）
         let belowY = selectionScreenRect.minY - gap - size.height
         if belowY >= visibleFrame.minY + gap {
-            let x = clampX(selectionScreenRect.midX - size.width / 2)
-            return CGRect(origin: CGPoint(x: x, y: belowY), size: size)
+            return CGRect(origin: CGPoint(x: clampX(selectionScreenRect.midX - size.width / 2), y: belowY), size: size)
         }
 
-        // 4. 上方空间充足
         let aboveY = selectionScreenRect.maxY + gap
         if aboveY + size.height <= visibleFrame.maxY - gap {
-            let x = clampX(selectionScreenRect.midX - size.width / 2)
-            return CGRect(origin: CGPoint(x: x, y: aboveY), size: size)
+            return CGRect(origin: CGPoint(x: clampX(selectionScreenRect.midX - size.width / 2), y: aboveY), size: size)
         }
 
-        // 5. 选区极大（接近整屏）：居中落在可见区安全范围内
-        let centerX = clampX(visibleFrame.midX - size.width / 2)
-        let centerY = clampY(visibleFrame.midY - size.height / 2)
-        return CGRect(origin: CGPoint(x: centerX, y: centerY), size: size)
+        return CGRect(
+            origin: CGPoint(x: clampX(visibleFrame.midX - size.width / 2), y: clampY(visibleFrame.midY - size.height / 2)),
+            size: size
+        )
     }
 
     private func present(near selectionScreenRect: CGRect) {
@@ -2031,7 +1544,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         if !wasVisible {
             let screen = NSScreen.screens.first { $0.frame.intersects(selectionScreenRect) } ?? NSScreen.main
             let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-            let targetHeight: CGFloat = isTranslationSectionExpanded ? 430 : 350
+            let targetHeight: CGFloat = isTranslationSectionExpanded ? 460 : 372
             let desiredSize = CGSize(
                 width: max(Self.defaultSize.width, panel.frame.width),
                 height: max(targetHeight, panel.frame.height)
@@ -2042,6 +1555,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
                 visibleFrame: visible
             )
             panel.setFrame(frame, display: true)
+            updateSourceSectionHeightForCurrentCard()
         }
         panel.orderFrontRegardless()
         if !wasVisible {
@@ -2050,10 +1564,29 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         panel.makeKey()
     }
 
+    /// 供切换窗口时直接定位到原窗口中心附近（不跳回屏幕另一侧）。
+    func presentCentered(on referenceFrame: CGRect) {
+        let screen = NSScreen.screens.first { $0.frame.intersects(referenceFrame) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetHeight: CGFloat = isTranslationSectionExpanded ? 460 : 380
+        let width = min(Self.defaultSize.width, max(Self.minimumSize.width, visible.width - 24))
+        let height = min(targetHeight, max(Self.minimumSize.height, visible.height - 24))
+        let minX = visible.minX + 12
+        let maxX = max(minX, visible.maxX - width - 12)
+        let minY = visible.minY + 12
+        let maxY = max(minY, visible.maxY - height - 12)
+        let x = min(max(referenceFrame.midX - width / 2, minX), maxX)
+        let y = min(max(referenceFrame.midY - height / 2, minY), maxY)
+        panel.setFrame(CGRect(x: x, y: y, width: width, height: height), display: true)
+        updateSourceSectionHeightForCurrentCard()
+        panel.orderFrontRegardless()
+        panel.makeKey()
+    }
+
     private func setSourceText(_ text: String) {
         isProgrammaticallyUpdatingText = true
         let size: CGFloat = isTranslationSectionExpanded ? 13 : 14
-        let lineHeight: CGFloat = isTranslationSectionExpanded ? 1.40 : 1.46
+        let lineHeight: CGFloat = isTranslationSectionExpanded ? 1.42 : 1.48
         applyStyledText(text, to: sourceTextView, fontSize: size, lineHeightMultiple: lineHeight, color: .labelColor)
         isProgrammaticallyUpdatingText = false
         sourceTextView.scrollRangeToVisible(NSRange(location: 0, length: 0))
@@ -2064,7 +1597,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             translationScrollView.wantsLayer = true
             AnShotMotion.animateLayerCrossDissolve(translationScrollView.layer, duration: 0.14)
         }
-        applyStyledText(text, to: translationTextView, fontSize: 15, lineHeightMultiple: 1.48, color: color)
+        applyStyledText(text, to: translationTextView, fontSize: 15, lineHeightMultiple: 1.50, color: color)
         translationTextView.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }
 
@@ -2095,10 +1628,16 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         setSourceText(currentEditableOriginalText)
     }
 
-    /// 加载态：转圈 + 说明 + 克制的「取消」（仅在调用方接上回调时出现）。
+    private func resetCopyButtonFeedback() {
+        copyButton.resetFeedback()
+        copyOriginalButton.resetFeedback()
+        copyBilingualButton.resetFeedback()
+    }
+
+    /// 加载态：转圈 + 说明 + 克制的「取消」。
     private func showLoadingOverlay(message: String) {
         overlayLabel.stringValue = message
-        overlayLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        overlayLabel.font = .systemFont(ofSize: 13, weight: .medium)
         overlayLabel.textColor = .secondaryLabelColor
         statusIconView.isHidden = true
         statusDetailLabel.isHidden = true
@@ -2109,10 +1648,10 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         statusOverlay.isHidden = false
     }
 
-    /// 失败态：语义图标 + 简洁标题/说明 + 横向操作按钮行，整体居中且可换行不溢出。
+    /// 失败态：语义图标 + 标题/说明 + 横向等高操作按钮行。
     private func showFailureOverlay(title: String, detail: String?, allowsSystemFallback: Bool) {
         overlayLabel.stringValue = title
-        overlayLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        overlayLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         overlayLabel.textColor = .labelColor
 
         let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2121,12 +1660,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         progressIndicator.stopAnimation(nil)
         progressIndicator.isHidden = true
-
         cancelOCRButton.isHidden = true
 
-        // 图标在展示时创建（而不是 init 里），动态语义色不会在构造期被冻结。
-        let iconConfig = NSImage.SymbolConfiguration(pointSize: 24, weight: .medium)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [AnShotTheme.warning]))
+        // 双层调色板：前景白色感叹号 + 暖橘背景三角，确保感叹号锐利清晰绝不糊成实心三角。
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 24, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white, AnShotTheme.warning]))
         statusIconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(iconConfig)
         statusIconView.isHidden = false
@@ -2152,6 +1690,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// 展示译文（自动展开上下对照单卡，将译文作为视觉主角呈现）。
     func showTranslation(_ result: TranslationResult, diagnosticMessage: String? = nil) {
         isShowingLanguageSwitchHint = false
+        isSourceEditedSinceTranslation = false
         translationResult = result
         displayMode = .translation
         translationSpinner.stopAnimation(nil)
@@ -2163,13 +1702,14 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         } else {
             refreshHeaderAppearance()
             refreshFooterAppearance()
+            refreshSwapLanguagesButton()
         }
 
         let detail = diagnosticMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
         if result.isEntirelyUntranslated {
             let reason = (detail?.isEmpty == false) ? "翻译失败：\(detail!)" : "翻译不可用，已保留原文"
             translationErrorMessage = reason
-            setStatusText(reason, tone: .warning)
+            bridgeStatusIndicator.set(text: reason, tone: .warning)
             setTranslationText(reason, color: AnShotTheme.warning)
             copyBilingualButton.isHidden = true
         } else if result.isPartiallyTranslated {
@@ -2177,12 +1717,12 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             let summary = (detail?.isEmpty == false)
                 ? "已译 \(result.translatedCount)/\(result.segments.count) 行（\(detail!)）"
                 : "已译 \(result.translatedCount)/\(result.segments.count) 行 · 部分保留原文"
-            setStatusText(summary, tone: .neutral)
+            bridgeStatusIndicator.set(text: summary, tone: .warning)
             setTranslationText(result.segments.map(\.displayText).joined(separator: "\n"))
             copyBilingualButton.isHidden = false
         } else {
             translationErrorMessage = nil
-            setStatusText("已译 \(result.translatedCount) 行", tone: .neutral)
+            bridgeStatusIndicator.set(text: "已译 \(result.translatedCount) 行", tone: .success)
             setTranslationText(result.segments.map(\.displayText).joined(separator: "\n"))
             copyBilingualButton.isHidden = false
         }
@@ -2191,10 +1731,12 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         refreshTranslationControls(hasLines: !currentEditableOriginalText.isEmpty)
     }
 
-    /// 面板从纯 OCR 单区态切入翻译双栏态时，如当前高度偏矮则柔和扩展到舒适双栏高度。
     private func expandPanelHeightIfNeeded() {
-        let minDualHeight: CGFloat = 430
-        guard panel.frame.height < minDualHeight else { return }
+        let minDualHeight: CGFloat = 460
+        guard panel.frame.height < minDualHeight else {
+            updateSourceSectionHeightForCurrentCard()
+            return
+        }
         var next = panel.frame
         let delta = minDualHeight - next.height
         next.size.height = minDualHeight
@@ -2209,17 +1751,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             }
         }
         panel.setFrame(next, display: true, animate: panel.isVisible)
-    }
-
-    private enum StatusTone {
-        case neutral
-        case warning
-    }
-
-    private func setStatusText(_ text: String, tone: StatusTone) {
-        bridgeStatusLabel.stringValue = text
-        bridgeStatusLabel.toolTip = text.isEmpty ? nil : text
-        bridgeStatusLabel.textColor = (tone == .warning) ? AnShotTheme.warning : .secondaryLabelColor
+        updateSourceSectionHeightForCurrentCard()
     }
 
     // MARK: - NSTextViewDelegate
@@ -2227,8 +1759,16 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         guard !isProgrammaticallyUpdatingText else { return }
         editedOriginalText = sourceTextView.string
+        unmergedEditedOriginalText = nil
         let hasText = !sourceTextView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         copyButton.isEnabled = hasText || (translationResult?.isEntirelyUntranslated == false)
+
+        if translationResult != nil, isTranslationSectionExpanded, !isTranslating {
+            isSourceEditedSinceTranslation = true
+            bridgeStatusIndicator.set(text: "原文已修改 · ⌘↩ 重译", tone: .accent)
+            refreshFooterAppearance()
+        }
+        refreshSourceHeaderStats()
         refreshTranslationControls(hasLines: hasText)
     }
 
@@ -2241,7 +1781,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
         translationSpinner.stopAnimation(nil)
         translationSpinner.isHidden = true
-        setStatusText(availability.explanation, tone: .warning)
+        bridgeStatusIndicator.set(text: availability.explanation, tone: .warning)
         setTranslationText(availability.explanation, color: AnShotTheme.warning)
         applyTranslationAvailability(availability)
     }
@@ -2252,7 +1792,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         guard pendingAutoRetranslation else { return }
         if availability.isAvailable {
-            // 新语言对可用：短暂防抖后自动重译，避免连续切换语言打出一串请求。
             scheduleAutoRetranslation()
         } else {
             pendingAutoRetranslation = false
@@ -2264,17 +1803,10 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     // MARK: - 语言切换后的译文失效与自动重译
 
-    /// 用户切换源语言或目标语言时立即作废旧译文。
-    ///
-    /// 旧译文属于旧语言对：若继续展示，就会出现「下拉写着日语、正文还是中文、
-    /// 状态栏还标着已译 12 行」的错配。这里同步清空内容与状态，再交给上层
-    /// 刷新可用性；可用时防抖自动重译，不可用时给出可行动的提示。
     private func invalidateTranslationForLanguageFlowChange() {
         autoRetranslationTask?.cancel()
         autoRetranslationTask = nil
 
-        // 上一次切换留下的「不可用」提示同样属于旧语言对：再换一次语言必须重新判定，
-        // 否则用户切到可用语言后，译文区仍会挂着上一对的失败说明。
         let hadTranslation = (translationResult != nil)
             || (translationErrorMessage != nil)
             || isTranslating
@@ -2286,6 +1818,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         pendingAutoRetranslation = true
         isShowingLanguageSwitchHint = false
+        isSourceEditedSinceTranslation = false
         isTranslating = false
         translationResult = nil
         translationErrorMessage = nil
@@ -2293,26 +1826,23 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         translationSpinner.stopAnimation(nil)
         translationSpinner.isHidden = true
         copyBilingualButton.isHidden = true
-        copyBilingualButton.resetFeedback()
-        copyButton.resetFeedback()
-        copyOriginalButton.resetFeedback()
+        resetCopyButtonFeedback()
 
         if linesForTranslation().isEmpty {
-            // 没有可翻译的正文：不留下永远转不完的「准备中」占位。
             pendingAutoRetranslation = false
-            setStatusText("没有可翻译的文本", tone: .neutral)
+            bridgeStatusIndicator.set(text: "没有可翻译的文本", tone: .neutral)
             setTranslationPlaceholder("没有可翻译的文本")
         } else {
             if !translationTextView.string.isEmpty {
                 setTranslationPlaceholder("语言已切换，正在准备重新翻译…")
             }
-            setStatusText("语言已切换，正在准备重新翻译…", tone: .neutral)
+            bridgeStatusIndicator.set(text: "语言已切换，正在准备重新翻译…", tone: .accent)
         }
         refreshFooterAppearance()
+        refreshSwapLanguagesButton()
         refreshTranslationControls(hasLines: !currentEditableOriginalText.isEmpty)
     }
 
-    /// 新语言对不可用：在译文区留下可行动的说明，绝不残留旧语言译文。
     private func showLanguageSwitchUnavailableHint(_ availability: TranslationAvailability) {
         isShowingLanguageSwitchHint = true
         if !isTranslationSectionExpanded {
@@ -2325,11 +1855,10 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         } else {
             hint = "目标语言已切换，暂时无法翻译。\(availability.explanation)"
         }
-        setStatusText(availability.explanation, tone: .warning)
+        bridgeStatusIndicator.set(text: availability.explanation, tone: .warning)
         setTranslationText(hint, color: AnShotTheme.warning)
     }
 
-    /// 可用性确认后防抖自动重译（250ms 内再次切换语言只保留最后一次）。
     private func scheduleAutoRetranslation() {
         autoRetranslationTask?.cancel()
         autoRetranslationTask = Task { @MainActor [weak self] in
@@ -2344,7 +1873,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
     }
 
-    /// 失效待自动重译的意图（用户手动点翻译、面板关闭或重新展示时调用）。
     private func cancelPendingAutoRetranslation() {
         pendingAutoRetranslation = false
         isShowingLanguageSwitchHint = false
@@ -2353,7 +1881,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     func setTranslating(_ translating: Bool) {
-        // 用户（或外部入口）已经发起翻译：取消尚未触发的自动重译，避免重复请求。
         if translating {
             cancelPendingAutoRetranslation()
         }
@@ -2365,18 +1892,22 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
             }
             translationSpinner.isHidden = false
             translationSpinner.startAnimation(nil)
-            setStatusText("正在翻译…", tone: .neutral)
+            bridgeStatusIndicator.set(text: "正在翻译…", tone: .accent)
             if translationResult == nil {
                 setTranslationPlaceholder("正在翻译中…")
             }
         } else {
             translationSpinner.stopAnimation(nil)
             translationSpinner.isHidden = true
-            if bridgeStatusLabel.stringValue == "正在翻译…" {
-                setStatusText("翻译已取消", tone: .neutral)
+            if bridgeStatusIndicator.text == "正在翻译…" {
+                bridgeStatusIndicator.set(text: "翻译已取消", tone: .neutral)
+                if translationResult == nil, translationTextView.string == "正在翻译中…" {
+                    setTranslationPlaceholder("点击「重新翻译」或按 ⌘↩ 发起翻译")
+                }
             }
         }
         refreshFooterAppearance()
+        refreshSwapLanguagesButton()
         refreshTranslationControls(hasLines: !currentEditableOriginalText.isEmpty)
     }
 
@@ -2385,9 +1916,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         statusOverlay.isHidden = true
         progressIndicator.stopAnimation(nil)
         translationSpinner.stopAnimation(nil)
-        copyButton.resetFeedback()
-        copyOriginalButton.resetFeedback()
-        copyBilingualButton.resetFeedback()
+        resetCopyButtonFeedback()
         panel.orderOut(nil)
         onClose?()
     }
@@ -2396,10 +1925,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         hide()
     }
 
-    /// 销毁独立浮窗前解除全部回调并关闭窗口。
-    ///
-    /// `onClose` 必须最先前置空：本方法可能正是在「用户关闭面板 → onClose」
-    /// 这条回调链上被调用，若关闭窗口再触发一次 `hide()`，就会重入销毁流程。
     func discard() {
         cancelPendingAutoRetranslation()
         onCopyAll = nil
@@ -2420,6 +1945,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         statusOverlay.isHidden = true
         progressIndicator.stopAnimation(nil)
         translationSpinner.stopAnimation(nil)
+        resetCopyButtonFeedback()
         panel.orderOut(nil)
         panel.close()
     }
@@ -2454,15 +1980,10 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     var debugDisplayModeForDiagnostics: DisplayMode { displayMode }
     var debugIsTranslationExpandedForDiagnostics: Bool { isTranslationSectionExpanded }
     var windowForDiagnostics: NSWindow { panel }
-    /// 当前是否持有有效译文（语言切换后应立即为 false）。
     var debugHasTranslationForDiagnostics: Bool { translationResult != nil }
-    /// 译文区当前正文（用于断言旧语言译文被立即清空）。
     var debugTranslationTextForDiagnostics: String { translationTextView.string }
-    /// 语种桥梁条的状态文案（「已译 N 行」等）。
-    var debugStatusTextForDiagnostics: String { bridgeStatusLabel.stringValue }
-    /// 「复制双语」是否可见。
+    var debugStatusTextForDiagnostics: String { bridgeStatusIndicator.text }
     var debugCopyBilingualVisibleForDiagnostics: Bool { !copyBilingualButton.isHidden }
-    /// 加载/失败遮罩上的标题与说明摘要。
     var debugOverlayTextForDiagnostics: String {
         var parts = [overlayLabel.stringValue]
         if !statusDetailLabel.isHidden {
@@ -2482,6 +2003,9 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         translateButton.isEnabled = enabled
         languagePopUp.isEnabled = hasLines
         sourceLanguagePopUp.isEnabled = hasLines
+        ocrLanguageContainer.needsDisplay = true
+        sourceLanguageContainer.needsDisplay = true
+        targetLanguageContainer.needsDisplay = true
         translateButton.toolTip = availability.isAvailable
             ? "翻译当前文本（⌘↩）"
             : availability.explanation
@@ -2494,11 +2018,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     @objc private func handleMergeLineBreaksToggled() {
-        let enabled = mergeLineBreaksButton.isActive
-        if editedOriginalText == nil {
-            refreshSourceTextView()
-        }
-        onMergeLineBreaksChanged?(enabled)
+        setMergeLineBreaks(!mergeLineBreaksButton.isActiveState, notify: true)
     }
 
     @objc private func handleToggleAlwaysOnTop() {
@@ -2515,9 +2035,42 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     @objc private func handleTranslationLanguageChanged() {
-        // 先作废旧语言对的译文与状态，再让上层刷新新语言对的可用性。
+        refreshSwapLanguagesButton()
         invalidateTranslationForLanguageFlowChange()
         onTargetLanguageChanged?(selectedSourceLanguage, selectedTargetLanguage)
+    }
+
+    @objc private func handleSwapLanguages() {
+        guard !isTranslating else { return }
+        let effectiveSource = selectedSourceLanguage ?? translationResult?.sourceLanguage
+        guard let effectiveSource else { return }
+        let currentTarget = selectedTargetLanguage
+
+        // 仅当两端都在支持的语种表中时才执行对调。
+        guard let newSourceIndex = Self.sourceLanguages.firstIndex(where: {
+            guard let id = $0.id else { return false }
+            return id.caseInsensitiveCompare(currentTarget) == .orderedSame
+                || TranslationLanguage.isSameLanguage(id, currentTarget)
+        }),
+              let newTargetIndex = Self.targetLanguages.firstIndex(where: {
+                  $0.id.caseInsensitiveCompare(effectiveSource) == .orderedSame
+                      || TranslationLanguage.isSameLanguage($0.id, effectiveSource)
+              }) else {
+            NSSound.beep()
+            return
+        }
+
+        sourceLanguagePopUp.selectItem(at: newSourceIndex)
+        languagePopUp.selectItem(at: newTargetIndex)
+        handleTranslationLanguageChanged()
+    }
+
+    @objc private func handleCollapseTranslation() {
+        guard !isTextOnlyMode, isTranslationSectionExpanded else { return }
+        cancelPendingAutoRetranslation()
+        displayMode = .original
+        setTranslationSectionExpanded(false)
+        copyButton.isEnabled = !currentEditableOriginalText.isEmpty
     }
 
     @objc private func handleCancelOCR() {
@@ -2570,6 +2123,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     private func triggerRetranslateShortcut() {
         guard !isTranslating,
+              translationAvailability.isAvailable,
               !currentEditableOriginalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             NSSound.beep()
             return
@@ -2581,6 +2135,11 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private func triggerSmartCopy() {
         handleCopy()
     }
+}
+
+/// 顶对齐滚动容器辅助视图（用于二维码卡片滚动列表）。
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 /// 打开结果面板时的系统翻译入口状态闸门。

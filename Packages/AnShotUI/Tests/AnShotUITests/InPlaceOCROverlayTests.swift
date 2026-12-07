@@ -114,6 +114,21 @@ struct InPlaceOCROverlayTests {
             autoTranslate: false,
             hasSourceImage: true
         ) == .inPlaceOverlay, "空结果仍要可见（原图上给出未识别提示），绝不静默复制空白")
+
+        // 云端多模态无坐标结果（如 OpenAI / Claude）必须回落文本卡片，绝不弹空白原位画布。
+        let cloudNoCoordResult = OCRResult(
+            lines: [OCRTextLine(text: "Cloud text", candidates: [], confidence: 1, boundingBox: .zero)],
+            imagePixelSize: PixelSize(width: 200, height: 100),
+            coordinateCapability: .unavailable
+        )
+        #expect(!InPlaceOCRSurfacePolicy.supportsInPlaceOverlay(for: cloudNoCoordResult))
+        #expect(InPlaceOCRSurfacePolicy.surface(
+            result: cloudNoCoordResult,
+            silentCopyEnabled: false,
+            preferInPlaceOverlay: true,
+            autoTranslate: false,
+            hasSourceImage: true
+        ) == .resultCard, "无坐标能力的云端 OCR 结果必须回落文本卡片")
     }
 
     // MARK: - 原位画布
@@ -187,6 +202,95 @@ struct InPlaceOCROverlayTests {
         #expect(!window.debugIsComparingOriginalForTesting)
     }
 
+    @Test("原位整段译文：多行软换行英文在翻译时聚合为完整段落，译文模式整块统一字号渲染，切回原文还原逐行框")
+    func multiLineParagraphTranslatesAsWholeAndRendersUnifiedBlock() throws {
+        _ = NSApplication.shared
+        let window = InPlaceOCROverlayWindow()
+        defer { window.discard() }
+
+        let lines = [
+            OCRTextLine(
+                text: "Translation session successfully processes strings, yet the canvas fails to update its displayed text",
+                candidates: [],
+                confidence: 0.96,
+                boundingBox: PixelRect(origin: PixelPoint(x: 20, y: 20), size: PixelSize(width: 940, height: 28))
+            ),
+            OCRTextLine(
+                text: "despite state changes. Suspecting a layout invalidation issue where the rendered view ignores updated",
+                candidates: [],
+                confidence: 0.96,
+                boundingBox: PixelRect(origin: PixelPoint(x: 20, y: 58), size: PixelSize(width: 970, height: 28))
+            ),
+            OCRTextLine(
+                text: "model bindings. Tracing the view hierarchy to verify whether property wrappers trigger redraws on",
+                candidates: [],
+                confidence: 0.96,
+                boundingBox: PixelRect(origin: PixelPoint(x: 20, y: 96), size: PixelSize(width: 930, height: 28))
+            ),
+            OCRTextLine(
+                text: "translation completion.",
+                candidates: [],
+                confidence: 0.96,
+                boundingBox: PixelRect(origin: PixelPoint(x: 20, y: 134), size: PixelSize(width: 220, height: 28))
+            ),
+        ]
+        let result = OCRResult(lines: lines, imagePixelSize: PixelSize(width: 1024, height: 220))
+        let image = makeImage(width: 1024, height: 220)
+
+        window.show(result: result, sourceImage: image, near: .zero)
+        #expect(window.debugBlocksForTesting.count == 4, "原文模式应保持 4 个独立定位框便于逐行划词")
+
+        let toTranslate = window.linesForTranslation()
+        #expect(toTranslate.count == 1, "4 行软换行自然段应聚合为 1 句完整上下文送翻")
+        #expect(toTranslate[0].text.hasSuffix("trigger redraws on translation completion."))
+
+        let fullTranslation = "翻译会话成功处理字符串，但尽管状态发生变化，画布仍无法更新其显示的文本。跟踪视图层次结构，以验证属性包装器是否在翻译完成后触发重绘。"
+        window.showTranslation(TranslationAligner.align(
+            lines: toTranslate,
+            translations: [fullTranslation],
+            sourceLanguage: "en",
+            targetLanguage: "zh-Hans"
+        ))
+
+        #expect(window.debugModeForTesting == .translation)
+        #expect(window.debugBlocksForTesting.count == 1, "译文模式应以 1 个整段无缝块覆盖原 4 行")
+        let block = try #require(window.debugBlocksForTesting.first)
+        #expect(block.translatedText == fullTranslation)
+        #expect(block.fontSize < 30, "整段覆盖块字号必须按单行中位高度推算，绝不能按 4 行总高放大")
+        #expect(block.needsReflow)
+        #expect(window.debugStatusTextForTesting.contains("1 段"))
+
+        // 切回原文模式后，应立即还原 4 个逐行定位框。
+        window.toggleModeShortcut()
+        #expect(window.debugModeForTesting == .original)
+        #expect(window.debugBlocksForTesting.count == 4)
+
+        // 再次切回译文模式（使用缓存译文），重新呈现整段覆盖块。
+        window.toggleModeShortcut()
+        #expect(window.debugModeForTesting == .translation)
+        #expect(window.debugBlocksForTesting.count == 1)
+
+        // 2D 整段精准划词：拖拽首行片段应只选中前半部分译文而非全文；跨全宽锚点应选中整段。
+        window.setSelectionForTesting(
+            fromPixels: PixelPoint(x: 24, y: 28),
+            toPixels: PixelPoint(x: 260, y: 36)
+        )
+        let partial = window.debugSelectedTextForTesting
+        #expect(!partial.isEmpty && partial.count < fullTranslation.count, "首行局部拖拽应只选中局部译文")
+
+        // 右键菜单指定源语言覆盖：透传手动源语言并重译，新结果到来时自动复位为自动检测。
+        var capturedOverride: String?
+        window.onRequestTranslation = { source, _ in
+            capturedOverride = source
+        }
+        window.applySourceLanguageOverrideAndRetranslate("en")
+        #expect(window.selectedSourceLanguageOverride == "en")
+        #expect(capturedOverride == "en")
+
+        window.show(result: result, sourceImage: image, near: .zero)
+        #expect(window.selectedSourceLanguageOverride == nil, "新截图识别结果展示时必须复位手动源语言覆盖")
+    }
+
     @Test("翻译不可用时回到原文模式并说明原因，不残留空白覆盖")
     func translationUnavailableFallsBackToOriginal() throws {
         _ = NSApplication.shared
@@ -219,6 +323,17 @@ struct InPlaceOCROverlayTests {
         for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             #expect(panel.standardWindowButton(buttonType)?.isHidden == true)
         }
+        // 分段胶囊与画布均不得触发窗口背景拖动
+        let segmented = findFirst(OCRSegmentedControl.self, in: panel.contentView)
+        #expect(segmented?.mouseDownCanMoveWindow == false)
+        let canvas = findFirst(InPlaceOCRCanvasView.self, in: panel.contentView)
+        #expect(canvas?.mouseDownCanMoveWindow == false)
+    }
+
+    private func findFirst<T: NSView>(_ type: T.Type, in view: NSView?) -> T? {
+        guard let view else { return nil }
+        if let hit = view as? T { return hit }
+        return view.subviews.lazy.compactMap { findFirst(type, in: $0) }.first
     }
 
     @Test("画布按等比缩放绘制原图，且上下方向正确")
@@ -246,6 +361,7 @@ struct InPlaceOCROverlayTests {
         let bottom = try #require(rep.colorAt(x: midX, y: bottomY)?.usingColorSpace(.deviceRGB))
         #expect(top.redComponent > 0.75 && top.blueComponent < 0.4, "原图上半必须仍在画布上半")
         #expect(bottom.blueComponent > 0.75 && bottom.redComponent < 0.4, "原图下半必须仍在画布下半")
+        #expect(!canvas.mouseDownCanMoveWindow, "原位划词画布绝不能触发窗口背景拖动，否则划词会被劫持成移动窗口")
     }
 
     @Test("浮窗落点始终位于屏幕安全区内，并优先贴合选区")
@@ -262,6 +378,83 @@ struct InPlaceOCROverlayTests {
         #expect(frame.width >= InPlaceOCROverlayWindow.minimumSize.width)
         #expect(frame.height >= InPlaceOCROverlayWindow.minimumSize.height)
         #expect(abs(frame.midX - anchor.midX) < frame.width / 2)
+
+        // Retina 2x 下 800×480 像素实际逻辑仅 400×240pt，窗口不会暴涨至全屏
+        let retinaFrame = InPlaceOCROverlayWindow.preferredFrame(
+            near: anchor,
+            imagePixelSize: PixelSize(width: 800, height: 480),
+            visibleFrame: visible,
+            backingScale: 2
+        )
+        let nonRetinaFrame = InPlaceOCROverlayWindow.preferredFrame(
+            near: anchor,
+            imagePixelSize: PixelSize(width: 800, height: 480),
+            visibleFrame: visible,
+            backingScale: 1
+        )
+        #expect(retinaFrame.width < nonRetinaFrame.width)
+    }
+
+    @Test("对比按钮状态在切回原文后彻底归零，且云端无坐标结果不露出原位查看入口")
+    func compareResetAndCloudCardFallback() throws {
+        _ = NSApplication.shared
+        let window = InPlaceOCROverlayWindow()
+        defer { window.discard() }
+        let (result, image) = makeResult()
+
+        window.show(result: result, sourceImage: image, near: .zero)
+        window.showTranslation(TranslationAligner.align(
+            lines: result.lines,
+            translations: ["你好", "世界"],
+            sourceLanguage: "en",
+            targetLanguage: "zh-Hans"
+        ))
+        window.setComparingOriginalForTesting(true)
+        #expect(window.debugIsComparingOriginalForTesting)
+
+        // 切回加载或重新展示原文结果后，对比态必须彻底复位
+        window.show(result: result, sourceImage: image, near: .zero)
+        #expect(!window.debugIsComparingOriginalForTesting)
+
+        // 控制器收到无坐标云端结果时，自动落经典卡片且不展示「原位查看」入口
+        let settings = makeSettings()
+        let preferences = makePreferences(silentCopy: false, inPlace: true)
+        let controller = OverlayController(settings: settings, inPlaceOCRPreferences: preferences)
+        defer { controller.ocrPanelForTesting.hide() }
+        let cloudResult = OCRResult(
+            lines: [OCRTextLine(text: "Remote OCR", candidates: [], confidence: 1, boundingBox: .zero)],
+            imagePixelSize: PixelSize(width: 400, height: 240),
+            coordinateCapability: .unavailable
+        )
+        controller.handleOCRResultForTesting(cloudResult, for: image, near: CGRect(x: 100, y: 100, width: 120, height: 80))
+        #expect(controller.isOCRPanelCreatedForTesting)
+        #expect(!controller.isInPlaceOCRWindowCreatedForTesting)
+        #expect(!controller.ocrPanelForTesting.isInPlaceOverlayEntryVisibleForDiagnostics)
+    }
+
+    @Test("原位浮窗 ↔ 文本卡片切换继承置顶状态")
+    func switchingWindowsPreservesAlwaysOnTop() async throws {
+        _ = NSApplication.shared
+        let settings = makeSettings()
+        let preferences = makePreferences(silentCopy: false, inPlace: true)
+        let controller = OverlayController(settings: settings, inPlaceOCRPreferences: preferences)
+        let (result, image) = makeResult()
+
+        controller.handleOCRResultForTesting(result, for: image, near: CGRect(x: 100, y: 100, width: 80, height: 60))
+        let window = try #require(controller.inPlaceOCRWindowForTesting)
+        window.setAlwaysOnTop(false)
+        #expect(!window.debugIsAlwaysOnTopForTesting)
+
+        window.onSwitchToTextCard?()
+        let panel = controller.ocrPanelForTesting
+        #expect(!panel.isAlwaysOnTop, "切至文本卡片后必须继承未置顶状态")
+
+        panel.setAlwaysOnTop(true)
+        panel.onShowInPlaceOverlay?()
+        let restored = try #require(controller.inPlaceOCRWindowForTesting)
+        #expect(restored.debugIsAlwaysOnTopForTesting, "切回原位浮窗后必须继承置顶状态")
+        restored.hide()
+        await settle()
     }
 
     // MARK: - 静默复制与呈现流程（控制器）

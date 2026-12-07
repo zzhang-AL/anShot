@@ -839,6 +839,11 @@ private final class SettingsViewController: NSViewController {
     private var ocrPrivacyIcon: NSImageView?
     private var ocrPrivacyLabel: NSTextField!
     private var ocrTestButton: SettingsPushButton!
+    private var ocrEngineStatusPill: SettingsStatusPill?
+    private var ocrActionSummaryLabel: NSTextField?
+    private var ocrSurfaceModeControl: OCRSegmentedControl?
+    private var ocrSurfaceHintLabel: NSTextField?
+    private var ocrMergeLineBreaksRow: SettingsToggleRow?
 
     /// 密钥行集合。
     ///
@@ -863,8 +868,6 @@ private final class SettingsViewController: NSViewController {
     // 文字识别与翻译扩展偏好控件
     private var ocrLanguagePrefPopUp: NSPopUpButton!
     private var ocrDetectBarcodesRow: SettingsToggleRow!
-    private var ocrInPlaceOverlayRow: SettingsToggleRow!
-    private var ocrSilentCopyRow: SettingsToggleRow!
     private var translationTargetPrefPopUp: NSPopUpButton!
     private var selectionFloatingButtonRow: SettingsToggleRow!
     private var longshotAutoScrollRow: SettingsToggleRow!
@@ -1138,6 +1141,10 @@ private final class SettingsViewController: NSViewController {
             refreshShelfStorageSummaryIfLoaded()
         } else if page == .sync {
             refreshSyncPageIfLoaded()
+        } else if page == .recognition {
+            refreshOCRControls()
+        } else if page == .translation {
+            refreshTranslationControls()
         }
     }
 
@@ -1229,7 +1236,10 @@ private final class SettingsViewController: NSViewController {
                 makeSyncAdvancedCard(),
             ]
         case .recognition:
-            cards = [makeOCRCard()]
+            cards = [
+                makeOCRBehaviorCard(),
+                makeOCREngineCard(),
+            ]
         case .translation:
             cards = [
                 makeTranslationGeneralCard(),
@@ -5728,28 +5738,97 @@ private final class SettingsViewController: NSViewController {
         )
     }
 
-    // MARK: 文字识别卡片
+    // MARK: 文字识别卡片（拆分为「识别结果与交互」+「识别引擎与云端配置」两张高内聚卡片）
 
-    /// 「文字识别」卡片。
+    /// 卡片 1：「识别结果与交互」——结果呈现方式（原位浮窗 / 文本卡片 / 静默复制）、
+    /// 默认识别语言、默认合并换行与二维码/条码扫描。
+    private func makeOCRBehaviorCard() -> SettingsCardView {
+        let modeControl = OCRSegmentedControl(segments: [
+            .init(title: "原位浮窗", symbolName: "rectangle.on.rectangle"),
+            .init(title: "文本卡片", symbolName: "doc.text"),
+            .init(title: "静默复制", symbolName: "doc.on.clipboard"),
+        ])
+        modeControl.onSelectionChanged = { [weak self] index in
+            self?.ocrSurfaceModeChanged(index: index)
+        }
+        ocrSurfaceModeControl = modeControl
+
+        let surfaceRow = SettingsControlRow(
+            label: "结果呈现方式",
+            control: modeControl,
+            help: "决定截图识别完成后默认如何呈现：原位浮窗支持在截图上直接划词与译文覆盖；文本卡片适合编辑与双语对照；静默复制直接写入剪贴板不弹窗（二维码与框选翻译除外）。"
+        )
+
+        let surfaceHint = NSTextField(wrappingLabelWithString: "")
+        surfaceHint.font = .systemFont(ofSize: 11.5)
+        surfaceHint.textColor = .secondaryLabelColor
+        surfaceHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        ocrSurfaceHintLabel = surfaceHint
+
+        let surfaceBlock = NSStackView(views: [surfaceRow, surfaceHint])
+        surfaceBlock.orientation = .vertical
+        surfaceBlock.alignment = .leading
+        surfaceBlock.spacing = 6
+        surfaceBlock.translatesAutoresizingMaskIntoConstraints = false
+        surfaceRow.widthAnchor.constraint(equalTo: surfaceBlock.widthAnchor).isActive = true
+        surfaceHint.widthAnchor.constraint(equalTo: surfaceBlock.widthAnchor).isActive = true
+
+        let langPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+        for pref in OCRLanguagePreference.allCases {
+            langPopUp.addItem(withTitle: pref.displayName)
+        }
+        langPopUp.target = self
+        langPopUp.action = #selector(ocrLanguagePrefChanged)
+        langPopUp.font = .systemFont(ofSize: 13)
+        ocrLanguagePrefPopUp = langPopUp
+        let ocrLanguageRow = SettingsControlRow(
+            label: "默认识别语言",
+            control: langPopUp,
+            help: "控制本机 Apple Vision 的优先识别语种（云端多模态引擎自动识别全语种）。"
+        )
+
+        let mergeRow = SettingsToggleRow(
+            title: "默认合并段落换行",
+            subtitle: "在文本卡片中自动将段内硬换行拼接为连贯段落，可随时无损还原"
+        )
+        mergeRow.isOn = settings.ocrMergeLineBreaks
+        mergeRow.toggle.target = self
+        mergeRow.toggle.action = #selector(ocrMergeLineBreaksPrefChanged(_:))
+        ocrMergeLineBreaksRow = mergeRow
+
+        let barcodeRow = SettingsToggleRow(
+            title: "同时识别二维码 / 条形码",
+            subtitle: "识别文字时同步扫描二维码与条码，支持一键复制或打开链接"
+        )
+        barcodeRow.isOn = settings.ocrDetectBarcodes
+        barcodeRow.toggle.target = self
+        barcodeRow.toggle.action = #selector(ocrDetectBarcodesChanged(_:))
+        ocrDetectBarcodesRow = barcodeRow
+
+        return SettingsCardView(
+            symbolName: "rectangle.on.rectangle.angled",
+            title: "识别结果与交互",
+            accentColor: SettingsPage.recognition.badgeColor,
+            rows: [surfaceBlock, ocrLanguageRow, mergeRow, barcodeRow],
+            rowSpacing: 10
+        )
+    }
+
+    /// 卡片 2：「识别引擎与云端配置」——引擎选择、就绪状态胶囊、云端凭据、隐私说明与一键测试。
     ///
     /// 隐私提示不是装饰：选中会把图像送出本机的 provider 时，界面必须**持续**说明
     /// 这一点。只在首次弹一次确认框是不够的——弹窗会被点掉，而“图会发出去”
     /// 这件事在每一次使用前都成立。
-    private func makeOCRCard() -> SettingsCardView {
+    private func makeOCREngineCard() -> SettingsCardView {
+        let statusPill = SettingsStatusPill()
+        ocrEngineStatusPill = statusPill
+
         let popUp = NSPopUpButton(frame: .zero, pullsDown: false)
         for kind in OCRProviderKind.allCases {
             popUp.addItem(withTitle: kind.displayName)
         }
         popUp.target = self
         popUp.action = #selector(ocrProviderChanged)
-        // 与输入框同理：系统外观关掉，背景与描边交给外壳，
-        // 否则下拉框会带一层浮凸高光，与旁边的输入框不是一套东西。
-        popUp.isBordered = false
-        // 说明：下拉框的外观由 `NSPopUpButtonCell` 决定，实测 `isBordered = false`
-        // 与 `bezelStyle` 都改不掉它自带的凸起圆角。它自身是个系统控件，
-        // 强行自绘要连带实现弹出菜单与键盘导航，不值得。
-        // 真正的「统一」体现在**高度与字号与输入框一致**。
-        popUp.bezelStyle = .inline
         popUp.font = .systemFont(ofSize: 13)
         ocrProviderPopUp = popUp
 
@@ -5758,56 +5837,15 @@ private final class SettingsViewController: NSViewController {
             control: popUp
         )
 
-        let langPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
-        for pref in OCRLanguagePreference.allCases {
-            langPopUp.addItem(withTitle: pref.displayName)
-        }
-        langPopUp.target = self
-        langPopUp.action = #selector(ocrLanguagePrefChanged)
-        langPopUp.isBordered = false
-        langPopUp.bezelStyle = .inline
-        langPopUp.font = .systemFont(ofSize: 13)
-        ocrLanguagePrefPopUp = langPopUp
-        let ocrLanguageRow = SettingsControlRow(
-            label: "默认识别语言",
-            control: langPopUp
-        )
-
-        let barcodeRow = SettingsToggleRow(title: "同时识别二维码 / 条形码")
-        barcodeRow.isOn = settings.ocrDetectBarcodes
-        barcodeRow.toggle.target = self
-        barcodeRow.toggle.action = #selector(ocrDetectBarcodesChanged(_:))
-        ocrDetectBarcodesRow = barcodeRow
-
-        let inPlaceOverlayRow = SettingsToggleRow(
-            title: "在原图上直接覆盖文字与译文",
-            subtitle: "支持直接在截图原位划词复制并叠放译文"
-        )
-        inPlaceOverlayRow.isOn = InPlaceOCRPreferences.shared.preferInPlaceOverlay
-        inPlaceOverlayRow.toggle.target = self
-        inPlaceOverlayRow.toggle.action = #selector(ocrInPlaceOverlayChanged(_:))
-        ocrInPlaceOverlayRow = inPlaceOverlayRow
-
-        let silentCopyRow = SettingsToggleRow(
-            title: "纯文本识别后直接复制（不弹窗）",
-            subtitle: "开启后仅跳过纯文本覆盖层，二维码与翻译仍正常显示"
-        )
-        silentCopyRow.isOn = InPlaceOCRPreferences.shared.silentCopyEnabled
-        silentCopyRow.toggle.target = self
-        silentCopyRow.toggle.action = #selector(ocrSilentCopyChanged(_:))
-        ocrSilentCopyRow = silentCopyRow
-
         let endpointRow = SettingsFieldRow(label: "接口地址", placeholder: "留空使用默认接口地址")
         let modelRow = SettingsFieldRow(label: "模型", placeholder: "留空使用默认模型")
         let keyRow = SettingsFieldRow(label: "API Key", placeholder: "仅保存在本机，不会上传", isSecure: true)
-        // 第二个凭据：只有用「Key + Secret」换 token 的服务（百度 OCR）才需要。
         let secretRow = SettingsFieldRow(
             label: "Secret Key",
             placeholder: "仅保存在本机，不会上传",
             isSecure: true
         )
         for row in [endpointRow, modelRow, keyRow, secretRow] {
-            // 失焦即保存：不能只靠回车——用户填完密钥直接关窗口是最常见的操作。
             row.field.delegate = self
         }
         ocrEndpointRow = endpointRow
@@ -5846,6 +5884,13 @@ private final class SettingsViewController: NSViewController {
             privacyRow.trailingAnchor.constraint(equalTo: privacyBox.trailingAnchor, constant: -10),
         ])
 
+        let summary = NSTextField(labelWithString: "")
+        summary.font = .systemFont(ofSize: 11.5)
+        summary.textColor = .secondaryLabelColor
+        summary.lineBreakMode = .byTruncatingTail
+        summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        ocrActionSummaryLabel = summary
+
         let testButton = SettingsPushButton(
             title: "测试连接",
             target: self,
@@ -5855,7 +5900,7 @@ private final class SettingsViewController: NSViewController {
 
         let testSpacer = NSView()
         testSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actionRow = NSStackView(views: [testSpacer, testButton])
+        let actionRow = NSStackView(views: [summary, testSpacer, testButton])
         actionRow.orientation = .horizontal
         actionRow.alignment = .centerY
         actionRow.spacing = 10
@@ -5863,10 +5908,6 @@ private final class SettingsViewController: NSViewController {
 
         let rows: [NSView] = [
             providerRow,
-            ocrLanguageRow,
-            barcodeRow,
-            inPlaceOverlayRow,
-            silentCopyRow,
             endpointRow,
             modelRow,
             keyRow,
@@ -5888,8 +5929,9 @@ private final class SettingsViewController: NSViewController {
 
         return SettingsCardView(
             symbolName: "text.viewfinder",
-            title: "识别服务与交互",
+            title: "识别引擎与云端配置",
             accentColor: SettingsPage.recognition.badgeColor,
+            trailingAccessory: statusPill,
             content: content
         )
     }
@@ -5903,9 +5945,20 @@ private final class SettingsViewController: NSViewController {
         if let langIndex = OCRLanguagePreference.allCases.firstIndex(of: settings.ocrLanguage) {
             ocrLanguagePrefPopUp?.selectItem(at: langIndex)
         }
+        ocrMergeLineBreaksRow?.isOn = settings.ocrMergeLineBreaks
         ocrDetectBarcodesRow?.isOn = settings.ocrDetectBarcodes
-        ocrInPlaceOverlayRow?.isOn = InPlaceOCRPreferences.shared.preferInPlaceOverlay
-        ocrSilentCopyRow?.isOn = InPlaceOCRPreferences.shared.silentCopyEnabled
+
+        // 结果呈现方式：从两项布尔偏好映射回三选一分段（0=原位浮窗, 1=文本卡片, 2=静默复制）。
+        let surfaceModeIndex: Int
+        if InPlaceOCRPreferences.shared.silentCopyEnabled {
+            surfaceModeIndex = 2
+        } else if InPlaceOCRPreferences.shared.preferInPlaceOverlay {
+            surfaceModeIndex = 0
+        } else {
+            surfaceModeIndex = 1
+        }
+        ocrSurfaceModeControl?.setSelectedIndex(surfaceModeIndex, notify: false, animated: false)
+        refreshOCRSurfaceHint(modeIndex: surfaceModeIndex, provider: kind)
 
         let config = ocrSettings.config(for: kind)
         ocrEndpointRow.field.stringValue = config.endpoint
@@ -5918,22 +5971,18 @@ private final class SettingsViewController: NSViewController {
             : "留空默认：\(kind.defaultModel)"
         ocrKeyRow.field.stringValue = config.apiKey
         ocrSecretRow.field.stringValue = config.secretKey
-        // 每次刷新都回到隐藏态：换 provider、或重新打开设置窗口时，
-        // 密钥不该还明着摊在那里。
         ocrKeyRow.setContentVisible(false)
         ocrSecretRow.setContentVisible(false)
 
-        // 本机识别不需要这些字段。隐藏而不是置灰：
-        // 卡片里堆着用不到的输入框，反而让人以为它们该填。
         let needsCredentials = kind.requiresAPIKey
         ocrEndpointRow.isHidden = !needsCredentials
         ocrKeyRow.isHidden = !needsCredentials
-        // 模型名只对「有多个模型可选」的服务有意义。百度 OCR 是固定能力的
-        // 传统服务，给它一个模型输入框只会让人以为必须先填点什么。
         ocrModelRow.isHidden = !kind.requiresModel
         ocrSecretRow.isHidden = !kind.requiresSecretKey
-        ocrTestButton.isHidden = !needsCredentials
-        ocrTestButton.title = "测试连接"
+        ocrTestButton.isHidden = false
+        ocrTestButton.title = needsCredentials ? "测试连接" : "测试本机识别"
+
+        refreshOCREngineStatus(kind: kind)
 
         if kind.sendsImageOffDevice {
             let amber = AnShotTheme.dynamic(
@@ -5952,10 +6001,44 @@ private final class SettingsViewController: NSViewController {
         }
     }
 
+    private func refreshOCRSurfaceHint(modeIndex: Int, provider: OCRProviderKind) {
+        switch modeIndex {
+        case 0:
+            if provider.coordinateCapability == .unavailable {
+                ocrSurfaceHintLabel?.stringValue = "当前所选「\(provider.displayName)」不返回文本坐标，识别后将自动使用文本卡片展示。"
+            } else {
+                ocrSurfaceHintLabel?.stringValue = "在截图原位直接划词、双击选行、缩放查看并原位覆盖译文，随时可一键切至文本卡片。"
+            }
+        case 1:
+            ocrSurfaceHintLabel?.stringValue = "识别后直接打开可编辑的文本卡片窗，适合大段编辑、合并换行与上下双语对照。"
+        default:
+            ocrSurfaceHintLabel?.stringValue = "纯文本识别成功后直接写入剪贴板不弹窗；含二维码或框选翻译时仍正常展示交互窗。"
+        }
+    }
+
+    private func refreshOCREngineStatus(kind: OCRProviderKind) {
+        let configured = ocrSettings.isConfigured(kind)
+        let supportsInPlace = (kind.coordinateCapability != .unavailable)
+
+        if !kind.requiresAPIKey {
+            ocrEngineStatusPill?.render(text: "本机就绪 · 支持原位", tone: .success)
+            ocrActionSummaryLabel?.stringValue = "当前引擎：\(kind.displayName) · 离线精确坐标"
+        } else if configured {
+            if supportsInPlace {
+                ocrEngineStatusPill?.render(text: "已配置 · 支持原位", tone: .success)
+                ocrActionSummaryLabel?.stringValue = "当前引擎：\(kind.displayName) · 返回精确位置"
+            } else {
+                ocrEngineStatusPill?.render(text: "已配置 · 文本卡片", tone: .neutral)
+                ocrActionSummaryLabel?.stringValue = "当前引擎：\(kind.displayName) · 仅返回文本（自动用卡片）"
+            }
+        } else {
+            let missing = kind.requiresSecretKey ? "待填写 Key 与 Secret" : "待填写 API Key"
+            ocrEngineStatusPill?.render(text: missing, tone: .warning)
+            ocrActionSummaryLabel?.stringValue = "请先填写上方云端凭据后再启用「\(kind.displayName)」"
+        }
+    }
+
     /// 把输入框内容写回当前 provider 的配置。
-    ///
-    /// “当前 provider”而不是“所有 provider”：每个 provider 各存一份，
-    /// 切回去时填的东西还在。Apple Vision 没有任何字段，直接跳过。
     private func persistOCRFields() {
         let kind = ocrSettings.selectedKind
         guard kind.requiresAPIKey else { return }
@@ -5968,6 +6051,7 @@ private final class SettingsViewController: NSViewController {
 
         do {
             try ocrSettings.save(config, for: kind)
+            refreshOCREngineStatus(kind: kind)
         } catch {
             setMessage("保存识别配置失败：\(error.localizedDescription)")
         }
@@ -6437,12 +6521,22 @@ private final class SettingsViewController: NSViewController {
         settings.setOCRDetectBarcodes(sender.state == .on)
     }
 
-    @objc private func ocrInPlaceOverlayChanged(_ sender: NSSwitch) {
-        InPlaceOCRPreferences.shared.preferInPlaceOverlay = (sender.state == .on)
+    @objc private func ocrMergeLineBreaksPrefChanged(_ sender: NSSwitch) {
+        settings.setOCRMergeLineBreaks(sender.state == .on)
     }
 
-    @objc private func ocrSilentCopyChanged(_ sender: NSSwitch) {
-        InPlaceOCRPreferences.shared.silentCopyEnabled = (sender.state == .on)
+    private func ocrSurfaceModeChanged(index: Int) {
+        switch index {
+        case 0:
+            InPlaceOCRPreferences.shared.preferInPlaceOverlay = true
+            InPlaceOCRPreferences.shared.silentCopyEnabled = false
+        case 1:
+            InPlaceOCRPreferences.shared.preferInPlaceOverlay = false
+            InPlaceOCRPreferences.shared.silentCopyEnabled = false
+        default:
+            InPlaceOCRPreferences.shared.silentCopyEnabled = true
+        }
+        refreshOCRSurfaceHint(modeIndex: index, provider: ocrSettings.selectedKind)
     }
 
     @objc private func translationTargetPrefChanged() {
@@ -6483,27 +6577,33 @@ private final class SettingsViewController: NSViewController {
             return
         }
 
+        let testingKind = ocrSettings.selectedKind
+        let defaultButtonTitle = testingKind.requiresAPIKey ? "测试连接" : "测试本机识别"
         ocrTestButton.isEnabled = false
         ocrTestButton.title = "测试中…"
-        presentFeedback("正在测试识别连接…", style: .loading)
+        presentFeedback(testingKind.requiresAPIKey ? "正在测试识别连接…" : "正在测试本机文字识别…", style: .loading)
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.ocrTestButton.isEnabled = true
-                self.ocrTestButton.title = "测试连接"
+                self.ocrTestButton.title = self.ocrSettings.selectedKind.requiresAPIKey ? "测试连接" : "测试本机识别"
             }
             do {
                 let service = OCRService(settings: self.ocrSettings)
-                _ = try await service.recognize(in: image)
+                let result = try await service.recognize(in: image)
                 guard self.currentPage == .recognition else { return }
-                self.presentFeedback("连接正常", style: .success)
+                let msg = testingKind.requiresAPIKey
+                    ? "连接正常（识别出 \(result.lines.count) 行测试文本）"
+                    : "本机 Apple Vision 识别正常"
+                self.presentFeedback(msg, style: .success)
             } catch {
                 guard self.currentPage == .recognition else { return }
                 let detail = SettingsFeedbackBubbleView.conciseDetail(error.localizedDescription)
-                self.presentFeedback("连接失败：\(detail)", style: .error)
+                self.presentFeedback("测试失败：\(detail)", style: .error)
             }
         }
+        _ = defaultButtonTitle
     }
 
     // MARK: - 关于页
@@ -7324,13 +7424,19 @@ extension SettingsViewController: NSTextFieldDelegate {
             persistSyncTextFields(restartIfChanged: false)
             return
         }
-        let ours: [NSTextField?] = [
+        let ocrFields: [NSTextField?] = [
             ocrEndpointRow?.field, ocrModelRow?.field, ocrKeyRow?.field, ocrSecretRow?.field,
+        ]
+        if ocrFields.contains(where: { $0 === edited }) {
+            persistOCRFields()
+            return
+        }
+        let translationFields: [NSTextField?] = [
             translationEndpointRow?.field, translationModelRow?.field, translationKeyRow?.field,
         ]
-        guard ours.contains(where: { $0 === edited }) else { return }
-        persistOCRFields()
-        persistTranslationFields()
+        if translationFields.contains(where: { $0 === edited }) {
+            persistTranslationFields()
+        }
     }
 
     /// 隐藏态的密钥框拒绝粘贴。
