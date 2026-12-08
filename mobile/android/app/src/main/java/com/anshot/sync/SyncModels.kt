@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -213,8 +214,9 @@ object SyncRepository {
         if (loaded.isEmpty()) return false
         var added = false
         for (item in loaded.take(MAX_ITEMS)) {
-            if (!itemsMap.containsKey(item.id)) {
-                itemsMap[item.id] = item
+            val key = canonKey(item.id)
+            if (!itemsMap.containsKey(key)) {
+                itemsMap[key] = item
                 added = true
             }
         }
@@ -285,11 +287,14 @@ object SyncRepository {
         }
     }
 
-    fun findById(id: String): SyncedItem? = synchronized(lock) { itemsMap[id] }
+    private fun canonKey(id: String): String = id.trim().lowercase(Locale.ROOT)
+
+    fun findById(id: String): SyncedItem? = synchronized(lock) { itemsMap[canonKey(id)] }
 
     fun upsert(item: SyncedItem) {
         synchronized(lock) {
-            val prev = itemsMap[item.id]
+            val key = canonKey(item.id)
+            val prev = itemsMap[key]
             val resolvedDigest = item.contentDigest.ifEmpty {
                 prev?.contentDigest?.takeIf { it.isNotEmpty() }
                     ?: if (item.kind != "image" && item.textContent.isNotEmpty()) SyncDeduplicator.textDigest(item.textContent) else ""
@@ -302,31 +307,31 @@ object SyncRepository {
             )
             // 同内容去重：若仓库中已有不同 ID 但内容完全一致的旧条目，先移除旧重复项再写入最新状态
             if (resolvedDigest.isNotEmpty() || resolvedSecondary.isNotEmpty()) {
-                val dupIds = itemsMap.values
-                    .filter { existing ->
-                        existing.id != merged.id && (
+                val dupKeys = itemsMap.entries
+                    .filter { (existingKey, existing) ->
+                        existingKey != key && (
                             (resolvedDigest.isNotEmpty() && (existing.contentDigest == resolvedDigest || existing.secondaryDigest == resolvedDigest)) ||
                                 (resolvedSecondary.isNotEmpty() && (existing.contentDigest == resolvedSecondary || existing.secondaryDigest == resolvedSecondary))
                             )
                     }
-                    .map { it.id }
-                for (dupId in dupIds) {
-                    val old = itemsMap.remove(dupId)
+                    .map { it.key }
+                for (dupKey in dupKeys) {
+                    val old = itemsMap.remove(dupKey)
                     if (old != null && old.localImagePath != merged.localImagePath) {
                         old.localImagePath?.let { runCatching { File(it).delete() } }
                     }
                 }
             }
-            itemsMap[merged.id] = merged
+            itemsMap[key] = merged
             markItemsMutatedLocked()
             if (itemsMap.size > MAX_ITEMS) {
                 val sorted = snapshot()
-                val keepIds = sorted.take(MAX_ITEMS).map { it.id }.toSet()
+                val keepKeys = sorted.take(MAX_ITEMS).map { canonKey(it.id) }.toSet()
                 val iter = itemsMap.entries.iterator()
                 var evicted = false
                 while (iter.hasNext()) {
                     val entry = iter.next()
-                    if (entry.key !in keepIds) {
+                    if (entry.key !in keepKeys) {
                         entry.value.localImagePath?.let { runCatching { File(it).delete() } }
                         iter.remove()
                         evicted = true
@@ -343,7 +348,8 @@ object SyncRepository {
 
     fun attachLocalImage(itemId: String, localPath: String, contentDigest: String = "", secondaryDigest: String = "") {
         synchronized(lock) {
-            val cur = itemsMap[itemId] ?: return
+            val key = canonKey(itemId)
+            val cur = itemsMap[key] ?: return
             val resolvedDigest = contentDigest.ifEmpty { cur.contentDigest }
             val resolvedSecondary = secondaryDigest.ifEmpty { cur.secondaryDigest }
             val updated = cur.copy(
@@ -353,22 +359,22 @@ object SyncRepository {
             )
             // 图片下载完成后补齐真实字节指纹，一并合并清理仓库里内容完全一致的旧重复图片条目
             if (resolvedDigest.isNotEmpty() || resolvedSecondary.isNotEmpty()) {
-                val dupIds = itemsMap.values
-                    .filter { existing ->
-                        existing.id != itemId && (
+                val dupKeys = itemsMap.entries
+                    .filter { (existingKey, existing) ->
+                        existingKey != key && (
                             (resolvedDigest.isNotEmpty() && (existing.contentDigest == resolvedDigest || existing.secondaryDigest == resolvedDigest)) ||
                                 (resolvedSecondary.isNotEmpty() && (existing.contentDigest == resolvedSecondary || existing.secondaryDigest == resolvedSecondary))
                             )
                     }
-                    .map { it.id }
-                for (dupId in dupIds) {
-                    val old = itemsMap.remove(dupId)
+                    .map { it.key }
+                for (dupKey in dupKeys) {
+                    val old = itemsMap.remove(dupKey)
                     if (old != null && old.localImagePath != localPath) {
                         old.localImagePath?.let { runCatching { File(it).delete() } }
                     }
                 }
             }
-            itemsMap[itemId] = updated
+            itemsMap[key] = updated
             markItemsMutatedLocked()
             schedulePersistLocked()
         }
@@ -378,7 +384,7 @@ object SyncRepository {
     fun remove(id: String) {
         val removedAny: Boolean
         synchronized(lock) {
-            val removed = itemsMap.remove(id)
+            val removed = itemsMap.remove(canonKey(id))
             removed?.localImagePath?.let { runCatching { File(it).delete() } }
             removedAny = removed != null
             if (removedAny) {
@@ -398,7 +404,7 @@ object SyncRepository {
         synchronized(lock) {
             for (id in ids) {
                 if (id.isBlank()) continue
-                val removed = itemsMap.remove(id) ?: continue
+                val removed = itemsMap.remove(canonKey(id)) ?: continue
                 removed.localImagePath?.let { runCatching { File(it).delete() } }
                 removedCount++
             }

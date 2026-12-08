@@ -221,7 +221,8 @@ class LanDiscoveryHelperTest {
         val server = LocalLanRelayServer(
             blobRootDir = tmpDir,
             webAssetReader = { null },
-            nsdContext = null
+            nsdContext = null,
+            deviceIdProvider = { "android-self-device-99" }
         )
         val port = server.start(preferredPort = 0, roomId = keys.roomID, authToken = keys.authToken)
         assertTrue(port > 0)
@@ -231,13 +232,25 @@ class LanDiscoveryHelperTest {
             .readTimeout(1, TimeUnit.SECONDS)
             .build()
         try {
-            // 1) 同口令探测应仅凭 /healthz roomProof 直接命中 MATCH_ACTIVE_ROOM
+            // 0) 去中心化局域网探测必须自动排除自身 deviceId，防止手机连上自己的本地中继
+            val selfExcluded = LanDiscoveryHelper.probeEndpoint(
+                client = client,
+                baseUrl = "http://127.0.0.1:$port",
+                keys = keys,
+                accessKey = "",
+                requireProof = true,
+                excludeDeviceId = "android-self-device-99"
+            )
+            assertEquals(LanDiscoveryHelper.ProbeMatch.NONE, selfExcluded)
+
+            // 1) 同口令不同 deviceId 探测应仅凭 /healthz roomProof 直接命中 MATCH_ACTIVE_ROOM
             val match = LanDiscoveryHelper.probeEndpoint(
                 client = client,
                 baseUrl = "http://127.0.0.1:$port",
                 keys = keys,
                 accessKey = "",
-                requireProof = true
+                requireProof = true,
+                excludeDeviceId = "android-other-device-02"
             )
             assertEquals(LanDiscoveryHelper.ProbeMatch.MATCH_ACTIVE_ROOM, match)
 

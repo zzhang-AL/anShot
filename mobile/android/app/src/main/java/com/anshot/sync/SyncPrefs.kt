@@ -200,16 +200,68 @@ class SyncPrefs(context: Context) {
     val isConfigured: Boolean
         get() = (serverUrl.isNotBlank() || localHostEnabled) && passphrase.isNotBlank()
 
+    /** 是否配置了公网自部署服务器（有服务器即为服务器中心模式，服务器作为所有设备的统一同步中心）。 */
+    fun hasExternalPublicServer(): Boolean =
+        !localHostEnabled && (AnShotCrypto.isPublicInternetUrl(serverUrl) || AnShotCrypto.isPublicInternetUrl(fallbackServerUrl))
+
+    /** 自动将旧版「局域网为主 + 公网服务器为兜底」的本地配置无损升级为「服务器中心 + 可选局域网备用」。 */
+    fun normalizeServerCentricIfNeeded() {
+        if (localHostEnabled) return
+        val p = serverUrl
+        val f = fallbackServerUrl
+        if (AnShotCrypto.isPrivateLanOrLoopback(p) && AnShotCrypto.isPublicInternetUrl(f)) {
+            val pKey = accessKey
+            val fKey = fallbackAccessKey
+            val pSeq = lastSeq
+            val fSeq = fallbackLastSeq
+            sp.edit()
+                .putString("server_url", f)
+                .putString("access_key", fKey)
+                .putString("fallback_server_url", p)
+                .putString("fallback_access_key", pKey)
+                .putLong("last_seq", fSeq)
+                .putLong("fallback_last_seq", pSeq)
+                .commit()
+        }
+    }
+
+    /**
+     * 是否处于纯局域网去中心化模式：
+     * - 只要配置了公网服务器即进入「服务器中心」模式，本机不再作为局域网中继；
+     * - 未配置公网服务器且处于局域网直连或本机房间模式时，自动以去中心化对等节点运行。
+     */
+    fun isDecentralizedLanMode(): Boolean {
+        if (!isConfigured || passphrase.isBlank()) return false
+        if (hasExternalPublicServer()) return false
+        if (localHostEnabled) return true
+        val primary = serverUrl
+        return primary.isNotBlank() && AnShotCrypto.isPrivateLanOrLoopback(primary)
+    }
+
     /**
      * 更新配对配置并返回是否需要清空本机同步历史：
-     * - 仅修改门禁码或备用地址（非本机主机模式且主地址、房间口令均未变）时保留本机历史与主游标；
-     * - 更换主地址、更换房间口令或从本机主机切出时重置游标并返回 true。
+     * - 若主地址是私网局域网而备用地址是公网服务器（兼容旧版双通道二维码），自动提升公网服务器为主中心；
+     * - 仅修改门禁码或备用地址（主地址、房间口令均未变）时保留本机历史与主游标；
+     * - 更换主地址、更换房间口令或从独立本机房间切出时重置游标并返回 true。
      */
     fun applyPairing(cfg: AnShotCrypto.PairingConfig): Boolean {
-        val normPrimary = AnShotCrypto.normalizeServerUrl(cfg.serverUrl)
-        val normFallbackRaw = AnShotCrypto.normalizeServerUrl(cfg.fallbackUrl)
+        var normPrimary = AnShotCrypto.normalizeServerUrl(cfg.serverUrl)
+        var primaryKey = cfg.accessKey.trim()
+        var normFallbackRaw = AnShotCrypto.normalizeServerUrl(cfg.fallbackUrl)
+        var fallbackKey = cfg.fallbackAccessKey.trim()
+
+        // 服务器中心归一化：只要配对配置里包含公网服务器，自动提升为主中心，可选局域网降为辅助
+        if (AnShotCrypto.isPrivateLanOrLoopback(normPrimary) && AnShotCrypto.isPublicInternetUrl(normFallbackRaw)) {
+            val oldLan = normPrimary
+            val oldLanKey = primaryKey
+            normPrimary = normFallbackRaw
+            primaryKey = fallbackKey
+            normFallbackRaw = oldLan
+            fallbackKey = oldLanKey
+        }
+
         val normFallback = if (normFallbackRaw.isNotEmpty() && normFallbackRaw != normPrimary) normFallbackRaw else ""
-        val normFallbackKey = if (normFallback.isNotEmpty()) cfg.fallbackAccessKey.trim() else ""
+        val normFallbackKey = if (normFallback.isNotEmpty()) fallbackKey else ""
         val trimmedPass = cfg.passphrase.trim()
         val sameRoom = !localHostEnabled &&
             serverUrl.isNotEmpty() &&
@@ -221,7 +273,7 @@ class SyncPrefs(context: Context) {
             .putBoolean("local_host_enabled", false)
             .putString("server_url", normPrimary)
             .putString("passphrase", trimmedPass)
-            .putString("access_key", cfg.accessKey.trim())
+            .putString("access_key", primaryKey)
             .putString("fallback_server_url", normFallback)
             .putString("fallback_access_key", normFallbackKey)
             .putBoolean("enabled", true)
@@ -253,10 +305,15 @@ class SyncPrefs(context: Context) {
             .putBoolean("enabled", true)
             .putString("passphrase", finalPass)
             .putLong("last_seq", 0L)
-        if (curFallback.isEmpty() && curPrimary.isNotEmpty() && !LanDiscoveryHelper.isPrivateLanUrl(curPrimary)) {
+        if (curPrimary.isNotEmpty() && !LanDiscoveryHelper.isPrivateLanUrl(curPrimary)) {
+            if (curFallback.isEmpty()) {
+                editor
+                    .putString("fallback_server_url", curPrimary)
+                    .putString("fallback_access_key", accessKey)
+            }
             editor
-                .putString("fallback_server_url", curPrimary)
-                .putString("fallback_access_key", accessKey)
+                .putString("server_url", "")
+                .putString("access_key", "")
         }
         editor.commit()
         return finalPass

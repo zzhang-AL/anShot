@@ -44,6 +44,18 @@ object AnShotCrypto {
         val fallbackAccessKey: String = ""
     )
 
+    enum class ShareBundleKind {
+        SERVER_CENTRIC_WITH_LAN,
+        SERVER_CENTRIC,
+        LAN_ONLY_UNDER_SERVER,
+        TAILSCALE,
+        LAN_DECENTRALIZED_WITH_TAILSCALE,
+        LAN_DECENTRALIZED,
+        CONNECTED_PEER_WITH_FALLBACK,
+        CONNECTED_PEER_LAN,
+        GENERIC_CHANNEL
+    }
+
     /** 移动端向外分享配对二维码时的目标模式描述。 */
     data class SharePairingBundle(
         val title: String,
@@ -53,7 +65,8 @@ object AnShotCrypto {
         val primaryUrl: String,
         val fallbackUrl: String,
         val shortcutConfigJson: String,
-        val requiresMacLan: Boolean
+        val requiresMacLan: Boolean,
+        val kind: ShareBundleKind = ShareBundleKind.GENERIC_CHANNEL
     )
 
     /**
@@ -114,17 +127,27 @@ object AnShotCrypto {
         return "anshot-sync://pair?s=$s"
     }
 
-    /** 构造通用智能扫码引导链接：`<serverUrl>/pair#s=<base64url>`（Android/iPhone 系统相机扫码均可用）。 */
+    /** 构造通用智能扫码引导链接：`<host>/pair#s=<base64url>`（若含公网服务器则始终优先使用公网域名作为页面宿主，确保 5G/外网扫码可直接打开）。 */
     fun smartPairingUrl(
         serverUrl: String,
         passphrase: String,
         accessKey: String = "",
         fallbackUrl: String = "",
-        fallbackAccessKey: String = ""
+        fallbackAccessKey: String = "",
+        pageBaseUrl: String = ""
     ): String? {
         val normPrimary = normalizeServerUrl(serverUrl)
-        val s = encodePairingPayload(normPrimary, passphrase, accessKey, fallbackUrl, fallbackAccessKey) ?: return null
-        return "$normPrimary/pair#s=$s"
+        val normFallback = normalizeServerUrl(fallbackUrl)
+        val s = encodePairingPayload(normPrimary, passphrase, accessKey, normFallback, fallbackAccessKey) ?: return null
+        val explicitHost = normalizeServerUrl(pageBaseUrl)
+        val pageHost = when {
+            explicitHost.isNotEmpty() -> explicitHost
+            isPublicInternetUrl(normPrimary) -> normPrimary
+            isPublicInternetUrl(normFallback) -> normFallback
+            normFallback.isNotEmpty() && isPrivateLanOrLoopback(normPrimary) && !isPrivateLanOrLoopback(normFallback) -> normFallback
+            else -> normPrimary
+        }
+        return "$pageHost/pair#s=$s"
     }
 
     /** 构造 iOS 快捷指令可直接粘贴的配置 JSON（与 `pair.html` 一致）。 */
@@ -146,9 +169,11 @@ object AnShotCrypto {
     }
 
     /**
-     * 按当前运行模式生成可供另一台手机 / iPhone / Mac 扫码的分享方案列表：
-     * - 开启「本机局域网主机」时优先输出本机 Wi-Fi / 热点局域网地址（可附带自部署兜底）；
-     * - 未开本机主机但同时存在私网主地址 + 跨网兜底地址时，默认将「跨网自部署（无需 Mac）」排在首位。
+     * 按当前拓扑模式生成可供另一台手机 / iPhone / Mac 扫码的分享方案列表：
+     * 1. 有公网自部署服务器 → **服务器为中心**：始终将公网服务器排在首位（`/pair` 宿主为公网域名，5G/跨网与局域网均可直接扫码打开）；
+     *    若同时存在局域网地址，则附加为可选局域网加速兜底，并额外提供纯局域网直连切换项；
+     * 2. 无公网服务器（纯局域网）→ **去中心化对等**：优先输出本机局域网对等节点地址（无需依赖 Mac 常开），
+     *    若配置了 Tailscale 则优先提供跨网入口并保留局域网对等入口。
      */
     fun resolveSharePairingBundles(
         passphrase: String,
@@ -165,84 +190,164 @@ object AnShotCrypto {
         val normFallback = normalizeServerUrl(fallbackServerUrl)
         val normLocalHost = normalizeServerUrl(localHostLanUrl)
 
-        val bundles = ArrayList<SharePairingBundle>(2)
+        val bundles = ArrayList<SharePairingBundle>(3)
 
-        if (localHostEnabled && normLocalHost.isNotEmpty()) {
-            // 若用户原本还配置了外部自部署地址，则自动作为跨网兜底一并打包
-            val externalFallback = when {
-                normFallback.isNotEmpty() && normFallback != normLocalHost && !isLoopbackUrl(normFallback) -> normFallback
-                normPrimary.isNotEmpty() && normPrimary != normLocalHost && !isPrivateLanOrLoopback(normPrimary) -> normPrimary
-                else -> ""
-            }
-            val externalFallbackKey = when (externalFallback) {
-                normFallback -> fallbackAccessKey
-                normPrimary -> accessKey
-                else -> ""
-            }
-            val smart = smartPairingUrl(normLocalHost, trimmedPass, "", externalFallback, externalFallbackKey)
-            val app = appPairingUrl(normLocalHost, trimmedPass, "", externalFallback, externalFallbackKey)
-            val scTarget = if (externalFallback.isNotEmpty()) externalFallback else normLocalHost
-            val scKey = if (externalFallback.isNotEmpty()) externalFallbackKey else ""
-            val scJson = buildShortcutConfigJson(scTarget, trimmedPass, scKey).orEmpty()
-            if (smart != null && app != null) {
+        val publicEntry: Pair<String, String>? = when {
+            isPublicInternetUrl(normPrimary) -> normPrimary to accessKey.trim()
+            isPublicInternetUrl(normFallback) -> normFallback to fallbackAccessKey.trim()
+            else -> null
+        }
+
+        val privateLanCandidate: String = when {
+            normLocalHost.isNotEmpty() && !isLoopbackUrl(normLocalHost) -> normLocalHost
+            normPrimary.isNotEmpty() && isPrivateLanOrLoopback(normPrimary) && !isLoopbackUrl(normPrimary) -> normPrimary
+            normFallback.isNotEmpty() && isPrivateLanOrLoopback(normFallback) && !isLoopbackUrl(normFallback) -> normFallback
+            else -> ""
+        }
+
+        // 1) 服务器为中心模式：只要配置了公网服务器，首位二维码始终以服务器为中心且宿主为公网域名（支持互联网 + 局域网全网扫码）
+        if (publicEntry != null) {
+            val (pubUrl, pubKey) = publicEntry
+            val optionalLan = privateLanCandidate.takeIf { it.isNotEmpty() && it != pubUrl } ?: ""
+            val smartCenter = smartPairingUrl(
+                serverUrl = pubUrl,
+                passphrase = trimmedPass,
+                accessKey = pubKey,
+                fallbackUrl = optionalLan,
+                fallbackAccessKey = "",
+                pageBaseUrl = pubUrl
+            )
+            val appCenter = appPairingUrl(
+                serverUrl = pubUrl,
+                passphrase = trimmedPass,
+                accessKey = pubKey,
+                fallbackUrl = optionalLan,
+                fallbackAccessKey = ""
+            )
+            val scCenter = buildShortcutConfigJson(pubUrl, trimmedPass, pubKey).orEmpty()
+            if (smartCenter != null && appCenter != null) {
                 bundles.add(
                     SharePairingBundle(
-                        title = if (externalFallback.isNotEmpty()) "本机局域网主机 + 跨网兜底" else "本机局域网主机（免服务器）",
-                        subtitle = "同一 Wi-Fi 或手机热点下，Android / iPhone / Mac 扫码直连本机同步剪贴板",
-                        smartUrl = smart,
-                        appPairingUrl = app,
-                        primaryUrl = normLocalHost,
-                        fallbackUrl = externalFallback,
-                        shortcutConfigJson = scJson,
-                        requiresMacLan = false
+                        title = if (optionalLan.isNotEmpty()) "服务器中心（全网通用 · 含局域网）" else "服务器中心（全网通用）",
+                        subtitle = "5G 与 Wi-Fi 下扫码均可直接打开，所有设备以服务器为中心全天候同步",
+                        smartUrl = smartCenter,
+                        appPairingUrl = appCenter,
+                        primaryUrl = pubUrl,
+                        fallbackUrl = optionalLan,
+                        shortcutConfigJson = scCenter,
+                        requiresMacLan = false,
+                        kind = if (optionalLan.isNotEmpty()) ShareBundleKind.SERVER_CENTRIC_WITH_LAN else ShareBundleKind.SERVER_CENTRIC
                     )
                 )
             }
+            if (optionalLan.isNotEmpty()) {
+                val smartLan = smartPairingUrl(optionalLan, trimmedPass, "", pubUrl, pubKey, pageBaseUrl = optionalLan)
+                val appLan = appPairingUrl(optionalLan, trimmedPass, "", pubUrl, pubKey)
+                if (smartLan != null && appLan != null && bundles.none { it.smartUrl == smartLan }) {
+                    bundles.add(
+                        SharePairingBundle(
+                            title = "仅当前局域网直连",
+                            subtitle = "仅限同一 Wi-Fi 下使用（外网不可达，建议优先使用上方服务器中心二维码）",
+                            smartUrl = smartLan,
+                            appPairingUrl = appLan,
+                            primaryUrl = optionalLan,
+                            fallbackUrl = pubUrl,
+                            shortcutConfigJson = scCenter,
+                            requiresMacLan = optionalLan != normLocalHost,
+                            kind = ShareBundleKind.LAN_ONLY_UNDER_SERVER
+                        )
+                    )
+                }
+            }
+            return bundles
         }
 
-        val hasStandaloneFallback = normFallback.isNotEmpty() && !isPrivateLanOrLoopback(normFallback)
-        val primaryIsPrivate = normPrimary.isNotEmpty() && isPrivateLanOrLoopback(normPrimary)
-
-        if (hasStandaloneFallback && primaryIsPrivate && !localHostEnabled) {
-            // 默认优先分享纯跨网自部署地址：不使用 Mac 时另一台手机/iPhone 扫码 100% 可打开 /pair 并直连
-            val smartStandalone = smartPairingUrl(normFallback, trimmedPass, fallbackAccessKey)
-            val appStandalone = appPairingUrl(normFallback, trimmedPass, fallbackAccessKey)
-            val scStandalone = buildShortcutConfigJson(normFallback, trimmedPass, fallbackAccessKey).orEmpty()
-            if (smartStandalone != null && appStandalone != null) {
+        // 2) 非公网的外部虚拟专网（如 Tailscale）
+        val tailscaleEntry: Pair<String, String>? = when {
+            isTailscaleUrl(normPrimary) -> normPrimary to accessKey.trim()
+            isTailscaleUrl(normFallback) -> normFallback to fallbackAccessKey.trim()
+            else -> null
+        }
+        if (tailscaleEntry != null && !localHostEnabled) {
+            val (tsUrl, tsKey) = tailscaleEntry
+            val smartTs = smartPairingUrl(tsUrl, trimmedPass, tsKey, pageBaseUrl = tsUrl)
+            val appTs = appPairingUrl(tsUrl, trimmedPass, tsKey)
+            val scTs = buildShortcutConfigJson(tsUrl, trimmedPass, tsKey).orEmpty()
+            if (smartTs != null && appTs != null) {
                 bundles.add(
                     SharePairingBundle(
-                        title = "跨网 / 自部署（无需 Mac）",
-                        subtitle = "通过自部署或跨网地址直连，Mac 关机时手机与 iPhone 依然随时同步",
-                        smartUrl = smartStandalone,
-                        appPairingUrl = appStandalone,
-                        primaryUrl = normFallback,
+                        title = "Tailscale 跨网直连",
+                        subtitle = "已连入同一 Tailscale 网络的手机与电脑可直接扫码同步",
+                        smartUrl = smartTs,
+                        appPairingUrl = appTs,
+                        primaryUrl = tsUrl,
                         fallbackUrl = "",
-                        shortcutConfigJson = scStandalone,
-                        requiresMacLan = false
+                        shortcutConfigJson = scTs,
+                        requiresMacLan = false,
+                        kind = ShareBundleKind.TAILSCALE
                     )
                 )
             }
         }
 
-        if (normPrimary.isNotEmpty() && !isLoopbackUrl(normPrimary)) {
+        // 3) 纯局域网去中心化模式：优先使用本机对等节点地址，任意设备扫码即加入去中心化网状同步
+        if (normLocalHost.isNotEmpty() && !isLoopbackUrl(normLocalHost)) {
+            val tsFallback = tailscaleEntry?.first?.takeIf { it != normLocalHost }.orEmpty()
+            val tsFallbackKey = if (tsFallback.isNotEmpty()) tailscaleEntry?.second.orEmpty() else ""
+            val smartLocal = smartPairingUrl(
+                serverUrl = normLocalHost,
+                passphrase = trimmedPass,
+                accessKey = "",
+                fallbackUrl = tsFallback,
+                fallbackAccessKey = tsFallbackKey,
+                pageBaseUrl = normLocalHost
+            )
+            val appLocal = appPairingUrl(normLocalHost, trimmedPass, "", tsFallback, tsFallbackKey)
+            val scTarget = if (tsFallback.isNotEmpty()) tsFallback else normLocalHost
+            val scKey = if (tsFallback.isNotEmpty()) tsFallbackKey else ""
+            val scJson = buildShortcutConfigJson(scTarget, trimmedPass, scKey).orEmpty()
+            if (smartLocal != null && appLocal != null && bundles.none { it.smartUrl == smartLocal }) {
+                bundles.add(
+                    SharePairingBundle(
+                        title = if (tsFallback.isNotEmpty()) "局域网去中心化 + Tailscale" else "局域网去中心化直连（免服务器）",
+                        subtitle = "同一 Wi-Fi 或热点下，Android / iPhone / Mac 扫码即可对等互通，无单点依赖",
+                        smartUrl = smartLocal,
+                        appPairingUrl = appLocal,
+                        primaryUrl = normLocalHost,
+                        fallbackUrl = tsFallback,
+                        shortcutConfigJson = scJson,
+                        requiresMacLan = false,
+                        kind = if (tsFallback.isNotEmpty()) ShareBundleKind.LAN_DECENTRALIZED_WITH_TAILSCALE else ShareBundleKind.LAN_DECENTRALIZED
+                    )
+                )
+            }
+        }
+
+        // 4) 兜底：若存在已记录的其他局域网对等节点（如 Mac），作为补充或唯一入口
+        if (normPrimary.isNotEmpty() && !isLoopbackUrl(normPrimary) && normPrimary != normLocalHost) {
             val effFallback = if (normFallback.isNotEmpty() && normFallback != normPrimary && !isLoopbackUrl(normFallback)) normFallback else ""
-            val effFallbackKey = if (effFallback.isNotEmpty()) fallbackAccessKey else ""
+            val effFallbackKey = if (effFallback.isNotEmpty()) fallbackAccessKey.trim() else ""
             val smart = smartPairingUrl(normPrimary, trimmedPass, accessKey, effFallback, effFallbackKey)
             val app = appPairingUrl(normPrimary, trimmedPass, accessKey, effFallback, effFallbackKey)
             val scTarget = if (effFallback.isNotEmpty()) effFallback else normPrimary
             val scKey = if (effFallback.isNotEmpty()) effFallbackKey else accessKey
             val scJson = buildShortcutConfigJson(scTarget, trimmedPass, scKey).orEmpty()
             if (smart != null && app != null && bundles.none { it.smartUrl == smart }) {
-                val isDual = effFallback.isNotEmpty()
+                val primaryIsPrivate = isPrivateLanOrLoopback(normPrimary)
                 val title = when {
-                    isDual -> "完整双通道（原局域网 + 兜底）"
-                    primaryIsPrivate -> "当前局域网同步房间"
-                    else -> "自部署服务器同步房间"
+                    effFallback.isNotEmpty() -> "经由已连局域网节点 + 备用通道"
+                    primaryIsPrivate -> "经由已连局域网节点"
+                    else -> "当前同步通道"
                 }
                 val subtitle = when {
-                    isDual -> "同 Wi-Fi 优先局域网，外出自动切兜底通道"
-                    primaryIsPrivate -> "当前连接指向局域网主机，需与该主机在同一 Wi-Fi 下扫码"
-                    else -> "任意 Wi-Fi / 5G 网络下，Android / iPhone / Mac 扫码即可加入同一剪贴板"
+                    effFallback.isNotEmpty() -> "同 Wi-Fi 优先局域网对等直连，外出自动切换备用地址"
+                    primaryIsPrivate -> "通过当前已连上的局域网设备加入同一房间"
+                    else -> "扫码即可加入同一同步房间"
+                }
+                val kind = when {
+                    effFallback.isNotEmpty() -> ShareBundleKind.CONNECTED_PEER_WITH_FALLBACK
+                    primaryIsPrivate -> ShareBundleKind.CONNECTED_PEER_LAN
+                    else -> ShareBundleKind.GENERIC_CHANNEL
                 }
                 bundles.add(
                     SharePairingBundle(
@@ -253,7 +358,8 @@ object AnShotCrypto {
                         primaryUrl = normPrimary,
                         fallbackUrl = effFallback,
                         shortcutConfigJson = scJson,
-                        requiresMacLan = primaryIsPrivate && !localHostEnabled && effFallback.isEmpty()
+                        requiresMacLan = primaryIsPrivate && normLocalHost.isEmpty() && effFallback.isEmpty(),
+                        kind = kind
                     )
                 )
             }
@@ -268,7 +374,22 @@ object AnShotCrypto {
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
-    private fun isPrivateLanOrLoopback(url: String): Boolean {
+    fun isTailscaleUrl(url: String): Boolean {
+        val rawHost = runCatching { URI(normalizeServerUrl(url)).host?.lowercase() }.getOrNull() ?: return false
+        val host = rawHost.removePrefix("[").removeSuffix("]").substringBefore('%')
+        if (host.endsWith(".ts.net")) return true
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val first = parts[0].toIntOrNull() ?: return false
+            val second = parts[1].toIntOrNull() ?: return false
+            val third = parts[2].toIntOrNull() ?: return false
+            val fourth = parts[3].toIntOrNull() ?: return false
+            return first == 100 && second in 64..127 && third in 0..255 && fourth in 0..255
+        }
+        return false
+    }
+
+    fun isPrivateLanOrLoopback(url: String): Boolean {
         val rawHost = runCatching { URI(normalizeServerUrl(url)).host?.lowercase() }.getOrNull() ?: return false
         val host = rawHost.removePrefix("[").removeSuffix("]").substringBefore('%')
         if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host.endsWith(".local")) return true
@@ -282,6 +403,15 @@ object AnShotCrypto {
             return host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")
         }
         return false
+    }
+
+    /** 判断 URL 是否为公网互联网可达地址（非私网局域网、非回环且非 Tailscale 虚拟内网）。 */
+    fun isPublicInternetUrl(url: String): Boolean {
+        val norm = normalizeServerUrl(url)
+        if (norm.isEmpty()) return false
+        val host = runCatching { URI(norm).host?.lowercase() }.getOrNull() ?: return false
+        if (host.isBlank()) return false
+        return !isPrivateLanOrLoopback(norm) && !isTailscaleUrl(norm)
     }
 
     fun deriveKeys(passphrase: String): DerivedKeys {

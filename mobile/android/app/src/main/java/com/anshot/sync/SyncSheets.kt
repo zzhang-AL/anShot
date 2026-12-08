@@ -3,11 +3,14 @@ package com.anshot.sync
 import android.app.Dialog
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.text.TextUtils
 import android.transition.TransitionManager
@@ -27,11 +30,14 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.widget.NestedScrollView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 圆角底部抽屉（手动连接、配对二维码、全文详情）与全屏大图/二维码查看器。
@@ -41,6 +47,32 @@ import java.io.File
  * 严格遵循 Edge-to-Edge 状态栏外观统一（浅色模式下不翻白失明）与大 R 角全面屏底部安全兜底间距。
  */
 internal object SyncSheets {
+
+    private fun localizedBundleTitle(activity: AppCompatActivity, bundle: AnShotCrypto.SharePairingBundle): String =
+        when (bundle.kind) {
+            AnShotCrypto.ShareBundleKind.SERVER_CENTRIC_WITH_LAN -> activity.getString(R.string.qr_bundle_server_with_lan_title)
+            AnShotCrypto.ShareBundleKind.SERVER_CENTRIC -> activity.getString(R.string.qr_bundle_server_title)
+            AnShotCrypto.ShareBundleKind.LAN_ONLY_UNDER_SERVER -> activity.getString(R.string.qr_bundle_lan_under_server_title)
+            AnShotCrypto.ShareBundleKind.TAILSCALE -> activity.getString(R.string.qr_bundle_tailscale_title)
+            AnShotCrypto.ShareBundleKind.LAN_DECENTRALIZED_WITH_TAILSCALE -> activity.getString(R.string.qr_bundle_lan_mesh_ts_title)
+            AnShotCrypto.ShareBundleKind.LAN_DECENTRALIZED -> activity.getString(R.string.qr_bundle_lan_mesh_title)
+            AnShotCrypto.ShareBundleKind.CONNECTED_PEER_WITH_FALLBACK -> activity.getString(R.string.qr_bundle_peer_fallback_title)
+            AnShotCrypto.ShareBundleKind.CONNECTED_PEER_LAN -> activity.getString(R.string.qr_bundle_peer_lan_title)
+            AnShotCrypto.ShareBundleKind.GENERIC_CHANNEL -> activity.getString(R.string.qr_bundle_generic_title)
+        }
+
+    private fun localizedBundleSubtitle(activity: AppCompatActivity, bundle: AnShotCrypto.SharePairingBundle): String =
+        when (bundle.kind) {
+            AnShotCrypto.ShareBundleKind.SERVER_CENTRIC_WITH_LAN,
+            AnShotCrypto.ShareBundleKind.SERVER_CENTRIC -> activity.getString(R.string.qr_bundle_server_sub)
+            AnShotCrypto.ShareBundleKind.LAN_ONLY_UNDER_SERVER -> activity.getString(R.string.qr_bundle_lan_under_server_sub)
+            AnShotCrypto.ShareBundleKind.TAILSCALE -> activity.getString(R.string.qr_bundle_tailscale_sub)
+            AnShotCrypto.ShareBundleKind.LAN_DECENTRALIZED_WITH_TAILSCALE,
+            AnShotCrypto.ShareBundleKind.LAN_DECENTRALIZED -> activity.getString(R.string.qr_bundle_lan_mesh_sub)
+            AnShotCrypto.ShareBundleKind.CONNECTED_PEER_WITH_FALLBACK -> activity.getString(R.string.qr_bundle_peer_fallback_sub)
+            AnShotCrypto.ShareBundleKind.CONNECTED_PEER_LAN -> activity.getString(R.string.qr_bundle_peer_lan_sub)
+            AnShotCrypto.ShareBundleKind.GENERIC_CHANNEL -> activity.getString(R.string.qr_bundle_generic_sub)
+        }
 
     private fun applySheetBottomInsets(contentView: View, activity: AppCompatActivity, minBottomDp: Int = 30) {
         val left = contentView.paddingLeft
@@ -148,10 +180,11 @@ internal object SyncSheets {
                 passEdit.setText(generated)
                 sheetFeedback(activity.getString(R.string.manual_gen_pass_done))
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
+                    marginEnd = UiKit.dp(activity, 8)
+                }
             }
         )
-        passHelperRow.addView(UiKit.spaceX(activity, 8))
         passHelperRow.addView(
             UiKit.makeActionButton(
                 activity,
@@ -292,8 +325,9 @@ internal object SyncSheets {
         )
 
         applySheetBottomInsets(root, activity, minBottomDp = 30)
-        val scroll = ScrollView(activity).apply {
+        val scroll = NestedScrollView(activity).apply {
             isVerticalScrollBarEnabled = false
+            isFillViewport = true
             addView(root)
         }
         dialog.setContentView(scroll)
@@ -310,14 +344,15 @@ internal object SyncSheets {
 
     /**
      * 移动端「配对二维码与多设备互联」底部抽屉：
-     * - 展示当前同步房间高清二维码（点击支持全屏高亮放大）；
-     * - 支持双通道自动切换「跨网自部署（无需 Mac）」与「完整双通道」；
-     * - 支持一键开启本机局域网主机（免服务器）、复制网页引导链接、复制原生配对码、复制 iOS 快捷指令配置与更换口令。
+     * - 服务器为中心时首屏直接出示全网通用公网二维码（5G/Wi-Fi 均可扫码打开）；
+     * - 纯局域网时以去中心化对等节点直接出示本机局域网二维码；
+     * - 线路切换与核心按钮（复制链接、复制配对码、全屏亮码）直达首屏，低频选项收进可平滑滚动展开的「更多选项」；
+     * - 监听跨进程状态变化自动刷新地址，安全缓存与延迟回收二维码位图并适度提亮屏幕便于对焦。
      */
     fun showShareQRSheet(
         activity: AppCompatActivity,
         initialSnapshot: SyncBridgeClient.Snapshot,
-        onRefreshSnapshot: () -> SyncBridgeClient.Snapshot,
+        onRefreshSnapshot: (forceRefreshIp: Boolean) -> SyncBridgeClient.Snapshot,
         onToggleLocalHost: (Boolean) -> SyncBridgeClient.Snapshot,
         onRegeneratePassphrase: () -> SyncBridgeClient.Snapshot,
         onOpenManualConfig: () -> Unit,
@@ -330,7 +365,7 @@ internal object SyncSheets {
         }
         val qrSheetCopyText: (String, String) -> Unit = { text, msg ->
             onCopyText(text, msg)
-            UiKit.showDialogFeedback(dialog, activity, msg)
+            qrSheetFeedback(msg)
         }
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -374,6 +409,41 @@ internal object SyncSheets {
         }
         titleCol.addView(headerSub)
         header.addView(titleCol)
+
+        var currentSnap = initialSnapshot
+        var selectedBundleIdx = 0
+        var passphraseVisible = false
+        var currentBitmap: Bitmap? = null
+        var renderedQrContent = ""
+        var renderHolder: () -> Unit = {}
+
+        val headerRefreshBtn = UiKit.makeCircleIconButton(
+            activity,
+            iconRes = R.drawable.ic_refresh,
+            contentDesc = activity.getString(R.string.refresh_lan),
+            sizeDp = 38,
+            iconSizeDp = 18,
+            fillColor = UiKit.color(activity, R.color.bg_surface_variant)
+        ) {
+            currentSnap = onRefreshSnapshot(true)
+            renderHolder()
+            val isDecentralizedLan = currentSnap.decentralizedLanMode || currentSnap.localHostEnabled
+            val hasUsableAddr = if (isDecentralizedLan) {
+                currentSnap.localHostLanUrl.isNotEmpty()
+            } else {
+                currentSnap.localHostLanUrl.isNotEmpty() || currentSnap.serverUrl.isNotEmpty()
+            }
+            qrSheetFeedback(
+                if (hasUsableAddr) {
+                    activity.getString(R.string.addr_refreshed)
+                } else {
+                    activity.getString(R.string.addr_missing)
+                }
+            )
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = UiKit.dp(activity, 8)
+        }
+        header.addView(headerRefreshBtn)
         header.addView(
             UiKit.makeCircleIconButton(
                 activity,
@@ -386,7 +456,7 @@ internal object SyncSheets {
         )
         root.addView(header)
 
-        // 方案切换胶囊栏（仅在存在多个分享方案时可见）
+        // 方案切换胶囊栏：直接位于二维码主卡片上方（多线路时一触即切，不再深藏于折叠区）
         val switcherBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -396,17 +466,27 @@ internal object SyncSheets {
             background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface_variant), 13f)
             visibility = View.GONE
         }
+        root.addView(switcherBar)
 
         // 二维码主卡片
         val qrCard = UiKit.makeCard(activity, cornerDp = 20f, fillRes = R.color.bg_surface).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 18), UiKit.dp(activity, 16), UiKit.dp(activity, 16))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = UiKit.dp(activity, 12)
+                bottomMargin = UiKit.dp(activity, 10)
             }
         }
+        val modeBadgeView = TextView(activity).apply {
+            textSize = 11.5f
+            typeface = Typography.mediumBold
+            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 4), UiKit.dp(activity, 10), UiKit.dp(activity, 4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 8)
+            }
+            visibility = View.GONE
+        }
         val modeTitleView = TextView(activity).apply {
-            textSize = 15f
+            textSize = 15.5f
             typeface = Typography.mediumBold
             setTextColor(UiKit.color(activity, R.color.text_primary))
             gravity = Gravity.CENTER
@@ -417,11 +497,12 @@ internal object SyncSheets {
             gravity = Gravity.CENTER
             setPadding(UiKit.dp(activity, 6), UiKit.dp(activity, 4), UiKit.dp(activity, 6), UiKit.dp(activity, 14))
         }
+        qrCard.addView(modeBadgeView)
         qrCard.addView(modeTitleView)
         qrCard.addView(modeSubView)
 
-        // 纯白高对比静区承载盒（点击直接全屏高亮放大；绝不在二维码上方叠加角标避免遮挡右下角模块）
-        val qrSizePx = UiKit.dp(activity, if (WindowLayout.widthDp(activity) >= 600) 244 else 212)
+        // 纯白高对比静区承载盒（点击直接全屏高亮放大）
+        val qrSizePx = UiKit.dp(activity, if (WindowLayout.widthDp(activity) >= 600) 256 else 224)
         val qrFrame = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(qrSizePx, qrSizePx).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -433,7 +514,7 @@ internal object SyncSheets {
                 strokeWidthPx = maxOf(1, UiKit.dp(activity, 1)),
                 strokeColor = UiKit.color(activity, R.color.stroke_subtle)
             )
-            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 10), UiKit.dp(activity, 10), UiKit.dp(activity, 10))
+            setPadding(UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12))
             isClickable = true
             isFocusable = true
             contentDescription = activity.getString(R.string.qr_tap_hint)
@@ -450,7 +531,7 @@ internal object SyncSheets {
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
-            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 10), UiKit.dp(activity, 10), UiKit.dp(activity, 6))
+            setPadding(UiKit.dp(activity, 12), UiKit.dp(activity, 10), UiKit.dp(activity, 12), UiKit.dp(activity, 8))
             background = UiKit.rippleRounded(activity, Color.TRANSPARENT, 10f)
             addView(ImageView(activity).apply {
                 val s = UiKit.dp(activity, 14)
@@ -460,7 +541,7 @@ internal object SyncSheets {
             })
             addView(TextView(activity).apply {
                 text = activity.getString(R.string.qr_tap_hint)
-                textSize = 12f
+                textSize = 12.5f
                 typeface = Typography.medium
                 setTextColor(UiKit.color(activity, R.color.brand_accent))
                 gravity = Gravity.CENTER
@@ -473,18 +554,22 @@ internal object SyncSheets {
             typeface = Typography.mono
             setTextColor(UiKit.color(activity, R.color.text_secondary))
             gravity = Gravity.CENTER
-            setPadding(UiKit.dp(activity, 8), 0, UiKit.dp(activity, 8), UiKit.dp(activity, 14))
+            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 6), UiKit.dp(activity, 10), UiKit.dp(activity, 6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dp(activity, 14)
+            }
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface_variant), 10f)
         }
         qrCard.addView(addrSummaryView)
 
         val emptyNoticeBox = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12))
+            setPadding(UiKit.dp(activity, 12), UiKit.dp(activity, 10), UiKit.dp(activity, 12), UiKit.dp(activity, 10))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = UiKit.dp(activity, 12)
             }
-            background = UiKit.roundedBg(activity, UiKit.statusWarnSoft(activity), 14f)
+            background = UiKit.roundedBg(activity, UiKit.statusWarnSoft(activity), 12f)
             visibility = View.GONE
         }
         val emptyNoticeText = TextView(activity).apply {
@@ -495,6 +580,7 @@ internal object SyncSheets {
         emptyNoticeBox.addView(emptyNoticeText)
         qrCard.addView(emptyNoticeBox)
 
+        // 主卡片底部核心操作区（首屏直接可见，绝不藏进折叠区）
         val actionContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -502,7 +588,7 @@ internal object SyncSheets {
         qrCard.addView(actionContainer)
         root.addView(qrCard)
 
-        // 「更多选项」折叠区：方案切换、复制配对码/iOS 配置、更换口令等低频操作全部收进这里
+        // 「更多选项」折叠区：仅放低频辅助项（iOS 配置、房间口令、刷新或修改服务器）
         val moreChevron = ImageView(activity).apply {
             val s = UiKit.dp(activity, 16)
             layoutParams = LinearLayout.LayoutParams(s, s)
@@ -539,26 +625,15 @@ internal object SyncSheets {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = UiKit.dp(activity, 12) }
+            ).apply { bottomMargin = UiKit.dp(activity, 10) }
         }
         val moreSection = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            addView(switcherBar)
             addView(extraActionContainer)
             visibility = View.GONE
         }
-        var moreExpanded = false
-        moreToggleRow.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            moreExpanded = !moreExpanded
-            TransitionManager.beginDelayedTransition(root)
-            moreSection.visibility = if (moreExpanded) View.VISIBLE else View.GONE
-            moreChevron.animate().rotation(if (moreExpanded) 90f else 0f).setDuration(160L).start()
-        }
-        root.addView(moreToggleRow)
-        root.addView(moreSection)
 
-        // 独立模式与口令管理卡片
+        // 口令与连接管理卡片（口令默认脱敏展示，支持显示/隐藏与一键复制）
         val metaCard = UiKit.makeCard(activity, cornerDp = 18f, fillRes = R.color.bg_surface).apply {
             setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 14), UiKit.dp(activity, 16), UiKit.dp(activity, 14))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -567,12 +642,14 @@ internal object SyncSheets {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = UiKit.dp(activity, 10)
+                bottomMargin = UiKit.dp(activity, 12)
             }
         }
         val passTitleCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = UiKit.dp(activity, 8)
+            }
         }
         passTitleCol.addView(TextView(activity).apply {
             text = activity.getString(R.string.room_passphrase)
@@ -588,20 +665,103 @@ internal object SyncSheets {
         }
         passTitleCol.addView(passValueView)
         passLabelRow.addView(passTitleCol)
+
+        val passToggleBtn = TextView(activity).apply {
+            textSize = 12.5f
+            typeface = Typography.mediumBold
+            setTextColor(UiKit.color(activity, R.color.brand_accent))
+            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 6), UiKit.dp(activity, 10), UiKit.dp(activity, 6))
+            background = UiKit.rippleRounded(activity, UiKit.brandAccentSoft(activity), 9f)
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = UiKit.dp(activity, 6)
+            }
+        }
+        val passCopyBtn = UiKit.makeCircleIconButton(
+            activity,
+            iconRes = R.drawable.ic_copy,
+            contentDesc = activity.getString(R.string.manual_copy_pass),
+            sizeDp = 32,
+            iconSizeDp = 15,
+            fillColor = UiKit.color(activity, R.color.bg_surface_variant)
+        ) {
+            val p = currentSnap.passphrase.trim()
+            if (p.isNotEmpty()) {
+                qrSheetCopyText(p, activity.getString(R.string.manual_pass_copied))
+            }
+        }
+        passLabelRow.addView(passToggleBtn)
+        passLabelRow.addView(passCopyBtn)
         metaCard.addView(passLabelRow)
 
         val metaBtnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         metaCard.addView(metaBtnRow)
         moreSection.addView(metaCard)
 
-        var currentSnap = initialSnapshot
-        var selectedBundleIdx = 0
-        var currentBitmap: Bitmap? = null
+        root.addView(moreToggleRow)
+        root.addView(moreSection)
 
-        fun recycleQrBitmap() {
+        applySheetBottomInsets(root, activity, minBottomDp = 32)
+        val scroll = NestedScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = true
+            addView(root)
+        }
+
+        var moreExpanded = false
+        moreToggleRow.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            moreExpanded = !moreExpanded
+            moreSection.visibility = if (moreExpanded) View.VISIBLE else View.GONE
+            moreChevron.animate().rotation(if (moreExpanded) 90f else 0f).setDuration(160L).start()
+            if (moreExpanded) {
+                scroll.post { scroll.smoothScrollTo(0, moreToggleRow.top) }
+            }
+        }
+
+        fun updatePassphraseDisplay() {
+            val rawPass = currentSnap.passphrase.trim()
+            if (rawPass.isEmpty()) {
+                passValueView.text = activity.getString(R.string.passphrase_auto)
+                passToggleBtn.visibility = View.GONE
+                passCopyBtn.visibility = View.GONE
+            } else {
+                passValueView.text = if (passphraseVisible) {
+                    rawPass
+                } else {
+                    "••••-••••-••••"
+                }
+                passToggleBtn.visibility = View.VISIBLE
+                passCopyBtn.visibility = View.VISIBLE
+                passToggleBtn.text = activity.getString(
+                    if (passphraseVisible) R.string.qr_hide_passphrase else R.string.qr_show_passphrase
+                )
+            }
+        }
+        passToggleBtn.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            passphraseVisible = !passphraseVisible
+            updatePassphraseDisplay()
+        }
+
+        fun releaseQrBitmapImmediately() {
+            // 仅解绑 Drawable 与引用，交由 GC/NativeAllocationRegistry 回收，避免弹窗退场动画期间 RenderThread 绘制已 recycle 位图崩溃
             qrImageView.setImageDrawable(null)
-            currentBitmap?.takeIf { !it.isRecycled }?.recycle()
             currentBitmap = null
+            renderedQrContent = ""
+        }
+
+        fun swapQrBitmapSafely(content: String) {
+            if (content == renderedQrContent && currentBitmap != null && !currentBitmap!!.isRecycled) {
+                return
+            }
+            val bmp = QRCodeGenerator.generateBitmap(content, minOf(600, maxOf(420, qrSizePx)))
+            currentBitmap = bmp
+            renderedQrContent = if (bmp != null) content else ""
+            qrImageView.setImageDrawable(
+                bmp?.let { BitmapDrawable(activity.resources, it).apply { isFilterBitmap = false } }
+            )
         }
 
         fun render() {
@@ -616,15 +776,19 @@ internal object SyncSheets {
             )
             if (selectedBundleIdx >= bundles.size) selectedBundleIdx = 0
             val active = bundles.getOrNull(selectedBundleIdx)
+            val isServerCentric = !currentSnap.localHostEnabled &&
+                (AnShotCrypto.isPublicInternetUrl(currentSnap.serverUrl) || AnShotCrypto.isPublicInternetUrl(currentSnap.fallbackServerUrl))
+            val isDecentralizedLan = currentSnap.decentralizedLanMode || currentSnap.localHostEnabled
+            headerRefreshBtn.visibility = if (isDecentralizedLan || active == null) View.VISIBLE else View.GONE
 
-            // 方案切换器
+            // 方案切换器（直接展示在卡片上方）
             switcherBar.removeAllViews()
             if (bundles.size > 1) {
                 switcherBar.visibility = View.VISIBLE
                 bundles.forEachIndexed { idx, b ->
                     val isSelected = idx == selectedBundleIdx
                     val tab = TextView(activity).apply {
-                        text = b.title
+                        text = localizedBundleTitle(activity, b)
                         textSize = 12.5f
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
@@ -652,23 +816,40 @@ internal object SyncSheets {
                 switcherBar.visibility = View.GONE
             }
 
-            recycleQrBitmap()
             actionContainer.removeAllViews()
             extraActionContainer.removeAllViews()
             emptyNoticeBox.visibility = View.GONE
 
             if (active != null) {
-                modeTitleView.text = active.title
-                modeSubView.text = active.subtitle
+                val primaryIsPublic = AnShotCrypto.isPublicInternetUrl(active.primaryUrl)
+                val primaryIsTs = AnShotCrypto.isTailscaleUrl(active.primaryUrl)
+                modeBadgeView.visibility = View.VISIBLE
+                when {
+                    primaryIsPublic -> {
+                        modeBadgeView.text = activity.getString(R.string.qr_badge_server_center)
+                        modeBadgeView.setTextColor(UiKit.color(activity, R.color.brand_accent))
+                        modeBadgeView.background = UiKit.roundedBg(activity, UiKit.brandAccentSoft(activity), 99f)
+                    }
+                    primaryIsTs -> {
+                        modeBadgeView.text = activity.getString(R.string.qr_badge_tailscale)
+                        modeBadgeView.setTextColor(UiKit.color(activity, R.color.status_info))
+                        modeBadgeView.background = UiKit.roundedBg(activity, UiKit.statusInfoSoft(activity), 99f)
+                    }
+                    else -> {
+                        modeBadgeView.text = activity.getString(R.string.qr_badge_lan_mesh)
+                        modeBadgeView.setTextColor(UiKit.color(activity, R.color.status_online))
+                        modeBadgeView.background = UiKit.roundedBg(activity, UiKit.statusOnlineSoft(activity), 99f)
+                    }
+                }
+                val activeTitle = localizedBundleTitle(activity, active)
+                val activeSubtitle = localizedBundleSubtitle(activity, active)
+                modeTitleView.text = activeTitle
+                modeSubView.text = activeSubtitle
                 qrFrame.visibility = View.VISIBLE
                 tapHintView.visibility = View.VISIBLE
                 addrSummaryView.visibility = View.VISIBLE
 
-                val bmp = QRCodeGenerator.generateBitmap(active.smartUrl, minOf(560, maxOf(400, qrSizePx)))
-                currentBitmap = bmp
-                qrImageView.setImageDrawable(
-                    bmp?.let { BitmapDrawable(activity.resources, it).apply { isFilterBitmap = false } }
-                )
+                swapQrBitmapSafely(active.smartUrl)
 
                 addrSummaryView.text = if (active.fallbackUrl.isNotEmpty()) {
                     activity.getString(R.string.qr_addr_both, active.primaryUrl, active.fallbackUrl)
@@ -679,8 +860,8 @@ internal object SyncSheets {
                 val openFullscreen = {
                     showFullscreenQRPreview(
                         activity = activity,
-                        title = active.title,
-                        subtitle = active.subtitle,
+                        title = activeTitle,
+                        subtitle = activeSubtitle,
                         qrContent = active.smartUrl,
                         primaryUrl = active.primaryUrl,
                         fallbackUrl = active.fallbackUrl,
@@ -704,65 +885,56 @@ internal object SyncSheets {
                     emptyNoticeText.text = activity.getString(R.string.qr_requires_mac)
                 }
 
-                val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                row1.addView(
+                // 主卡片核心双按钮：复制引导链接（全端扫码直开） + 复制配对码（App/Mac 直贴），全部使用 marginEnd 杜绝 1px 塌陷
+                val primaryRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                primaryRow.addView(
                     UiKit.makeActionButton(
                         activity,
-                        label = activity.getString(R.string.qr_fullscreen),
+                        label = activity.getString(R.string.qr_copy_link_short),
                         primary = true,
-                        iconRes = R.drawable.ic_zoom_in,
-                        heightDp = 44,
-                        cornerDp = 12f
-                    ) { openFullscreen() }.apply {
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-                    }
-                )
-                row1.addView(UiKit.spaceX(activity, 8))
-                row1.addView(
-                    UiKit.makeActionButton(
-                        activity,
-                        label = activity.getString(R.string.copy_guide_link),
-                        primary = false,
-                        iconRes = R.drawable.ic_copy,
+                        iconRes = R.drawable.ic_open_link,
                         heightDp = 44,
                         cornerDp = 12f
                     ) { qrSheetCopyText(active.smartUrl, activity.getString(R.string.copy_guide_link_done)) }.apply {
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                            marginEnd = UiKit.dp(activity, 8)
+                        }
                     }
                 )
-                extraActionContainer.addView(row1)
-                extraActionContainer.addView(UiKit.spaceY(activity, 8))
-
-                val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                row2.addView(
+                primaryRow.addView(
                     UiKit.makeActionButton(
                         activity,
                         label = activity.getString(R.string.copy_pairing_code),
                         primary = false,
-                        heightDp = 40,
-                        cornerDp = 11f
+                        iconRes = R.drawable.ic_copy,
+                        heightDp = 44,
+                        cornerDp = 12f
                     ) { qrSheetCopyText(active.appPairingUrl, activity.getString(R.string.copy_pairing_code_done)) }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                     }
                 )
+                actionContainer.addView(primaryRow)
+
+                // 折叠区仅放低频项：复制 iOS 快捷指令配置
                 if (active.shortcutConfigJson.isNotEmpty()) {
-                    row2.addView(UiKit.spaceX(activity, 8))
-                    row2.addView(
+                    extraActionContainer.addView(
                         UiKit.makeActionButton(
                             activity,
                             label = activity.getString(R.string.copy_ios_config),
                             primary = false,
-                            heightDp = 40,
-                            cornerDp = 11f
+                            iconRes = R.drawable.ic_copy,
+                            heightDp = 42,
+                            cornerDp = 12f
                         ) { qrSheetCopyText(active.shortcutConfigJson, activity.getString(R.string.copy_ios_config_done)) }.apply {
-                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                         }
                     )
                 }
-                extraActionContainer.addView(row2)
             } else {
-                modeTitleView.text = if (currentSnap.localHostEnabled) activity.getString(R.string.qr_wait_wifi) else activity.getString(R.string.qr_not_ready)
-                modeSubView.text = if (currentSnap.localHostEnabled) {
+                releaseQrBitmapImmediately()
+                modeBadgeView.visibility = View.GONE
+                modeTitleView.text = if (isDecentralizedLan) activity.getString(R.string.qr_wait_wifi) else activity.getString(R.string.qr_not_ready)
+                modeSubView.text = if (isDecentralizedLan) {
                     activity.getString(R.string.qr_wait_wifi_desc)
                 } else {
                     activity.getString(R.string.qr_not_ready_desc)
@@ -771,7 +943,7 @@ internal object SyncSheets {
                 tapHintView.visibility = View.GONE
                 addrSummaryView.visibility = View.GONE
 
-                if (currentSnap.localHostEnabled) {
+                if (isDecentralizedLan) {
                     actionContainer.addView(
                         UiKit.makeActionButton(
                             activity,
@@ -781,7 +953,7 @@ internal object SyncSheets {
                             heightDp = 44,
                             cornerDp = 12f
                         ) {
-                            currentSnap = onRefreshSnapshot()
+                            currentSnap = onRefreshSnapshot(true)
                             render()
                             if (currentSnap.localHostLanUrl.isEmpty()) {
                                 qrSheetFeedback(activity.getString(R.string.lan_ip_missing))
@@ -806,54 +978,100 @@ internal object SyncSheets {
                             selectedBundleIdx = 0
                             render()
                         }.apply {
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = UiKit.dp(activity, 8)
+                            }
+                        }
+                    )
+                    actionContainer.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = activity.getString(R.string.config_server),
+                            primary = false,
+                            iconRes = R.drawable.ic_keyboard,
+                            heightDp = 42,
+                            cornerDp = 12f
+                        ) {
+                            dialog.dismiss()
+                            onOpenManualConfig()
+                        }.apply {
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                         }
                     )
                 }
             }
 
-            // 底部独立主机切换 & 口令工具
-            passValueView.text = currentSnap.passphrase.ifEmpty { activity.getString(R.string.passphrase_auto) }
+            updatePassphraseDisplay()
+
             metaBtnRow.removeAllViews()
-            if (currentSnap.localHostEnabled) {
-                metaBtnRow.addView(
-                    UiKit.makeActionButton(
-                        activity,
-                        label = activity.getString(R.string.refresh_ip),
-                        primary = false,
-                        iconRes = R.drawable.ic_refresh,
-                        heightDp = 38,
-                        cornerDp = 11f
-                    ) {
-                        currentSnap = onRefreshSnapshot()
-                        render()
-                        qrSheetFeedback(if (currentSnap.localHostLanUrl.isNotEmpty()) activity.getString(R.string.addr_refreshed) else activity.getString(R.string.addr_missing))
-                    }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f) }
-                )
-            } else {
-                metaBtnRow.addView(
-                    UiKit.makeActionButton(
-                        activity,
-                        label = activity.getString(R.string.enable_host_short),
-                        primary = false,
-                        iconRes = R.drawable.ic_wifi_host,
-                        heightDp = 38,
-                        cornerDp = 11f
-                    ) {
-                        currentSnap = onToggleLocalHost(true)
-                        selectedBundleIdx = 0
-                        render()
-                    }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f) }
-                )
+            when {
+                isServerCentric -> {
+                    metaBtnRow.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = activity.getString(R.string.config_server),
+                            primary = false,
+                            iconRes = R.drawable.ic_keyboard,
+                            heightDp = 40,
+                            cornerDp = 11f
+                        ) {
+                            dialog.dismiss()
+                            onOpenManualConfig()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                                marginEnd = UiKit.dp(activity, 8)
+                            }
+                        }
+                    )
+                }
+                isDecentralizedLan -> {
+                    metaBtnRow.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = activity.getString(R.string.refresh_ip),
+                            primary = false,
+                            iconRes = R.drawable.ic_refresh,
+                            heightDp = 40,
+                            cornerDp = 11f
+                        ) {
+                            currentSnap = onRefreshSnapshot(true)
+                            render()
+                            qrSheetFeedback(if (currentSnap.localHostLanUrl.isNotEmpty()) activity.getString(R.string.addr_refreshed) else activity.getString(R.string.addr_missing))
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                                marginEnd = UiKit.dp(activity, 8)
+                            }
+                        }
+                    )
+                }
+                else -> {
+                    metaBtnRow.addView(
+                        UiKit.makeActionButton(
+                            activity,
+                            label = activity.getString(R.string.enable_host_short),
+                            primary = false,
+                            iconRes = R.drawable.ic_wifi_host,
+                            heightDp = 40,
+                            cornerDp = 11f
+                        ) {
+                            currentSnap = onToggleLocalHost(true)
+                            selectedBundleIdx = 0
+                            render()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f).apply {
+                                marginEnd = UiKit.dp(activity, 8)
+                            }
+                        }
+                    )
+                }
             }
-            metaBtnRow.addView(UiKit.spaceX(activity, 8))
             if (currentSnap.passphrase.isNotEmpty()) {
                 metaBtnRow.addView(
                     UiKit.makeActionButton(
                         activity,
                         label = activity.getString(R.string.change_passphrase),
                         primary = false,
-                        heightDp = 38,
+                        heightDp = 40,
                         cornerDp = 11f
                     ) {
                         MaterialAlertDialogBuilder(activity)
@@ -874,7 +1092,7 @@ internal object SyncSheets {
                         activity,
                         label = activity.getString(R.string.config_server),
                         primary = false,
-                        heightDp = 38,
+                        heightDp = 40,
                         cornerDp = 11f
                     ) {
                         dialog.dismiss()
@@ -883,17 +1101,70 @@ internal object SyncSheets {
                 )
             }
         }
+        renderHolder = ::render
 
-        UiKit.bindDialogToLifecycle(dialog, activity) { recycleQrBitmap() }
+        // 实时监听同步状态/IP 变化：后台线程拉取最新快照（forceRefreshIp=true 穿透 3s IP 缓存，且不阻塞主线程 Binder IPC）
+        val mainHandler = Handler(Looper.getMainLooper())
+        val sheetClosed = AtomicBoolean(false)
+        val liveRefreshExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "anshot-qr-live-refresh").apply { isDaemon = true }
+        }
+        var pendingLiveRefresh: Runnable? = null
+        val stateObserver = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                if (sheetClosed.get()) return
+                pendingLiveRefresh?.let { mainHandler.removeCallbacks(it) }
+                val task = Runnable {
+                    if (sheetClosed.get() || !dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@Runnable
+                    runCatching {
+                        liveRefreshExecutor.execute {
+                            if (sheetClosed.get()) return@execute
+                            val fresh = runCatching {
+                                SyncBridgeClient.fetchSnapshot(activity, forceRefreshIp = true)
+                            }.getOrNull() ?: return@execute
+                            mainHandler.post {
+                                if (sheetClosed.get() || !dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                                val qrFieldsChanged = fresh.serverUrl != currentSnap.serverUrl ||
+                                    fresh.accessKey != currentSnap.accessKey ||
+                                    fresh.fallbackServerUrl != currentSnap.fallbackServerUrl ||
+                                    fresh.fallbackAccessKey != currentSnap.fallbackAccessKey ||
+                                    fresh.localHostLanUrl != currentSnap.localHostLanUrl ||
+                                    fresh.localHostEnabled != currentSnap.localHostEnabled ||
+                                    fresh.decentralizedLanMode != currentSnap.decentralizedLanMode ||
+                                    fresh.passphrase != currentSnap.passphrase
+                                currentSnap = fresh
+                                if (qrFieldsChanged) {
+                                    render()
+                                }
+                            }
+                        }
+                    }
+                }
+                pendingLiveRefresh = task
+                mainHandler.postDelayed(task, 250L)
+            }
+        }
+        runCatching {
+            activity.contentResolver.registerContentObserver(SyncBridgeClient.STATE_URI, true, stateObserver)
+        }
+
+        UiKit.bindDialogToLifecycle(dialog, activity) {
+            sheetClosed.set(true)
+            pendingLiveRefresh?.let { mainHandler.removeCallbacks(it) }
+            pendingLiveRefresh = null
+            runCatching { activity.contentResolver.unregisterContentObserver(stateObserver) }
+            runCatching { liveRefreshExecutor.shutdownNow() }
+            releaseQrBitmapImmediately()
+        }
         render()
 
-        applySheetBottomInsets(root, activity, minBottomDp = 32)
-        val scroll = ScrollView(activity).apply {
-            isVerticalScrollBarEnabled = false
-            addView(root)
-        }
         dialog.setContentView(scroll)
         UiKit.styleBottomSheetWindow(dialog, activity)
+        dialog.window?.let { win ->
+            val lp = win.attributes
+            lp.screenBrightness = 0.82f
+            win.attributes = lp
+        }
         dialog.show()
     }
 
@@ -1043,10 +1314,11 @@ internal object SyncSheets {
                 onCopyAppCode()
                 UiKit.showDialogFeedback(dialog, activity, appCodeDoneText)
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginEnd = UiKit.dp(activity, 12)
+                }
             }
         )
-        bottomBar.addView(UiKit.spaceX(activity, 12))
         bottomBar.addView(
             UiKit.makeActionButton(
                 activity,
@@ -1086,7 +1358,6 @@ internal object SyncSheets {
 
         UiKit.bindDialogToLifecycle(dialog, activity) {
             qrView.setImageDrawable(null)
-            qrBitmap?.takeIf { !it.isRecycled }?.recycle()
         }
 
         dialog.setContentView(container)
@@ -1207,10 +1478,11 @@ internal object SyncSheets {
                 onCopyImage()
                 dialog.dismiss()
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginEnd = UiKit.dp(activity, 12)
+                }
             }
         )
-        bottomBar.addView(UiKit.spaceX(activity, 12))
         bottomBar.addView(
             UiKit.makeActionButton(
                 activity,
@@ -1369,9 +1641,12 @@ internal object SyncSheets {
             UiKit.makeActionButton(activity, label = activity.getString(R.string.copy_full_text), primary = true, iconRes = R.drawable.ic_copy, heightDp = 44, cornerDp = 13f) {
                 onCopyAll()
                 dialog.dismiss()
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f) }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginEnd = UiKit.dp(activity, 10)
+                }
+            }
         )
-        btns.addView(UiKit.spaceX(activity, 10))
         btns.addView(
             UiKit.makeActionButton(activity, label = activity.getString(R.string.share), primary = false, iconRes = R.drawable.ic_share, heightDp = 44, cornerDp = 13f) {
                 dialog.dismiss()

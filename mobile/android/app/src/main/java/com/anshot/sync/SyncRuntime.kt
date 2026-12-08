@@ -21,11 +21,13 @@ object SyncRuntime {
         val enabled: Boolean,
         val running: Boolean,
         val port: Int,
-        val lanUrl: String
+        val lanUrl: String,
+        val decentralizedLanMode: Boolean = false
     )
 
     private val lock = Any()
     private var engine: SyncEngine? = null
+    @Volatile
     private var lanRelayServer: LocalLanRelayServer? = null
     private var appContext: Context? = null
     private var cachedPrefs: SyncPrefs? = null
@@ -36,6 +38,9 @@ object SyncRuntime {
     @Volatile
     var activeLocalHostPort: Int = 0
         private set
+
+    @Volatile
+    private var failoverLanRelayActive: Boolean = false
 
     private fun prefsFor(context: Context): SyncPrefs {
         cachedPrefs?.let { return it }
@@ -123,33 +128,73 @@ object SyncRuntime {
     }
 
     private fun syncLocalHostLifecycleLocked(app: Context, prefs: SyncPrefs) {
-        if (prefs.isEnabled && prefs.localHostEnabled && prefs.passphrase.isNotBlank()) {
+        val shouldRunRelay = prefs.isEnabled &&
+            prefs.passphrase.isNotBlank() &&
+            (prefs.isDecentralizedLanMode() || failoverLanRelayActive)
+        if (shouldRunRelay) {
             val keys = AnShotCrypto.deriveKeys(prefs.passphrase)
             val srv = lanRelayServer ?: LocalLanRelayServer.createForAndroid(app).also { lanRelayServer = it }
             activeLocalHostPort = srv.start(prefs.localHostPort, keys.roomID, keys.authToken)
         } else {
+            lanRelayServer?.onExternalEnvelope = null
+            lanRelayServer?.onPeersChanged = null
             lanRelayServer?.stop()
             lanRelayServer = null
             activeLocalHostPort = 0
         }
     }
 
-    fun getLocalHostInfo(context: Context): LocalHostRuntimeInfo {
+    /**
+     * 服务器中心模式下按需启停「断网局域网兜底中继」：
+     * - 服务器在线时严格保持关闭（0 端口、0 监听线程、省电）；
+     * - 服务器不可达且手机处于 Wi-Fi 时自动拉起，服务器恢复后立即释放。
+     */
+    internal fun setFailoverLanRelayActive(context: Context, active: Boolean): Int {
+        val app = context.applicationContext
+        val prefs = SyncPrefs(app)
+        synchronized(lock) {
+            if (prefs.isDecentralizedLanMode()) {
+                failoverLanRelayActive = false
+                syncLocalHostLifecycleLocked(app, prefs)
+                return activeLocalHostPort
+            }
+            val desired = active && prefs.isEnabled && prefs.passphrase.isNotBlank()
+            if (failoverLanRelayActive == desired && (!desired || lanRelayServer?.isRunning == true)) {
+                return activeLocalHostPort
+            }
+            failoverLanRelayActive = desired
+            syncLocalHostLifecycleLocked(app, prefs)
+            return activeLocalHostPort
+        }
+    }
+
+    internal fun isFailoverLanRelayActive(): Boolean = failoverLanRelayActive
+
+    internal fun getLocalRelayServer(): LocalLanRelayServer? = lanRelayServer
+
+    fun getLocalHostInfo(context: Context, forceRefresh: Boolean = false): LocalHostRuntimeInfo {
         val prefs = SyncPrefs(context.applicationContext)
-        val running = synchronized(lock) { lanRelayServer?.isRunning == true }
+        val decentralized = prefs.isDecentralizedLanMode()
+        val running = lanRelayServer?.isRunning == true
         val port = activeLocalHostPort.takeIf { it > 0 } ?: prefs.localHostPort
-        val lanUrl = if (prefs.localHostEnabled) LocalLanRelayServer.resolvePrimaryLanUrl(port) else ""
+        val lanUrl = if (decentralized || running) {
+            LocalLanRelayServer.resolvePrimaryLanUrl(port, forceRefresh = forceRefresh)
+        } else {
+            ""
+        }
         return LocalHostRuntimeInfo(
             enabled = prefs.localHostEnabled,
             running = running,
             port = port,
-            lanUrl = lanUrl
+            lanUrl = lanUrl,
+            decentralizedLanMode = decentralized
         )
     }
 
     fun startIfNeeded(context: Context) {
         val app = context.applicationContext
         val prefs = SyncPrefs(app)
+        prefs.normalizeServerCentricIfNeeded()
         if (!prefs.isEnabled || !prefs.isConfigured) return
         synchronized(lock) {
             syncLocalHostLifecycleLocked(app, prefs)
@@ -165,6 +210,7 @@ object SyncRuntime {
     fun startOrRestart(context: Context) {
         val app = context.applicationContext
         val prefs = SyncPrefs(app)
+        prefs.normalizeServerCentricIfNeeded()
         if (!prefs.isEnabled || !prefs.isConfigured) {
             stop(app)
             return
@@ -182,8 +228,13 @@ object SyncRuntime {
 
     fun stop(context: Context) {
         val app = context.applicationContext
+        // 先在锁外停止 SyncEngine，彻底杜绝 SyncRuntime.lock ↔ SyncEngine @Synchronized AB-BA 死锁
+        val engineToStop = synchronized(lock) { engine }
+        engineToStop?.stop()
         synchronized(lock) {
-            engine?.stop()
+            failoverLanRelayActive = false
+            lanRelayServer?.onExternalEnvelope = null
+            lanRelayServer?.onPeersChanged = null
             lanRelayServer?.stop()
             lanRelayServer = null
             activeLocalHostPort = 0

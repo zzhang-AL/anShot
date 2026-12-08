@@ -591,7 +591,9 @@ internal object UiKit {
     }
 
     fun spaceX(context: Context, dpVal: Int): View =
-        View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(context, dpVal), 1) }
+        View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(context, dpVal), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
 
     fun spaceY(context: Context, dpVal: Int): View =
         View(context).apply { layoutParams = LinearLayout.LayoutParams(1, dp(context, dpVal)) }

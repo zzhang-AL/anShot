@@ -27,7 +27,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
+import androidx.core.widget.NestedScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.ColorInt
@@ -108,8 +108,9 @@ internal object SettingsSheet {
             orientation = LinearLayout.VERTICAL
             setPadding(UiKit.dp(activity, 18), UiKit.dp(activity, 10), UiKit.dp(activity, 18), UiKit.dp(activity, 32))
         }
-        val scroll = ScrollView(activity).apply {
+        val scroll = NestedScrollView(activity).apply {
             isVerticalScrollBarEnabled = false
+            isFillViewport = true
             addView(root)
         }
 
@@ -613,9 +614,12 @@ internal object SettingsSheet {
                 ) {
                     cb.onDismiss()
                     cb.onShowQRCode()
-                }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f) }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        marginEnd = UiKit.dp(activity, 10)
+                    }
+                }
             )
-            btnRow.addView(UiKit.spaceX(activity, 10))
             btnRow.addView(
                 UiKit.makeActionButton(
                     activity,
@@ -1681,9 +1685,12 @@ internal object SettingsSheet {
                                     val act = actRef.get() ?: return@downloadRelease
                                     if (!act.isFinishing && !act.isDestroyed) installCb(apkFile)
                                 }
-                            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f) }
+                            }.apply {
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f).apply {
+                                    marginEnd = UiKit.dp(activity, 8)
+                                }
+                            }
                         )
-                        actionRow.addView(UiKit.spaceX(activity, 8))
                         actionRow.addView(
                             UiKit.makeActionButton(
                                 activity,
@@ -1826,9 +1833,12 @@ internal object SettingsSheet {
                                         val act = actRef.get() ?: return@downloadRelease
                                         if (!act.isFinishing && !act.isDestroyed) installCb(apkFile)
                                     }
-                                }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f) }
+                                }.apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
+                                        marginEnd = UiKit.dp(activity, 8)
+                                    }
+                                }
                             )
-                            actionRow.addView(UiKit.spaceX(activity, 8))
                             actionRow.addView(
                                 UiKit.makeActionButton(
                                     activity,

@@ -588,10 +588,12 @@ class MainActivity : AppCompatActivity() {
     /**
      * 将配对码/口令等敏感配置写入系统剪贴板，同时登记指纹防止被后台自动反向同步进剪贴板记录。
      */
-    private fun copyConfigTextLocally(text: String, feedback: String) {
+    private fun copyConfigTextLocally(text: String, feedback: String, silent: Boolean = false) {
         SyncBridgeClient.markClipboardWritten(this, text)
         ClipboardBridge.writeRemoteText(this, text)
-        showFeedback(feedback)
+        if (!silent) {
+            showFeedback(feedback)
+        }
     }
 
     private fun toggleLocalHostMode(enable: Boolean, openQRAfterEnable: Boolean = false): SyncBridgeClient.Snapshot {
@@ -617,12 +619,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openShareQRSheet() {
-        latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
+        latestSnapshot = SyncBridgeClient.fetchSnapshot(this, forceRefreshIp = true)
         SyncSheets.showShareQRSheet(
             activity = this,
             initialSnapshot = latestSnapshot,
-            onRefreshSnapshot = {
-                val snap = SyncBridgeClient.fetchSnapshot(this)
+            onRefreshSnapshot = { forceRefreshIp ->
+                val snap = SyncBridgeClient.fetchSnapshot(this, forceRefreshIp = forceRefreshIp)
                 latestSnapshot = snap
                 renderSnapshot(snap)
                 snap
@@ -636,7 +638,7 @@ class MainActivity : AppCompatActivity() {
                 SyncBridgeClient.fetchSnapshot(this).also { latestSnapshot = it }
             },
             onOpenManualConfig = { openManualConfigSheet() },
-            onCopyText = { text, msg -> copyConfigTextLocally(text, msg) },
+            onCopyText = { text, msg -> copyConfigTextLocally(text, msg, silent = true) },
             onFeedback = { showFeedback(it) }
         )
     }
@@ -753,7 +755,7 @@ class MainActivity : AppCompatActivity() {
             snapshot = latestSnapshot,
             focusAccessKey = focusAccessKey,
             onSaved = { renderState() },
-            onCopyText = { text, msg -> copyConfigTextLocally(text, msg) },
+            onCopyText = { text, msg -> copyConfigTextLocally(text, msg, silent = true) },
             onFeedback = { showFeedback(it) }
         )
     }

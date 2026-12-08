@@ -82,6 +82,7 @@ class SyncBridgeProvider : ContentProvider() {
 
         when (method) {
             METHOD_GET_SNAPSHOT -> {
+                prefs.normalizeServerCentricIfNeeded()
                 val st = SyncRepository.status
                 out.putBoolean("connected", st.connected)
                 out.putString("status_label", st.label)
@@ -100,7 +101,8 @@ class SyncBridgeProvider : ContentProvider() {
                 out.putString("access_key", prefs.accessKey)
                 out.putString("fallback_access_key", prefs.fallbackAccessKey)
                 out.putString("device_name", prefs.deviceName)
-                val hostInfo = SyncRuntime.getLocalHostInfo(ctx)
+                val forceRefreshIp = extras?.getBoolean("force_refresh_ip", false) == true
+                val hostInfo = SyncRuntime.getLocalHostInfo(ctx, forceRefresh = forceRefreshIp)
                 out.putBoolean("auto_write_clipboard", prefs.autoWriteClipboard)
                 out.putBoolean("keep_alive_notification", prefs.keepAliveNotification)
                 out.putBoolean("hide_from_recents", prefs.hideFromRecents)
@@ -108,6 +110,7 @@ class SyncBridgeProvider : ContentProvider() {
                 out.putBoolean("local_host_running", hostInfo.running)
                 out.putInt("local_host_port", hostInfo.port)
                 out.putString("local_host_lan_url", hostInfo.lanUrl)
+                out.putBoolean("decentralized_lan_mode", hostInfo.decentralizedLanMode)
                 out.putBoolean("allow_shortcut_latest_sync", prefs.allowShortcutLatestSync)
                 out.putBoolean("sync_images", prefs.syncImages)
 
@@ -403,7 +406,8 @@ internal object SyncBridgeClient {
         val localHostPort: Int = 8787,
         val localHostLanUrl: String = "",
         val allowShortcutLatestSync: Boolean = true,
-        val syncImages: Boolean = true
+        val syncImages: Boolean = true,
+        val decentralizedLanMode: Boolean = false
     )
 
     val STATE_URI: Uri = SyncBridgeProvider.STATE_URI
@@ -428,11 +432,14 @@ internal object SyncBridgeClient {
         }.getOrNull()
     }
 
-    fun fetchSnapshot(context: Context): Snapshot {
-        val reqExtras = if (lastValidSnapshot != null && lastKnownItemsVersion >= 0L) {
-            Bundle().apply { putLong("known_items_version", lastKnownItemsVersion) }
-        } else {
-            null
+    fun fetchSnapshot(context: Context, forceRefreshIp: Boolean = false): Snapshot {
+        val reqExtras = Bundle().apply {
+            if (lastValidSnapshot != null && lastKnownItemsVersion >= 0L) {
+                putLong("known_items_version", lastKnownItemsVersion)
+            }
+            if (forceRefreshIp) {
+                putBoolean("force_refresh_ip", true)
+            }
         }
         val b = callProvider(context, SyncBridgeProvider.METHOD_GET_SNAPSHOT, reqExtras)
         if (b == null) {
@@ -443,6 +450,8 @@ internal object SyncBridgeClient {
                 )
             }
             val diskPrefs = SyncPrefs(context.applicationContext)
+            diskPrefs.normalizeServerCentricIfNeeded()
+            val decentralized = diskPrefs.isDecentralizedLanMode()
             return Snapshot(
                 status = SyncStatus(
                     connected = false,
@@ -464,9 +473,10 @@ internal object SyncBridgeClient {
                 localHostEnabled = diskPrefs.localHostEnabled,
                 localHostRunning = false,
                 localHostPort = diskPrefs.localHostPort,
-                localHostLanUrl = if (diskPrefs.localHostEnabled) LocalLanRelayServer.resolvePrimaryLanUrl(diskPrefs.localHostPort) else "",
+                localHostLanUrl = if (decentralized) LocalLanRelayServer.resolvePrimaryLanUrl(diskPrefs.localHostPort, forceRefresh = forceRefreshIp) else "",
                 allowShortcutLatestSync = diskPrefs.allowShortcutLatestSync,
-                syncImages = diskPrefs.syncImages
+                syncImages = diskPrefs.syncImages,
+                decentralizedLanMode = decentralized
             )
         }
         val rttRaw = b.getLong("rtt_ms", -1L)
@@ -526,7 +536,8 @@ internal object SyncBridgeClient {
             localHostPort = b.getInt("local_host_port", 8787),
             localHostLanUrl = b.getString("local_host_lan_url").orEmpty(),
             allowShortcutLatestSync = b.getBoolean("allow_shortcut_latest_sync", true),
-            syncImages = b.getBoolean("sync_images", true)
+            syncImages = b.getBoolean("sync_images", true),
+            decentralizedLanMode = b.getBoolean("decentralized_lan_mode", false)
         ).also { lastValidSnapshot = it }
     }
 

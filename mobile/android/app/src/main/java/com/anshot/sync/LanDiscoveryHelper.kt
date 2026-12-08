@@ -55,6 +55,11 @@ internal object LanDiscoveryHelper {
         MATCH_ACTIVE_ROOM
     }
 
+    internal data class ProbeDetail(
+        val match: ProbeMatch,
+        val deviceId: String = ""
+    )
+
     /**
      * 判断服务器地址是否为局域网地址（公网自部署域名、公网 IPv6 与 Tailscale 地址不走局域网 mDNS 发现）。
      */
@@ -384,7 +389,8 @@ internal object LanDiscoveryHelper {
         keys: AnShotCrypto.DerivedKeys,
         accessKey: String,
         timeoutMs: Long = 1200L,
-        context: Context? = null
+        context: Context? = null,
+        excludeDeviceId: String = ""
     ): Boolean {
         val norm = AnShotCrypto.normalizeServerUrl(baseUrl)
         if (norm.isEmpty()) return false
@@ -402,7 +408,7 @@ internal object LanDiscoveryHelper {
         }
         val probeClient = builder.build()
         return try {
-            probeEndpoint(probeClient, norm, keys, accessKey) != ProbeMatch.NONE
+            probeEndpoint(probeClient, norm, keys, accessKey, excludeDeviceId = excludeDeviceId) != ProbeMatch.NONE
         } finally {
             runCatching { probeClient.connectionPool.evictAll() }
             runCatching { probeClient.dispatcher.executorService.shutdownNow() }
@@ -433,10 +439,74 @@ internal object LanDiscoveryHelper {
         accessKey: String,
         timeoutMs: Long = 5200L,
         learnedLanUrls: List<String> = emptyList(),
-        learnedLanHostName: String = ""
-    ): String? {
+        learnedLanHostName: String = "",
+        excludeDeviceId: String = "",
+        excludeLocalPort: Int = 0
+    ): String? = discoverLanPeersInternal(
+        context = context,
+        currentServerUrl = currentServerUrl,
+        keys = keys,
+        accessKey = accessKey,
+        timeoutMs = timeoutMs,
+        learnedLanUrls = learnedLanUrls,
+        learnedLanHostName = learnedLanHostName,
+        excludeDeviceId = excludeDeviceId,
+        excludeLocalPort = excludeLocalPort,
+        maxPeers = 1,
+        stopOnFirstExact = true
+    ).firstOrNull()
+
+    /**
+     * 在同一局域网内并行发现多个同房间对等节点（Mac / 其他 Android），按 deviceId 自动去重，
+     * 用于去中心化局域网多节点网状互联与断网兜底（默认最多返回 4 台不同设备）。
+     */
+    fun discoverLanPeers(
+        context: Context,
+        currentServerUrl: String,
+        keys: AnShotCrypto.DerivedKeys,
+        accessKey: String,
+        timeoutMs: Long = 3200L,
+        learnedLanUrls: List<String> = emptyList(),
+        learnedLanHostName: String = "",
+        excludeDeviceId: String = "",
+        excludeLocalPort: Int = 0,
+        maxPeers: Int = 4
+    ): List<String> = discoverLanPeersInternal(
+        context = context,
+        currentServerUrl = currentServerUrl,
+        keys = keys,
+        accessKey = accessKey,
+        timeoutMs = timeoutMs,
+        learnedLanUrls = learnedLanUrls,
+        learnedLanHostName = learnedLanHostName,
+        excludeDeviceId = excludeDeviceId,
+        excludeLocalPort = excludeLocalPort,
+        maxPeers = maxPeers.coerceIn(1, 6),
+        stopOnFirstExact = false
+    )
+
+    private fun discoverLanPeersInternal(
+        context: Context,
+        currentServerUrl: String,
+        keys: AnShotCrypto.DerivedKeys,
+        accessKey: String,
+        timeoutMs: Long,
+        learnedLanUrls: List<String>,
+        learnedLanHostName: String,
+        excludeDeviceId: String,
+        excludeLocalPort: Int,
+        maxPeers: Int,
+        stopOnFirstExact: Boolean
+    ): List<String> {
         val appCtx = context.applicationContext
         val localWifiIp = detectLocalWifiIPv4()
+        val selfIps = HashSet<String>().apply {
+            add("127.0.0.1")
+            add("localhost")
+            add("::1")
+            localWifiIp?.let { add(it) }
+            LocalLanRelayServer.detectLocalLanAddresses().forEach { add(it.ipAddress) }
+        }
         val lanNetwork = findActiveLanNetwork(appCtx)
         val lanSocketFactory = lanNetwork?.socketFactory
         val defaultProbeClient = OkHttpClient.Builder()
@@ -455,8 +525,9 @@ internal object LanDiscoveryHelper {
             Thread(r, "anshot-lan-probe").apply { isDaemon = true }
         }
         val visited = ConcurrentHashMap.newKeySet<String>()
-        val bestExact = AtomicReference<String?>(null)
-        val bestCompat = AtomicReference<String?>(null)
+        val discoveredExact = ConcurrentHashMap<String, String>()
+        val discoveredCompat = ConcurrentHashMap<String, String>()
+        val firstExactAtMs = AtomicReference<Long?>(null)
         val doneLatch = CountDownLatch(1)
         val finished = AtomicBoolean(false)
 
@@ -472,33 +543,72 @@ internal object LanDiscoveryHelper {
             }
         }
 
+        fun recordPeer(bucket: ConcurrentHashMap<String, String>, peerKey: String, normalizedUrl: String) {
+            val existing = bucket.putIfAbsent(peerKey, normalizedUrl)
+            if (existing != null) {
+                // 若同设备多网卡同时响应，优先保留与本机同 /24 子网的地址
+                val oldSame = isSamePrivateSubnet(extractHost(existing), localWifiIp)
+                val newSame = isSamePrivateSubnet(extractHost(normalizedUrl), localWifiIp)
+                if (!oldSame && newSame) {
+                    bucket[peerKey] = normalizedUrl
+                }
+            }
+        }
+
         fun submitCandidate(rawUrl: String, requireProof: Boolean = false) {
             if (finished.get()) return
             val normalized = AnShotCrypto.normalizeServerUrl(rawUrl)
-            if (normalized.isEmpty() || !visited.add(normalized)) return
+            if (normalized.isEmpty()) return
+            if (excludeLocalPort > 0) {
+                val candHost = extractHost(normalized)?.lowercase(Locale.ROOT)?.removePrefix("[")?.removeSuffix("]")
+                val candPort = extractPort(normalized)
+                if (candPort == excludeLocalPort && candHost != null && candHost in selfIps) {
+                    return
+                }
+            }
+            if (!visited.add(normalized)) return
             runCatching {
                 probePool.execute {
                     if (finished.get()) return@execute
                     val clientToUse = clientForCandidate(normalized)
-                    var match = probeEndpoint(clientToUse, normalized, keys, accessKey, requireProof = requireProof)
+                    var detail = probeEndpointDetailed(
+                        clientToUse,
+                        normalized,
+                        keys,
+                        accessKey,
+                        requireProof = requireProof,
+                        excludeDeviceId = excludeDeviceId
+                    )
                     // 若绑定物理 Wi-Fi SocketFactory 未命中但存在默认路由，做一次非阻塞补测（兼容特殊双网/热点拓扑）
-                    if (match == ProbeMatch.NONE && clientToUse !== defaultProbeClient && !finished.get()) {
-                        match = probeEndpoint(defaultProbeClient, normalized, keys, accessKey, requireProof = requireProof)
+                    if (detail.match == ProbeMatch.NONE && clientToUse !== defaultProbeClient && !finished.get()) {
+                        detail = probeEndpointDetailed(
+                            defaultProbeClient,
+                            normalized,
+                            keys,
+                            accessKey,
+                            requireProof = requireProof,
+                            excludeDeviceId = excludeDeviceId
+                        )
                     }
-                    when (match) {
+                    val peerKey = detail.deviceId.ifEmpty { normalized }
+                    when (detail.match) {
                         ProbeMatch.MATCH_ACTIVE_ROOM -> {
-                            if (bestExact.compareAndSet(null, normalized)) {
+                            recordPeer(discoveredExact, peerKey, normalized)
+                            firstExactAtMs.compareAndSet(null, System.currentTimeMillis())
+                            if (stopOnFirstExact || discoveredExact.size >= maxPeers) {
                                 finished.set(true)
                                 doneLatch.countDown()
                             }
                         }
 
                         ProbeMatch.MATCH_COMPAT -> {
-                            bestCompat.compareAndSet(null, normalized)
+                            recordPeer(discoveredCompat, peerKey, normalized)
                             // 兼容旧版未下发 roomProof/roomActive 字段的 Mac：同 IP 端口顺延命中可立即返回
                             val newHost = extractHost(normalized)
                             if (oldHost != null && oldHost.equals(newHost, ignoreCase = true)) {
-                                if (bestExact.compareAndSet(null, normalized)) {
+                                recordPeer(discoveredExact, peerKey, normalized)
+                                firstExactAtMs.compareAndSet(null, System.currentTimeMillis())
+                                if (stopOnFirstExact || discoveredExact.size >= maxPeers) {
                                     finished.set(true)
                                     doneLatch.countDown()
                                 }
@@ -722,9 +832,15 @@ internal object LanDiscoveryHelper {
                                 }
                             }
                             synchronized(registeredCallbacks) {
-                                registeredCallbacks.add(cb)
+                                if (finished.get()) return
+                                val registered = runCatching {
+                                    mgr.registerServiceInfoCallback(serviceInfo, probePool, cb)
+                                    true
+                                }.getOrDefault(false)
+                                if (registered) {
+                                    registeredCallbacks.add(cb)
+                                }
                             }
-                            runCatching { mgr.registerServiceInfoCallback(serviceInfo, probePool, cb) }
                         } else {
                             resolveQueue.offer(serviceInfo)
                             drainLegacyResolveQueue(mgr)
@@ -742,12 +858,21 @@ internal object LanDiscoveryHelper {
                 val now = System.currentTimeMillis()
                 val remain = deadline - now
                 if (remain <= 0L) break
-                if (bestExact.get() == null && now - startAt >= SUBNET_SCAN_DELAY_MS) {
+                if (discoveredExact.isEmpty() && now - startAt >= SUBNET_SCAN_DELAY_MS) {
                     startSubnetFallbackScanIfNeeded()
                 }
-                val waitSlice = if (bestCompat.get() != null) minOf(remain, 700L) else minOf(remain, 240L)
+                val firstFound = firstExactAtMs.get()
+                if (!stopOnFirstExact && firstFound != null && (now - firstFound) >= 750L) {
+                    // 多节点发现：已找到至少 1 台对等设备且额外等待 750ms 收集其余同网段设备后及时返回
+                    break
+                }
+                val waitSlice = if (discoveredCompat.isNotEmpty() || firstFound != null) {
+                    minOf(remain, 260L)
+                } else {
+                    minOf(remain, 240L)
+                }
                 if (doneLatch.await(waitSlice, TimeUnit.MILLISECONDS)) break
-                if (bestCompat.get() != null && System.currentTimeMillis() + 1800L >= deadline) {
+                if (stopOnFirstExact && discoveredCompat.isNotEmpty() && System.currentTimeMillis() + 1800L >= deadline) {
                     break
                 }
             }
@@ -776,7 +901,18 @@ internal object LanDiscoveryHelper {
             runCatching { defaultProbeClient.dispatcher.executorService.shutdownNow() }
         }
 
-        return bestExact.get() ?: bestCompat.get()
+        val combined = LinkedHashSet<String>()
+        for (url in discoveredExact.values) {
+            if (combined.size >= maxPeers) break
+            combined.add(url)
+        }
+        if (combined.isEmpty() || !stopOnFirstExact) {
+            for (url in discoveredCompat.values) {
+                if (combined.size >= maxPeers) break
+                combined.add(url)
+            }
+        }
+        return combined.toList()
     }
 
     private fun generateNonceHex(): String {
@@ -802,13 +938,31 @@ internal object LanDiscoveryHelper {
         baseUrl: String,
         keys: AnShotCrypto.DerivedKeys,
         accessKey: String,
-        requireProof: Boolean = false
-    ): ProbeMatch {
+        requireProof: Boolean = false,
+        excludeDeviceId: String = ""
+    ): ProbeMatch = probeEndpointDetailed(
+        client = client,
+        baseUrl = baseUrl,
+        keys = keys,
+        accessKey = accessKey,
+        requireProof = requireProof,
+        excludeDeviceId = excludeDeviceId
+    ).match
+
+    internal fun probeEndpointDetailed(
+        client: OkHttpClient,
+        baseUrl: String,
+        keys: AnShotCrypto.DerivedKeys,
+        accessKey: String,
+        requireProof: Boolean = false,
+        excludeDeviceId: String = ""
+    ): ProbeDetail {
         val nonce = generateNonceHex()
         var hasRoomActiveFlag = false
         var isRoomActive = false
         var proofFieldPresent = false
         var proofValue = ""
+        var remoteDeviceId = ""
         val healthReq = Request.Builder()
             .url("$baseUrl/healthz?room=${keys.roomID}&nonce=$nonce")
             .get()
@@ -829,29 +983,35 @@ internal object LanDiscoveryHelper {
                     proofFieldPresent = true
                     proofValue = obj.optString("roomProof", "").trim()
                 }
+                if (obj.has("deviceId")) {
+                    remoteDeviceId = obj.optString("deviceId", "").trim()
+                }
                 true
             }
         }.getOrDefault(false)
-        if (!healthOk) return ProbeMatch.NONE
+        if (!healthOk) return ProbeDetail(ProbeMatch.NONE)
+        if (excludeDeviceId.isNotEmpty() && remoteDeviceId.isNotEmpty() && remoteDeviceId == excludeDeviceId) {
+            return ProbeDetail(ProbeMatch.NONE)
+        }
 
         // 优先执行挑战-响应验签：服务端证明自身持有房间 authToken，客户端全程无需向未知主机暴露令牌
         if (proofFieldPresent && proofValue.isNotEmpty()) {
             val expectedProof = AnShotCrypto.computeDiscoveryProof(keys.roomID, keys.authToken, nonce)
             return if (AnShotCrypto.constantTimeEquals(proofValue, expectedProof)) {
-                ProbeMatch.MATCH_ACTIVE_ROOM
+                ProbeDetail(ProbeMatch.MATCH_ACTIVE_ROOM, remoteDeviceId)
             } else {
-                ProbeMatch.NONE
+                ProbeDetail(ProbeMatch.NONE)
             }
         }
 
         // 盲扫模式严格要求挑战-响应证明，彻底杜绝向局域网恶意伪造 /healthz 节点泄露 Bearer authToken
         if (requireProof) {
-            return ProbeMatch.NONE
+            return ProbeDetail(ProbeMatch.NONE)
         }
 
         // 兼容旧版未实现 roomProof 的已知主机：若明确反馈房间不活跃则跳过
         if (hasRoomActiveFlag && !isRoomActive) {
-            return ProbeMatch.NONE
+            return ProbeDetail(ProbeMatch.NONE)
         }
 
         val itemsReqBuilder = Request.Builder()
@@ -864,12 +1024,12 @@ internal object LanDiscoveryHelper {
         val authOk = runCatching {
             client.newCall(itemsReqBuilder.build()).execute().use { it.isSuccessful }
         }.getOrDefault(false)
-        if (!authOk) return ProbeMatch.NONE
+        if (!authOk) return ProbeDetail(ProbeMatch.NONE)
 
         return if (hasRoomActiveFlag && isRoomActive) {
-            ProbeMatch.MATCH_ACTIVE_ROOM
+            ProbeDetail(ProbeMatch.MATCH_ACTIVE_ROOM, remoteDeviceId)
         } else {
-            ProbeMatch.MATCH_COMPAT
+            ProbeDetail(ProbeMatch.MATCH_COMPAT, remoteDeviceId)
         }
     }
 }

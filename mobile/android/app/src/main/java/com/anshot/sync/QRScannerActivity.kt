@@ -623,9 +623,12 @@ class QRScannerActivity : AppCompatActivity() {
                 onScrim = true
             ) {
                 hideManualPanel()
-            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f) }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginEnd = UiKit.dp(this@QRScannerActivity, 10)
+                }
+            }
         )
-        manualBtnRow.addView(UiKit.spaceX(this, 10))
         manualBtnRow.addView(
             UiKit.makeActionButton(this, label = getString(R.string.connect), primary = true, heightDp = 44, cornerDp = 13f) {
                 submitManualInput()

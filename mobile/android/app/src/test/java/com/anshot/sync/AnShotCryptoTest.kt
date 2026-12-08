@@ -134,8 +134,8 @@ class AnShotCryptoTest {
     }
 
     @Test
-    fun resolveShareBundlesPrioritizesStandaloneWithoutMac() {
-        // 场景 A：原为 Mac 局域网 + 自部署兜底，未开启本机主机 → 首位默认优先纯自部署（无需 Mac）
+    fun resolveShareBundlesPrioritizesServerCenterAndDecentralizedLan() {
+        // 场景 A：存在公网自部署服务器（无论在主地址还是兜底地址）→ 首位必须是服务器中心，二维码宿主为公网域名（5G/外网可直扫）
         val dualBundles = AnShotCrypto.resolveSharePairingBundles(
             passphrase = "abcd-efgh-2345-6789-mnpq",
             serverUrl = "http://192.168.31.10:8787",
@@ -149,24 +149,42 @@ class AnShotCryptoTest {
         assertFalse(dualBundles[0].requiresMacLan)
         assertTrue(dualBundles[0].smartUrl.startsWith("https://sync.example.com/pair#s="))
         assertEquals("https://sync.example.com", dualBundles[0].primaryUrl)
+        assertEquals("http://192.168.31.10:8787", dualBundles[0].fallbackUrl)
         assertTrue(dualBundles[1].smartUrl.startsWith("http://192.168.31.10:8787/pair#s="))
 
-        // 场景 B：开启本机局域网主机 + 保留跨网兜底 → 首位以手机本机局域网地址为主、外网为兜底
-        val hostBundles = AnShotCrypto.resolveSharePairingBundles(
+        // 场景 B：有公网服务器且即使本地也有局域网地址 → 仍以服务器为中心排首位，局域网纯直连放次位可选
+        val serverPlusLocal = AnShotCrypto.resolveSharePairingBundles(
             passphrase = "abcd-efgh-2345-6789-mnpq",
-            serverUrl = "http://192.168.31.10:8787",
-            accessKey = "",
-            fallbackServerUrl = "https://sync.example.com",
-            fallbackAccessKey = "ak-99",
+            serverUrl = "https://sync.example.com",
+            accessKey = "ak-99",
+            fallbackServerUrl = "",
+            fallbackAccessKey = "",
             localHostEnabled = true,
             localHostLanUrl = "http://192.168.31.66:8787"
         )
-        assertTrue(hostBundles.isNotEmpty())
-        assertFalse(hostBundles[0].requiresMacLan)
-        assertEquals("http://192.168.31.66:8787", hostBundles[0].primaryUrl)
-        assertEquals("https://sync.example.com", hostBundles[0].fallbackUrl)
+        assertEquals(2, serverPlusLocal.size)
+        assertFalse(serverPlusLocal[0].requiresMacLan)
+        assertEquals("https://sync.example.com", serverPlusLocal[0].primaryUrl)
+        assertTrue(serverPlusLocal[0].smartUrl.startsWith("https://sync.example.com/pair#s="))
+        assertEquals("http://192.168.31.66:8787", serverPlusLocal[1].primaryUrl)
 
-        // 场景 C：仅连 Mac 局域网且无兜底、未开本机主机 → 明确标记 requiresMacLan=true 提醒用户
+        // 场景 C：纯局域网无公网服务器 → 去中心化对等模式，优先分享本机局域网对等节点（无需依赖 Mac 常开）
+        val decentralizedLan = AnShotCrypto.resolveSharePairingBundles(
+            passphrase = "abcd-efgh-2345-6789-mnpq",
+            serverUrl = "http://192.168.31.10:8787",
+            accessKey = "",
+            fallbackServerUrl = "",
+            fallbackAccessKey = "",
+            localHostEnabled = false,
+            localHostLanUrl = "http://192.168.31.66:8787"
+        )
+        assertEquals(2, decentralizedLan.size)
+        assertFalse(decentralizedLan[0].requiresMacLan)
+        assertEquals("http://192.168.31.66:8787", decentralizedLan[0].primaryUrl)
+        assertTrue(decentralizedLan[0].smartUrl.startsWith("http://192.168.31.66:8787/pair#s="))
+        assertEquals("http://192.168.31.10:8787", decentralizedLan[1].primaryUrl)
+
+        // 场景 D：无本机局域网地址且仅连远端局域网节点 → 明确标记 requiresMacLan=true 提醒用户
         val macOnlyBundles = AnShotCrypto.resolveSharePairingBundles(
             passphrase = "abcd-efgh-2345-6789-mnpq",
             serverUrl = "http://192.168.31.10:8787",
@@ -178,5 +196,15 @@ class AnShotCryptoTest {
         )
         assertEquals(1, macOnlyBundles.size)
         assertTrue(macOnlyBundles[0].requiresMacLan)
+
+        // 场景 E：smartPairingUrl 即使主参数为局域网、兜底为公网域名，也必须自动选用公网域名作为 /pair 宿主
+        val publicHosted = AnShotCrypto.smartPairingUrl(
+            serverUrl = "http://192.168.31.10:8787",
+            passphrase = "abcd-efgh-2345-6789-mnpq",
+            fallbackUrl = "https://sync.example.com",
+            fallbackAccessKey = "ak-99"
+        )
+        assertNotNull(publicHosted)
+        assertTrue(publicHosted!!.startsWith("https://sync.example.com/pair#s="))
     }
 }

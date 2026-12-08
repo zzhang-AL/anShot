@@ -45,7 +45,8 @@ internal class LocalLanRelayServer(
     private val blobRootDir: File,
     private val webAssetReader: (String) -> ByteArray?,
     private val nsdContext: Context? = null,
-    private val deviceNameProvider: () -> String = { "Android" }
+    private val deviceNameProvider: () -> String = { "Android" },
+    private val deviceIdProvider: () -> String = { "" }
 ) {
 
     companion object {
@@ -165,7 +166,8 @@ internal class LocalLanRelayServer(
                     runCatching { appCtx.assets.open(relPath).use { it.readBytes() } }.getOrNull()
                 },
                 nsdContext = appCtx,
-                deviceNameProvider = { SyncPrefs(appCtx).deviceName }
+                deviceNameProvider = { SyncPrefs(appCtx).deviceName },
+                deviceIdProvider = { SyncPrefs(appCtx).deviceId }
             )
         }
     }
@@ -264,6 +266,14 @@ internal class LocalLanRelayServer(
     private val startedAtMs = System.currentTimeMillis()
     private val running = AtomicBoolean(false)
 
+    /** 去中心化局域网模式下，收到外部节点发来的新信封时触发进程内回调，参数为 (信封, 直接发送方 deviceId)。 */
+    @Volatile
+    var onExternalEnvelope: ((JSONObject, String) -> Unit)? = null
+
+    /** 当有远端节点连入或断开本机对等中继时触发。 */
+    @Volatile
+    var onPeersChanged: (() -> Unit)? = null
+
     @Volatile
     private var serverSocket: ServerSocket? = null
 
@@ -289,15 +299,119 @@ internal class LocalLanRelayServer(
     val isRunning: Boolean
         get() = running.get() && activePort > 0
 
+    /** 返回当前房间内所有连入本机对等中继的远端设备 ID 集合（自动排除自身）。 */
+    fun connectedPeerDeviceIds(): Set<String> {
+        val room = rooms[primaryRoomId] ?: return emptySet()
+        val selfId = deviceIdProvider().trim()
+        val out = HashSet<String>()
+        for (c in room.clients) {
+            val id = c.deviceId.trim()
+            if (id.isNotEmpty() && id != selfId) {
+                out.add(id)
+            }
+        }
+        return out
+    }
+
+    fun inboundClientCount(): Int = rooms[primaryRoomId]?.clients?.size ?: 0
+
+    private fun effectivePeerCount(room: RoomState): Int {
+        val selfId = deviceIdProvider().trim()
+        val includeInProcessSelf = onExternalEnvelope != null &&
+            (selfId.isEmpty() || room.clients.none { it.deviceId == selfId })
+        return maxOf(1, room.clients.size + if (includeInProcessSelf) 1 else 0)
+    }
+
+    /** 供本机 SyncEngine 进程内直发信封至全部连入的局域网对等节点（不会回环触发 onExternalEnvelope）。 */
+    fun publishLocalEnvelope(roomId: String, authToken: String, raw: JSONObject): Boolean {
+        val room = authorizeRoom(roomId, authToken) ?: return false
+        val (saved, changed) = appendEnvelope(
+            room = room,
+            raw = raw,
+            fallbackDeviceId = deviceIdProvider(),
+            fallbackDeviceName = deviceNameProvider(),
+            fallbackPlatform = "android"
+        )
+        if (changed) {
+            broadcastEvent(room, saved, exclude = null)
+        }
+        return true
+    }
+
+    /** 供本机 SyncEngine 进程内原子写入图片加密 Blob，免去回环 HTTP 拷贝与半写并发读损坏。 */
+    fun saveLocalBlob(roomId: String, authToken: String, blobId: String, bytes: ByteArray): Boolean {
+        val cleanId = blobId.trim()
+        if (cleanId.isEmpty() || cleanId.contains('/') || cleanId.contains("..") || bytes.isEmpty()) return false
+        val room = authorizeRoom(roomId, authToken) ?: return false
+        val roomDir = File(blobRootDir, room.roomId).apply { mkdirs() }
+        writeFileAtomically(File(roomDir, "$cleanId.bin"), bytes)
+        pruneRoomBlobs(roomDir)
+        return true
+    }
+
+    private fun writeFileAtomically(target: File, bytes: ByteArray) {
+        val tmp = File(target.parentFile, ".${target.name}.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
+
+    /** 供本机 SyncEngine 进程内读取远端上传到本机的 Blob。 */
+    fun readLocalBlob(roomId: String, blobId: String): ByteArray? {
+        val cleanId = blobId.trim()
+        if (cleanId.isEmpty() || cleanId.contains('/') || cleanId.contains("..")) return null
+        val file = File(File(blobRootDir, roomId), "$cleanId.bin")
+        return if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+    }
+
+    /** 供本机 SyncEngine 进程内刷新 iOS 快捷指令最新快照。 */
+    fun updateShortcutLatest(roomId: String, authToken: String, contentType: String, data: ByteArray) {
+        if (data.isEmpty()) return
+        val room = authorizeRoom(roomId, authToken) ?: return
+        setShortcutLatest(room, contentType, data)
+    }
+
+    private fun notifyExternalEnvelope(room: RoomState, saved: JSONObject, senderDeviceId: String) {
+        if (primaryRoomId.isNotEmpty() && room.roomId != primaryRoomId) return
+        val cb = onExternalEnvelope ?: return
+        val copy = runCatching { JSONObject(saved.toString()) }.getOrNull() ?: return
+        runCatching { cb.invoke(copy, senderDeviceId) }
+    }
+
     @Synchronized
     fun start(preferredPort: Int = 8787, roomId: String = "", authToken: String = ""): Int {
-        primaryRoomId = roomId.trim()
-        primaryAuthToken = authToken.trim()
+        val nextRoom = roomId.trim()
+        val nextToken = authToken.trim()
+        val roomChanged = (nextRoom != primaryRoomId) || (nextToken != primaryAuthToken)
+        primaryRoomId = nextRoom
+        primaryAuthToken = nextToken
+        if (roomChanged && primaryRoomId.isNotEmpty()) {
+            // 切换房间或更换口令时立即断开旧房间客户端并清理旧房间状态，防止串房干扰或泄露 /healthz 证明
+            val iter = rooms.entries.iterator()
+            while (iter.hasNext()) {
+                val (rid, st) = iter.next()
+                if (rid != primaryRoomId || (primaryAuthToken.isNotEmpty() && st.authToken != primaryAuthToken)) {
+                    for (c in st.clients) {
+                        runCatching { c.sendClose() }
+                    }
+                    st.clients.clear()
+                    iter.remove()
+                }
+            }
+        }
         if (primaryRoomId.isNotEmpty() && primaryAuthToken.isNotEmpty()) {
             rooms.compute(primaryRoomId) { _, existing ->
                 if (existing != null && existing.authToken == primaryAuthToken) {
                     existing
                 } else {
+                    existing?.clients?.forEach { runCatching { it.sendClose() } }
                     RoomState(primaryRoomId, primaryAuthToken)
                 }
             }
@@ -593,9 +707,13 @@ internal class LocalLanRelayServer(
         var tokenForProof = ""
         val roomActive = when {
             qRoom.isEmpty() -> true
-            primaryRoomId.isNotEmpty() && qRoom == primaryRoomId -> {
-                tokenForProof = primaryAuthToken
-                true
+            primaryRoomId.isNotEmpty() -> {
+                if (qRoom == primaryRoomId) {
+                    tokenForProof = primaryAuthToken
+                    true
+                } else {
+                    false
+                }
             }
             else -> {
                 val st = rooms[qRoom]
@@ -616,6 +734,10 @@ internal class LocalLanRelayServer(
         val nonce = req.query["nonce"]?.trim().orEmpty()
         if (qRoom.isNotEmpty() && tokenForProof.isNotEmpty() && isValidDiscoveryNonce(nonce)) {
             json.put("roomProof", AnShotCrypto.computeDiscoveryProof(qRoom, tokenForProof, nonce))
+            val devId = deviceIdProvider().trim()
+            if (devId.isNotEmpty()) {
+                json.put("deviceId", devId)
+            }
         }
         writeJson(out, 200, json)
     }
@@ -637,7 +759,7 @@ internal class LocalLanRelayServer(
                     JSONObject()
                         .put("room", room.roomId)
                         .put("seq", seq)
-                        .put("peers", room.clients.size)
+                        .put("peers", effectivePeerCount(room))
                         .put("items", arr)
                 )
             }
@@ -648,14 +770,18 @@ internal class LocalLanRelayServer(
                     writeText(out, 400, "Bad Request", "invalid json")
                     return
                 }
-                val saved = appendEnvelope(
+                val senderDevId = req.headers["x-device-id"].orEmpty()
+                val (saved, changed) = appendEnvelope(
                     room = room,
                     raw = env,
-                    fallbackDeviceId = req.headers["x-device-id"].orEmpty(),
+                    fallbackDeviceId = senderDevId,
                     fallbackDeviceName = req.headers["x-device-name"].orEmpty(),
                     fallbackPlatform = req.headers["x-platform"].orEmpty()
                 )
-                broadcastEvent(room, saved, exclude = null)
+                if (changed) {
+                    broadcastEvent(room, saved, exclude = null)
+                    notifyExternalEnvelope(room, saved, senderDevId)
+                }
                 writeJson(out, 200, saved)
             }
 
@@ -684,14 +810,18 @@ internal class LocalLanRelayServer(
             .put("op", "delete")
             .put("encrypted", false)
             .put("payload", "")
-        val saved = appendEnvelope(
+        val senderDevId = req.headers["x-device-id"].orEmpty()
+        val (saved, changed) = appendEnvelope(
             room = room,
             raw = raw,
-            fallbackDeviceId = req.headers["x-device-id"].orEmpty(),
+            fallbackDeviceId = senderDevId,
             fallbackDeviceName = req.headers["x-device-name"].orEmpty(),
             fallbackPlatform = req.headers["x-platform"].orEmpty()
         )
-        broadcastEvent(room, saved, exclude = null)
+        if (changed) {
+            broadcastEvent(room, saved, exclude = null)
+            notifyExternalEnvelope(room, saved, senderDevId)
+        }
         writeJson(out, 200, saved)
     }
 
@@ -715,7 +845,7 @@ internal class LocalLanRelayServer(
                     writeText(out, 400, "Bad Request", "empty body")
                     return
                 }
-                file.writeBytes(req.body)
+                writeFileAtomically(file, req.body)
                 pruneRoomBlobs(roomDir)
                 writeJson(out, 200, JSONObject().put("blobId", blobId).put("size", req.body.size))
             }
@@ -998,11 +1128,14 @@ internal class LocalLanRelayServer(
                 .put("blobSize", item.data.size)
                 .put("contentType", item.contentType)
                 .put("createdAt", now)
-            val saved = appendEnvelope(room, env, "shortcut-${item.platform}", item.deviceName, item.platform)
+            val (saved, changed) = appendEnvelope(room, env, "shortcut-${item.platform}", item.deviceName, item.platform)
             room.shortcutLastPushedFp = item.fingerprint
             room.shortcutLastPushedAtMs = now
             room.shortcutLastPushedEnv = saved
-            broadcastEvent(room, saved, exclude = null)
+            if (changed) {
+                broadcastEvent(room, saved, exclude = null)
+                notifyExternalEnvelope(room, saved, "shortcut-${item.platform}")
+            }
             return saved
         }
 
@@ -1023,11 +1156,14 @@ internal class LocalLanRelayServer(
             .put("encrypted", false)
             .put("payload", payloadObj.toString())
             .put("createdAt", now)
-        val saved = appendEnvelope(room, env, "shortcut-${item.platform}", item.deviceName, item.platform)
+        val (saved, changed) = appendEnvelope(room, env, "shortcut-${item.platform}", item.deviceName, item.platform)
         room.shortcutLastPushedFp = item.fingerprint
         room.shortcutLastPushedAtMs = now
         room.shortcutLastPushedEnv = saved
-        broadcastEvent(room, saved, exclude = null)
+        if (changed) {
+            broadcastEvent(room, saved, exclude = null)
+            notifyExternalEnvelope(room, saved, "shortcut-${item.platform}")
+        }
         return saved
     }
 
@@ -1092,11 +1228,22 @@ internal class LocalLanRelayServer(
             else -> "application/octet-stream"
         }
         val extra = if (rel.endsWith(".shortcut", true)) {
-            mapOf("Content-Disposition" to "inline; filename=\"${rel.substringAfterLast('/')}\"")
+            mapOf(
+                "Content-Disposition" to "attachment; filename=\"${rel.substringAfterLast('/')}\"",
+                "Cache-Control" to "no-store"
+            )
         } else {
             emptyMap()
         }
-        writeResponse(out, 200, "OK", ct, if (req.method == "HEAD") ByteArray(0) else bytes, extra)
+        writeResponse(
+            out = out,
+            status = 200,
+            reason = "OK",
+            contentType = ct,
+            body = if (req.method == "HEAD") ByteArray(0) else bytes,
+            extraHeaders = extra,
+            contentLengthOverride = bytes.size
+        )
     }
 
     private fun handleWebSocketUpgrade(
@@ -1146,18 +1293,24 @@ internal class LocalLanRelayServer(
             val helloObj = JSONObject()
                 .put("type", "hello")
                 .put("seq", seq)
-                .put("peers", room.clients.size)
+                .put("peers", effectivePeerCount(room))
                 .put("items", itemsArr)
+            val hostDevId = deviceIdProvider().trim()
+            if (hostDevId.isNotEmpty()) {
+                helloObj.put("hostDeviceId", hostDevId)
+            }
             if (directEndpointsArr.length() > 0) {
                 helloObj.put("directEndpoints", directEndpointsArr)
             }
             session.sendText(helloObj.toString())
             broadcastPresence(room, exclude = session)
+            runCatching { onPeersChanged?.invoke() }
             readWebSocketLoop(session, input)
         } finally {
             room.clients.remove(session)
             session.closeQuietly()
             broadcastPresence(room, exclude = null)
+            runCatching { onPeersChanged?.invoke() }
         }
         return true
     }
@@ -1237,7 +1390,7 @@ internal class LocalLanRelayServer(
                     JSONObject()
                         .put("type", "pong")
                         .put("ts", msg.optLong("ts", System.currentTimeMillis()))
-                        .put("peers", session.room.clients.size)
+                        .put("peers", effectivePeerCount(session.room))
                         .toString()
                 )
             }
@@ -1249,15 +1402,29 @@ internal class LocalLanRelayServer(
                     JSONObject()
                         .put("type", "snapshot")
                         .put("seq", seq)
-                        .put("peers", session.room.clients.size)
+                        .put("peers", effectivePeerCount(session.room))
                         .put("items", itemsArr)
                         .toString()
                 )
             }
 
+            "manifest" -> {
+                val (seq, toClient, missingIds) = reconcile(session.room, msg.optJSONArray("manifest"))
+                val resp = JSONObject()
+                    .put("type", "reconcile")
+                    .put("seq", seq)
+                    .put("peers", effectivePeerCount(session.room))
+                    .put("items", toClient)
+                    .put("ts", System.currentTimeMillis())
+                if (missingIds.length() > 0) {
+                    resp.put("missingIds", missingIds)
+                }
+                session.sendText(resp.toString())
+            }
+
             "push" -> {
                 val itemObj = msg.optJSONObject("item") ?: msg
-                val saved = appendEnvelope(
+                val (saved, changed) = appendEnvelope(
                     room = session.room,
                     raw = itemObj,
                     fallbackDeviceId = session.deviceId,
@@ -1268,10 +1435,13 @@ internal class LocalLanRelayServer(
                     JSONObject()
                         .put("type", "ack")
                         .put("seq", saved.optLong("seq", 0L))
-                        .put("peers", session.room.clients.size)
+                        .put("peers", effectivePeerCount(session.room))
                         .toString()
                 )
-                broadcastEvent(session.room, saved, exclude = session)
+                if (changed) {
+                    broadcastEvent(session.room, saved, exclude = session)
+                    notifyExternalEnvelope(session.room, saved, session.deviceId)
+                }
             }
         }
     }
@@ -1282,12 +1452,39 @@ internal class LocalLanRelayServer(
         fallbackDeviceId: String,
         fallbackDeviceName: String,
         fallbackPlatform: String
-    ): JSONObject {
+    ): Pair<JSONObject, Boolean> {
         val now = System.currentTimeMillis()
         val env = JSONObject()
         val id = raw.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+        val canonId = id.lowercase(Locale.ROOT)
         val op = raw.optString("op", "upsert").trim().ifEmpty { "upsert" }
+        var newTs = raw.optLong("createdAt", now).takeIf { it > 0L } ?: now
+        val payloadStr = raw.optString("payload", "")
+        val blobIdStr = raw.optString("blobId", "")
         synchronized(room) {
+            // 粘性删除墓碑 + 抗时钟偏差删除 + 重复内容抑制（ID 大小写无关匹配，根治网格回环广播风暴）
+            val existing = room.items.firstOrNull { it.optString("id").lowercase(Locale.ROOT) == canonId }
+            if (existing != null) {
+                val oldTs = existing.optLong("createdAt", 0L)
+                val oldOp = existing.optString("op", "upsert").ifEmpty { "upsert" }
+                if (oldOp == "delete") {
+                    return existing to false
+                }
+                if (op == "delete") {
+                    if (newTs < oldTs) newTs = oldTs
+                } else {
+                    if (newTs < oldTs) {
+                        return existing to false
+                    }
+                    if (newTs == oldTs &&
+                        existing.optString("payload", "") == payloadStr &&
+                        existing.optString("blobId", "") == blobIdStr
+                    ) {
+                        return existing to false
+                    }
+                }
+            }
+
             room.seq += 1L
             val nextSeq = room.seq
             env.put("seq", nextSeq)
@@ -1298,20 +1495,112 @@ internal class LocalLanRelayServer(
             env.put("platform", raw.optString("platform", "").ifEmpty { fallbackPlatform })
             env.put("op", op)
             env.put("encrypted", raw.optBoolean("encrypted", true))
-            env.put("payload", raw.optString("payload", ""))
-            raw.optString("blobId", "").takeIf { it.isNotEmpty() }?.let { env.put("blobId", it) }
+            env.put("payload", payloadStr)
+            blobIdStr.takeIf { it.isNotEmpty() }?.let { env.put("blobId", it) }
             val blobSize = raw.optLong("blobSize", 0L)
             if (blobSize > 0L) env.put("blobSize", blobSize)
             raw.optString("contentType", "").takeIf { it.isNotEmpty() }?.let { env.put("contentType", it) }
-            env.put("createdAt", raw.optLong("createdAt", now).takeIf { it > 0L } ?: now)
+            env.put("createdAt", newTs)
 
             // 同 ID 去重保留最新信封，避免队列膨胀
-            room.items.removeAll { it.optString("id") == id }
+            room.items.removeAll { it.optString("id").lowercase(Locale.ROOT) == canonId }
             room.items.add(env)
             while (room.items.size > MAX_ITEMS_PER_ROOM) {
                 room.items.removeAt(0)
             }
-            return env
+            return env to true
+        }
+    }
+
+    private data class ManifestEntry(
+        val rawId: String,
+        val updatedAt: Long,
+        val op: String
+    )
+
+    private fun reconcile(
+        room: RoomState,
+        clientManifest: JSONArray?,
+        maxItems: Int = MAX_ITEMS_PER_ROOM
+    ): Triple<Long, JSONArray, JSONArray> {
+        val cappedMax = maxItems.coerceIn(1, MAX_ITEMS_PER_ROOM)
+        val clientByCanonId = LinkedHashMap<String, ManifestEntry>()
+        if (clientManifest != null) {
+            val count = minOf(clientManifest.length(), 512)
+            for (i in 0 until count) {
+                val obj = clientManifest.optJSONObject(i) ?: continue
+                val rawId = obj.optString("id", "").trim()
+                if (rawId.isEmpty() || rawId.length > 128) continue
+                val canonId = rawId.lowercase(Locale.ROOT)
+                val ts = obj.optLong("updatedAt", 0L)
+                val op = obj.optString("op", "upsert").trim().ifEmpty { "upsert" }
+                val prev = clientByCanonId[canonId]
+                if (prev == null ||
+                    (op == "delete" && prev.op != "delete") ||
+                    (prev.op != "delete" && ts > prev.updatedAt) ||
+                    (op == "delete" && prev.op == "delete" && ts > prev.updatedAt)
+                ) {
+                    clientByCanonId[canonId] = ManifestEntry(rawId, ts, op)
+                }
+            }
+        }
+
+        synchronized(room) {
+            val serverByCanonId = HashMap<String, JSONObject>(room.items.size)
+            val toClientList = ArrayList<JSONObject>()
+            for (env in room.items) {
+                val rawId = env.optString("id", "").trim()
+                if (rawId.isEmpty()) continue
+                val canonId = rawId.lowercase(Locale.ROOT)
+                serverByCanonId[canonId] = env
+                val sTs = env.optLong("createdAt", 0L)
+                val sOp = env.optString("op", "upsert").ifEmpty { "upsert" }
+                val cm = clientByCanonId[canonId]
+                val needSend = when {
+                    cm == null -> true
+                    sOp == "delete" -> cm.op != "delete"
+                    cm.op == "delete" -> false
+                    else -> sTs > cm.updatedAt
+                }
+                if (needSend) {
+                    toClientList.add(env)
+                }
+            }
+            val trimmedToClient = if (toClientList.size > cappedMax) {
+                toClientList.subList(toClientList.size - cappedMax, toClientList.size)
+            } else {
+                toClientList
+            }
+            val toClientArr = JSONArray()
+            for (env in trimmedToClient) toClientArr.put(env)
+
+            val missingCandidates = ArrayList<ManifestEntry>()
+            for ((canonId, cm) in clientByCanonId) {
+                val sEnv = serverByCanonId[canonId]
+                val needUpload = if (sEnv == null) {
+                    cm.op != "delete"
+                } else {
+                    val sTs = sEnv.optLong("createdAt", 0L)
+                    val sOp = sEnv.optString("op", "upsert").ifEmpty { "upsert" }
+                    if (sOp == "delete") {
+                        false
+                    } else {
+                        cm.op == "delete" || cm.updatedAt > sTs
+                    }
+                }
+                if (needUpload) {
+                    missingCandidates.add(cm)
+                }
+            }
+            missingCandidates.sortWith(
+                compareByDescending<ManifestEntry> { it.op == "delete" }
+                    .thenByDescending { it.updatedAt }
+            )
+            val missingArr = JSONArray()
+            for (cm in missingCandidates.take(64)) {
+                missingArr.put(cm.rawId)
+            }
+            return Triple(room.seq, toClientArr, missingArr)
         }
     }
 
@@ -1331,7 +1620,7 @@ internal class LocalLanRelayServer(
         val text = JSONObject()
             .put("type", "event")
             .put("seq", saved.optLong("seq", 0L))
-            .put("peers", room.clients.size)
+            .put("peers", effectivePeerCount(room))
             .put("item", saved)
             .toString()
         for (client in room.clients) {
@@ -1345,7 +1634,7 @@ internal class LocalLanRelayServer(
     private fun broadcastPresence(room: RoomState, exclude: WsSession?) {
         val text = JSONObject()
             .put("type", "presence")
-            .put("peers", room.clients.size)
+            .put("peers", effectivePeerCount(room))
             .toString()
         for (client in room.clients) {
             if (client === exclude) continue
@@ -1391,14 +1680,16 @@ internal class LocalLanRelayServer(
         reason: String,
         contentType: String,
         body: ByteArray,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        contentLengthOverride: Int? = null
     ) {
+        val declaredLength = contentLengthOverride ?: body.size
         val sb = StringBuilder(256)
             .append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
             .append("Content-Type: ").append(contentType).append("\r\n")
-            .append("Content-Length: ").append(body.size).append("\r\n")
+            .append("Content-Length: ").append(declaredLength).append("\r\n")
             .append("Access-Control-Allow-Origin: *\r\n")
-            .append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n")
+            .append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, HEAD, OPTIONS\r\n")
             .append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Sync-Room, X-Device-Id, X-Device-Name, X-Platform, X-Access-Key\r\n")
             .append("Connection: close\r\n")
         for ((k, v) in extraHeaders) {
