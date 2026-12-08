@@ -20,7 +20,9 @@ import (
 	"log"
 	"math"
 	"math/bits"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -34,14 +36,23 @@ import (
 //go:embed web/*
 var webFS embed.FS
 
+type PeerLanInfo struct {
+	DeviceID   string   `json:"deviceId"`
+	DeviceName string   `json:"deviceName,omitempty"`
+	Platform   string   `json:"platform,omitempty"`
+	Endpoints  []string `json:"endpoints"`
+}
+
 type wsClient struct {
-	roomID     string
-	deviceID   string
-	deviceName string
-	platform   string
-	conn       *wsConn
-	sendCh     chan []byte
-	stopCh     chan struct{}
+	roomID         string
+	deviceID       string
+	deviceName     string
+	platform       string
+	lanEndpoints   []string
+	lanAnnouncedAt int64
+	conn           *wsConn
+	sendCh         chan []byte
+	stopCh         chan struct{}
 }
 
 // SyncHub 维护各房间的实时在线设备连接，提供亚毫秒级内存事件广播。
@@ -89,6 +100,146 @@ func (h *SyncHub) PeerCount(roomID string) int {
 	return len(h.rooms[roomID])
 }
 
+func (h *SyncHub) SetLanEndpoints(c *wsClient, endpoints []string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(c.lanEndpoints) == len(endpoints) {
+		same := true
+		for i := range endpoints {
+			if c.lanEndpoints[i] != endpoints[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return false
+		}
+	}
+	cp := make([]string, len(endpoints))
+	copy(cp, endpoints)
+	c.lanEndpoints = cp
+	c.lanAnnouncedAt = time.Now().UnixNano()
+	return true
+}
+
+func (h *SyncHub) PeerLanInfos(roomID string, exclude *wsClient) []PeerLanInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.peerLanInfosLocked(roomID, exclude)
+}
+
+func (h *SyncHub) peerLanInfosLocked(roomID string, exclude *wsClient) []PeerLanInfo {
+	set := h.rooms[roomID]
+	if len(set) == 0 {
+		return []PeerLanInfo{}
+	}
+	type bestEntry struct {
+		info        PeerLanInfo
+		announcedAt int64
+	}
+	byDevice := make(map[string]bestEntry, len(set))
+	anon := make([]PeerLanInfo, 0)
+	for client := range set {
+		if client == exclude || len(client.lanEndpoints) == 0 {
+			continue
+		}
+		if exclude != nil && client.deviceID != "" && client.deviceID == exclude.deviceID {
+			continue
+		}
+		epCopy := make([]string, len(client.lanEndpoints))
+		copy(epCopy, client.lanEndpoints)
+		info := PeerLanInfo{
+			DeviceID:   client.deviceID,
+			DeviceName: client.deviceName,
+			Platform:   client.platform,
+			Endpoints:  epCopy,
+		}
+		if client.deviceID == "" {
+			anon = append(anon, info)
+			continue
+		}
+		if prev, ok := byDevice[client.deviceID]; !ok || client.lanAnnouncedAt >= prev.announcedAt {
+			byDevice[client.deviceID] = bestEntry{info: info, announcedAt: client.lanAnnouncedAt}
+		}
+	}
+	out := make([]PeerLanInfo, 0, len(byDevice)+len(anon))
+	for _, entry := range byDevice {
+		out = append(out, entry.info)
+	}
+	out = append(out, anon...)
+	return out
+}
+
+type presenceTarget struct {
+	client    *wsClient
+	peerInfos []PeerLanInfo
+}
+
+func (h *SyncHub) PresenceSnapshot(roomID string) (int, []presenceTarget) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	set := h.rooms[roomID]
+	peers := len(set)
+	if peers == 0 {
+		return 0, nil
+	}
+	targets := make([]presenceTarget, 0, peers)
+	for client := range set {
+		targets = append(targets, presenceTarget{
+			client:    client,
+			peerInfos: h.peerLanInfosLocked(roomID, client),
+		})
+	}
+	return peers, targets
+}
+
+// sanitizePrivateLanEndpoints 仅放行私网局域网 http://<RFC1918-IPv4>:<port> 地址（绝不转发回环/链路/公网/带路径 URL，防 SSRF）。
+func sanitizePrivateLanEndpoints(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > 32 {
+		raw = raw[:32]
+	}
+	seen := make(map[string]struct{}, 6)
+	out := make([]string, 0, 6)
+	for _, s := range raw {
+		trimmed := strings.TrimRight(strings.TrimSpace(s), "/")
+		if trimmed == "" || len(trimmed) > 96 {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		host := u.Hostname()
+		portStr := u.Port()
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			continue
+		}
+		ip4 := ip.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() || !ip4.IsPrivate() {
+			continue
+		}
+		canonical := "http://" + net.JoinHostPort(ip4.String(), strconv.Itoa(port))
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
 func (h *SyncHub) Broadcast(roomID string, exclude *wsClient, payload []byte) {
 	h.mu.RLock()
 	set := h.rooms[roomID]
@@ -113,30 +264,35 @@ func (h *SyncHub) Broadcast(roomID string, exclude *wsClient, payload []byte) {
 }
 
 type wsOutboundMessage struct {
-	Type     string         `json:"type"`
-	Seq      int64          `json:"seq,omitempty"`
-	Peers    int            `json:"peers,omitempty"`
-	Item     *SyncEnvelope  `json:"item,omitempty"`
-	Items    []SyncEnvelope `json:"items,omitempty"`
-	Ts       int64          `json:"ts,omitempty"`
-	ErrorMsg string         `json:"error,omitempty"`
+	Type             string         `json:"type"`
+	Seq              int64          `json:"seq,omitempty"`
+	Peers            int            `json:"peers,omitempty"`
+	Item             *SyncEnvelope  `json:"item,omitempty"`
+	Items            []SyncEnvelope `json:"items,omitempty"`
+	MissingIDs       []string       `json:"missingIds,omitempty"`
+	PeerLanEndpoints *[]PeerLanInfo `json:"peerLanEndpoints,omitempty"`
+	Ts               int64          `json:"ts,omitempty"`
+	ErrorMsg         string         `json:"error,omitempty"`
 }
 
 type wsInboundMessage struct {
-	Type             string        `json:"type"`
-	ID               string        `json:"id,omitempty"`
-	Op               string        `json:"op,omitempty"`
-	Encrypted        *bool         `json:"encrypted,omitempty"`
-	Payload          string        `json:"payload,omitempty"`
-	BlobID           string        `json:"blobId,omitempty"`
-	BlobSize         int64         `json:"blobSize,omitempty"`
-	ContentType      string        `json:"contentType,omitempty"`
-	OriginDeviceID   string        `json:"originDeviceId,omitempty"`
-	OriginDeviceName string        `json:"originDeviceName,omitempty"`
-	Platform         string        `json:"platform,omitempty"`
-	Since            int64         `json:"since,omitempty"`
-	Ts               int64         `json:"ts,omitempty"`
-	Item             *SyncEnvelope `json:"item,omitempty"`
+	Type             string          `json:"type"`
+	ID               string          `json:"id,omitempty"`
+	Op               string          `json:"op,omitempty"`
+	Encrypted        *bool           `json:"encrypted,omitempty"`
+	Payload          string          `json:"payload,omitempty"`
+	BlobID           string          `json:"blobId,omitempty"`
+	BlobSize         int64           `json:"blobSize,omitempty"`
+	ContentType      string          `json:"contentType,omitempty"`
+	OriginDeviceID   string          `json:"originDeviceId,omitempty"`
+	OriginDeviceName string          `json:"originDeviceName,omitempty"`
+	Platform         string          `json:"platform,omitempty"`
+	CreatedAt        int64           `json:"createdAt,omitempty"`
+	Since            int64           `json:"since,omitempty"`
+	Ts               int64           `json:"ts,omitempty"`
+	Item             *SyncEnvelope   `json:"item,omitempty"`
+	Manifest         []ManifestEntry `json:"manifest,omitempty"`
+	LanEndpoints     []string        `json:"lanEndpoints,omitempty"`
 }
 
 const (
@@ -363,7 +519,21 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		stopCh:     make(chan struct{}),
 	}
 
-	peers := s.hub.Register(client)
+	// 先准备并入队 hello 首帧（此时尚未注册进 hub 且写协程未启动，100% 保证首帧为 hello 且绝不阻塞死锁）。
+	items, latestSeq, _ := s.store.ListSince(roomID, authToken, sinceSeq, 100)
+	initialPeers := s.hub.PeerCount(roomID) + 1
+	helloLanInfos := s.hub.PeerLanInfos(roomID, client)
+	welcomeBytes, _ := json.Marshal(wsOutboundMessage{
+		Type:             "hello",
+		Seq:              latestSeq,
+		Peers:            initialPeers,
+		Items:            items,
+		PeerLanEndpoints: &helloLanInfos,
+		Ts:               time.Now().UnixMilli(),
+	})
+	client.sendCh <- welcomeBytes
+
+	s.hub.Register(client)
 	// 单 goroutine 负责顺序写帧 + 定时保活 Ping，严格控制 goroutine 数量与内存。
 	done := make(chan struct{})
 	go func() {
@@ -389,24 +559,14 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	defer func() {
-		remaining := s.hub.Unregister(client)
+		_ = s.hub.Unregister(client)
 		close(client.stopCh)
 		_ = conn.Close()
 		<-done
-		s.broadcastPresence(roomID, remaining)
+		s.broadcastPresence(roomID)
 	}()
 
-	// 连接建立瞬间：立即下发自 sinceSeq 起的增量历史，实现秒级无感追平。
-	items, latestSeq, _ := s.store.ListSince(roomID, authToken, sinceSeq, 100)
-	welcomeBytes, _ := json.Marshal(wsOutboundMessage{
-		Type:  "hello",
-		Seq:   latestSeq,
-		Peers: peers,
-		Items: items,
-		Ts:    time.Now().UnixMilli(),
-	})
-	client.sendCh <- welcomeBytes
-	s.broadcastPresence(roomID, peers)
+	s.broadcastPresence(roomID)
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -446,7 +606,32 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				default:
 				}
 			}
+		case "manifest":
+			toClient, missingIDs, curSeq, err := s.store.Reconcile(roomID, authToken, in.Manifest, s.store.maxItemsPerRoom)
+			if err == nil {
+				respBytes, _ := json.Marshal(wsOutboundMessage{
+					Type:       "reconcile",
+					Seq:        curSeq,
+					Peers:      s.hub.PeerCount(roomID),
+					Items:      toClient,
+					MissingIDs: missingIDs,
+					Ts:         time.Now().UnixMilli(),
+				})
+				select {
+				case client.sendCh <- respBytes:
+				default:
+				}
+			}
+		case "announce":
+			sanitized := sanitizePrivateLanEndpoints(in.LanEndpoints)
+			if s.hub.SetLanEndpoints(client, sanitized) {
+				s.broadcastPresence(roomID)
+			}
 		case "push":
+			createdAt := in.CreatedAt
+			if createdAt <= 0 {
+				createdAt = time.Now().UnixMilli()
+			}
 			env := SyncEnvelope{
 				ID:               in.ID,
 				OriginDeviceID:   firstNonEmpty(in.OriginDeviceID, client.deviceID),
@@ -458,7 +643,7 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				BlobID:           in.BlobID,
 				BlobSize:         in.BlobSize,
 				ContentType:      in.ContentType,
-				CreatedAt:        time.Now().UnixMilli(),
+				CreatedAt:        createdAt,
 			}
 			if in.Item != nil {
 				env = *in.Item
@@ -475,11 +660,11 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if env.ID == "" {
 				env.ID = randomUUID()
 			}
-			saved, err := s.store.AppendEnvelope(roomID, authToken, env)
+			saved, changed, err := s.store.AppendEnvelope(roomID, authToken, env)
 			if err != nil {
 				continue
 			}
-			// 立即给发送方 ACK，同时毫秒级广播给同房间其余所有在线设备。
+			// 立即给发送方 ACK，仅当状态真实变化时才广播给同房间其余在线设备（防止过期/重放触发广播风暴）。
 			ackBytes, _ := json.Marshal(wsOutboundMessage{
 				Type: "ack",
 				Seq:  saved.Seq,
@@ -489,24 +674,40 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			case client.sendCh <- ackBytes:
 			default:
 			}
-			eventBytes, _ := json.Marshal(wsOutboundMessage{
-				Type:  "event",
-				Seq:   saved.Seq,
-				Peers: s.hub.PeerCount(roomID),
-				Item:  &saved,
-			})
-			s.hub.Broadcast(roomID, client, eventBytes)
+			if changed {
+				eventBytes, _ := json.Marshal(wsOutboundMessage{
+					Type:  "event",
+					Seq:   saved.Seq,
+					Peers: s.hub.PeerCount(roomID),
+					Item:  &saved,
+				})
+				s.hub.Broadcast(roomID, client, eventBytes)
+			}
 		}
 	}
 }
 
-func (s *SyncServer) broadcastPresence(roomID string, peers int) {
-	msg, _ := json.Marshal(wsOutboundMessage{
-		Type:  "presence",
-		Peers: peers,
-		Ts:    time.Now().UnixMilli(),
-	})
-	s.hub.Broadcast(roomID, nil, msg)
+func (s *SyncServer) broadcastPresence(roomID string) {
+	nowMs := time.Now().UnixMilli()
+	peers, targets := s.hub.PresenceSnapshot(roomID)
+	for _, entry := range targets {
+		infos := entry.peerInfos
+		if infos == nil {
+			infos = []PeerLanInfo{}
+		}
+		msg, _ := json.Marshal(wsOutboundMessage{
+			Type:             "presence",
+			Peers:            peers,
+			PeerLanEndpoints: &infos,
+			Ts:               nowMs,
+		})
+		select {
+		case <-entry.client.stopCh:
+		case entry.client.sendCh <- msg:
+		default:
+			_ = entry.client.conn.Close()
+		}
+	}
 }
 
 func (s *SyncServer) handleItems(w http.ResponseWriter, r *http.Request) {
@@ -538,12 +739,14 @@ func (s *SyncServer) handleItems(w http.ResponseWriter, r *http.Request) {
 		if env.ID == "" {
 			env.ID = randomUUID()
 		}
-		saved, err := s.store.AppendEnvelope(roomID, authToken, env)
+		saved, changed, err := s.store.AppendEnvelope(roomID, authToken, env)
 		if err != nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		s.broadcastEvent(roomID, saved)
+		if changed {
+			s.broadcastEvent(roomID, saved)
+		}
 		writeJSON(w, http.StatusOK, saved)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -565,7 +768,7 @@ func (s *SyncServer) handleItemDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
 	}
-	saved, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
+	saved, changed, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
 		ID:               itemID,
 		OriginDeviceID:   r.Header.Get("X-Device-Id"),
 		OriginDeviceName: r.Header.Get("X-Device-Name"),
@@ -577,7 +780,9 @@ func (s *SyncServer) handleItemDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	s.broadcastEvent(roomID, saved)
+	if changed {
+		s.broadcastEvent(roomID, saved)
+	}
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -635,6 +840,10 @@ func (s *SyncServer) handleShortcutProfile(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *SyncServer) serveEmbeddedWebAsset(webRoot fs.FS, w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	rel := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if rel == "" || rel == "pair" {
 		rel = "pair.html"
@@ -655,11 +864,16 @@ func (s *SyncServer) serveEmbeddedWebAsset(webRoot fs.FS, w http.ResponseWriter,
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case ".shortcut":
 		w.Header().Set("Content-Type", "application/x-apple-shortcut")
-		w.Header().Set("Content-Disposition", `inline; filename="`+path.Base(rel)+`"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+path.Base(rel)+`"`)
+		w.Header().Set("Cache-Control", "no-store")
 	default:
 		w.Header().Set("Content-Type", "application/octet-stream")
 	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	_, _ = w.Write(data)
 }
 
@@ -884,7 +1098,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 			"blobId":        blobID,
 			"createdAtMs":   time.Now().UnixMilli(),
 		})
-		saved, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
+		saved, changed, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
 			ID:               randomUUID(),
 			OriginDeviceID:   "shortcut-" + item.Platform,
 			OriginDeviceName: item.DeviceName,
@@ -900,7 +1114,9 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 			return SyncEnvelope{}, err
 		}
 		s.recordShortcutLastPushed(roomID, item.Fingerprint, saved)
-		s.broadcastEvent(roomID, saved)
+		if changed {
+			s.broadcastEvent(roomID, saved)
+		}
 		return saved, nil
 	}
 
@@ -912,7 +1128,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 		"sourceAppName": item.DeviceName,
 		"createdAtMs":   time.Now().UnixMilli(),
 	})
-	saved, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
+	saved, changed, err := s.store.AppendEnvelope(roomID, authToken, SyncEnvelope{
 		ID:               randomUUID(),
 		OriginDeviceID:   "shortcut-" + item.Platform,
 		OriginDeviceName: item.DeviceName,
@@ -925,7 +1141,9 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 		return SyncEnvelope{}, err
 	}
 	s.recordShortcutLastPushed(roomID, item.Fingerprint, saved)
-	s.broadcastEvent(roomID, saved)
+	if changed {
+		s.broadcastEvent(roomID, saved)
+	}
 	return saved, nil
 }
 
@@ -1116,24 +1334,18 @@ func (s *SyncServer) handleShortcutLatest(w http.ResponseWriter, r *http.Request
 			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-		if ct == "" {
-			if sniffed := sniffImageContentType(data); sniffed != "" {
-				ct = sniffed
-			} else {
-				ct = "text/plain; charset=utf-8"
-			}
-		}
+		ct := sanitizeShortcutLatestContentType(r.Header.Get("Content-Type"), data)
 		s.setShortcutLatestSnapshot(roomID, ct, data)
 		w.WriteHeader(http.StatusNoContent)
 		return
 
 	case http.MethodGet:
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		s.shortcutMu.RLock()
 		snap, ok := s.shortcutLatest[roomID]
 		s.shortcutMu.RUnlock()
 		if ok && len(snap.Data) > 0 {
-			w.Header().Set("Content-Type", snap.ContentType)
+			w.Header().Set("Content-Type", sanitizeShortcutLatestContentType(snap.ContentType, snap.Data))
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(snap.Data)
@@ -1161,6 +1373,21 @@ func (s *SyncServer) handleShortcutLatest(w http.ResponseWriter, r *http.Request
 
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func sanitizeShortcutLatestContentType(raw string, data []byte) string {
+	base := strings.ToLower(strings.TrimSpace(strings.SplitN(raw, ";", 2)[0]))
+	switch base {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return base
+	case "text/plain":
+		return "text/plain; charset=utf-8"
+	default:
+		if sniffed := sniffImageContentType(data); sniffed != "" {
+			return sniffed
+		}
+		return "text/plain; charset=utf-8"
 	}
 }
 

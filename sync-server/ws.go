@@ -178,7 +178,7 @@ func (c *wsConn) readFrame() (bool, byte, []byte, error) {
 		length = binary.BigEndian.Uint64(ext[:])
 	}
 
-	if int64(length) > c.maxPayload {
+	if length&(1<<63) != 0 || length > uint64(c.maxPayload) {
 		return false, 0, nil, errWSFrameTooLarge
 	}
 

@@ -231,8 +231,17 @@ func TestHealthAndPWAStaticRoutes(t *testing.T) {
 	if scResp.StatusCode != http.StatusOK || len(scBytes) < 4 || string(scBytes[:4]) != "AEA1" {
 		t.Fatalf("预签名快捷指令文件异常: status=%d len=%d", scResp.StatusCode, len(scBytes))
 	}
-	if !strings.Contains(scResp.Header.Get("Content-Disposition"), "anShot-Sync.shortcut") {
+	if !strings.Contains(scResp.Header.Get("Content-Disposition"), "attachment;") ||
+		!strings.Contains(scResp.Header.Get("Content-Disposition"), "anShot-Sync.shortcut") {
 		t.Fatalf("快捷指令响应缺少 attachment 头: %q", scResp.Header.Get("Content-Disposition"))
+	}
+	headResp, err := http.Head(ts.URL + "/shortcuts/anShot-Sync.shortcut")
+	if err != nil {
+		t.Fatalf("HEAD /shortcuts/anShot-Sync.shortcut 失败: %v", err)
+	}
+	defer headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.ContentLength <= 0 {
+		t.Fatalf("HEAD 响应异常: status=%d len=%d", headResp.StatusCode, headResp.ContentLength)
 	}
 
 	// 验证 /healthz 挑战-响应发现证明（不泄露给未创建房间，对已建房返回精确 HMAC-SHA256）
@@ -672,5 +681,127 @@ func TestShortcutPushUUIDAndDuplicateSuppression(t *testing.T) {
 	}
 	if len(items) != 1 {
 		t.Fatalf("房间内应只有 1 条去重后的记录，实际 %d 条", len(items))
+	}
+}
+
+func TestWebSocketManifestReconcileAndPeerLanAnnounce(t *testing.T) {
+	ts, _, _ := newTestServer(t, 100, 1024*1024, "")
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	room := "room_reconcile_demo_001"
+	token := "token_reconcile_demo_0123456789abcdef"
+
+	mac := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&deviceId=mac-1&deviceName=Mac&platform=macos")
+	defer mac.Close()
+	_ = mac.ReadUntilType(t, "hello", 2*time.Second)
+	// 先消费掉 mac 上线触发的初始 presence，消除与 phone 建连的竞态
+	_ = mac.ReadUntilType(t, "presence", 2*time.Second)
+
+	phone := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&deviceId=and-1&deviceName=Pixel&platform=android")
+	defer phone.Close()
+	_ = phone.ReadUntilType(t, "hello", 2*time.Second)
+	_ = phone.ReadUntilType(t, "presence", 2*time.Second)
+
+	// 1) Mac 通过 announce 上报局域网直传端点（同时混入非法公网/回环/带路径/https 地址，服务端必须严格过滤只保留私网 http IPv4）
+	mac.WriteJSON(t, map[string]any{
+		"type": "announce",
+		"lanEndpoints": []string{
+			"http://192.168.31.20:8787/",
+			"http://127.0.0.1:8787",
+			"https://evil.example.com:8787",
+			"http://192.168.31.21:8787/evil?q=1",
+			"http://169.254.169.254:80",
+			"http://100.64.0.1:8787",
+		},
+	})
+	pres := phone.ReadUntilType(t, "presence", 2*time.Second)
+	if pres.PeerLanEndpoints == nil || len(*pres.PeerLanEndpoints) != 1 || (*pres.PeerLanEndpoints)[0].DeviceID != "mac-1" {
+		t.Fatalf("手机应收到 Mac 的局域网直传端点，实际: %+v", pres.PeerLanEndpoints)
+	}
+	if len((*pres.PeerLanEndpoints)[0].Endpoints) != 1 || (*pres.PeerLanEndpoints)[0].Endpoints[0] != "http://192.168.31.20:8787" {
+		t.Fatalf("服务端应过滤公网/回环/带路径地址只保留私网 LAN URL，实际: %+v", (*pres.PeerLanEndpoints)[0].Endpoints)
+	}
+
+	// 2) 服务端写入 2 条记录（大写 UUID 与删除墓碑），验证 manifest 大小写无关对账、墓碑粘性与忽略客户端孤儿墓碑
+	now := time.Now().UnixMilli()
+	mac.WriteJSON(t, map[string]any{
+		"type": "push",
+		"item": map[string]any{
+			"id":        "550E8400-E29B-41D4-A716-446655440000",
+			"op":        "upsert",
+			"encrypted": true,
+			"payload":   "c2VydmVyLW9ubHk=",
+			"createdAt": now,
+		},
+	})
+	_ = mac.ReadUntilType(t, "ack", 2*time.Second)
+	_ = phone.ReadUntilType(t, "event", 2*time.Second)
+
+	mac.WriteJSON(t, map[string]any{
+		"type": "push",
+		"item": map[string]any{
+			"id":        "item-server-only",
+			"op":        "upsert",
+			"encrypted": true,
+			"payload":   "c2VydmVyLW9ubHk=",
+			"createdAt": now,
+		},
+	})
+	_ = mac.ReadUntilType(t, "ack", 2*time.Second)
+	_ = phone.ReadUntilType(t, "event", 2*time.Second)
+
+	mac.WriteJSON(t, map[string]any{
+		"type": "push",
+		"item": map[string]any{
+			"id":        "item-deleted",
+			"op":        "delete",
+			"encrypted": false,
+			"createdAt": now + 100,
+		},
+	})
+	_ = mac.ReadUntilType(t, "ack", 2*time.Second)
+	_ = phone.ReadUntilType(t, "event", 2*time.Second)
+
+	// 即使客户端以更大时间戳尝试 upsert 复活已删除墓碑，服务端必须拒绝且不广播
+	mac.WriteJSON(t, map[string]any{
+		"type": "push",
+		"item": map[string]any{
+			"id":        "item-deleted",
+			"op":        "upsert",
+			"encrypted": true,
+			"payload":   "em9tYmll",
+			"createdAt": now + 9999,
+		},
+	})
+	ackZombie := mac.ReadUntilType(t, "ack", 2*time.Second)
+	if ackZombie.Item == nil || ackZombie.Item.Op != "delete" {
+		t.Fatalf("已删除墓碑不得被更大时间戳 upsert 复活，实际: %+v", ackZombie.Item)
+	}
+
+	// 模拟手机在断网期间产生了 item-offline-lan、有孤儿删除墓碑 client-orphan-del、小写匹配已知 UUID、仍持有未删的 item-deleted 且缺少 item-server-only
+	phone.WriteJSON(t, map[string]any{
+		"type": "manifest",
+		"manifest": []map[string]any{
+			{"id": "550e8400-e29b-41d4-a716-446655440000", "updatedAt": now, "op": "upsert"},
+			{"id": "item-deleted", "updatedAt": now + 5000, "op": "upsert"},
+			{"id": "item-offline-lan", "updatedAt": now + 200, "op": "upsert"},
+			{"id": "client-orphan-del", "updatedAt": now + 300, "op": "delete"},
+		},
+	})
+	rec := phone.ReadUntilType(t, "reconcile", 2*time.Second)
+	if len(rec.Items) != 2 {
+		t.Fatalf("reconcile.items 应仅补发 item-server-only 与 item-deleted 墓碑（跳过大小写匹配已知 UUID），实际 %+v", rec.Items)
+	}
+	if len(rec.MissingIDs) != 1 || rec.MissingIDs[0] != "item-offline-lan" {
+		t.Fatalf("reconcile.missingIds 应仅要求补推 item-offline-lan（跳过孤儿 delete 与已删墓碑），实际 %+v", rec.MissingIDs)
+	}
+
+	// 3) Mac 清空 announce 后，服务端必须显式下发非 nil 的空数组 peerLanEndpoints:[] 以通知客户端清理缓存
+	mac.WriteJSON(t, map[string]any{
+		"type":         "announce",
+		"lanEndpoints": []string{},
+	})
+	clearedPres := phone.ReadUntilType(t, "presence", 2*time.Second)
+	if clearedPres.PeerLanEndpoints == nil || len(*clearedPres.PeerLanEndpoints) != 0 {
+		t.Fatalf("清空局域网端点后服务端应显式下发空数组 [] 而非省略字段，实际: %+v", clearedPres.PeerLanEndpoints)
 	}
 }

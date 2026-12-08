@@ -367,29 +367,35 @@
           <h2 class="card-title">连接 iPhone</h2>
           <p class="desc">只需添加 1 个快捷指令，自动判断方向：其他设备刚复制或截图就拉到本机，本机刚复制就自动发出；相册点「共享」也能直传。</p>
 
-          <!-- 局域网直连：页面打开时已在后台预热好签名，点击直跳 iPhone 快捷指令 App 添加，无需手动下载打开 -->
-          <div id="iosDynamicBlock" class="hidden">
-            <a id="installDynamicShortcutBtn" class="btn btn-primary" href="#">
-              正在准备快捷指令…
-            </a>
-            <p id="dynamicShortcutHint" class="hint">点击后直接跳转「快捷指令」App，点「添加快捷指令」即可使用。</p>
-            <div style="text-align:center;margin-top:6px">
-              <a id="dynamicFallbackLink" class="link-btn hidden" href="#">无法跳转？下载文件导入</a>
+          <div id="iosInAppBanner" class="quick-web-banner hidden" style="background:var(--amber-soft);border-color:rgba(217,119,6,0.28);margin-bottom:12px">
+            <div>
+              <strong style="color:var(--amber)">检测到应用内浏览器</strong>
+              <span>请点右上角菜单选择「在 Safari 中打开」，再下载导入快捷指令</span>
             </div>
           </div>
 
-          <!-- 自部署服务器：复制一次配置 + 直跳快捷指令导入 -->
+          <!-- 局域网预填版（仅当 Mac 内存/磁盘已预热完成时 0ms 直接展示，彻底告别长时间等待） -->
+          <div id="iosDynamicBlock" class="hidden">
+            <a id="installDynamicShortcutBtn" class="btn btn-primary" href="#" download="anShot-Sync.shortcut">
+              下载免填版快捷指令
+            </a>
+            <p id="dynamicShortcutHint" class="hint">已自动写入配对参数。在 Safari 点「下载」后，轻点地址栏下载图标里的 <strong>anShot-Sync.shortcut</strong> 即可直接添加到「快捷指令」。</p>
+            <div style="text-align:center;margin-top:6px">
+              <button id="switchToStaticShortcutBtn" class="link-btn" type="button">改用通用预签名版（手动粘贴配置）</button>
+            </div>
+          </div>
+
+          <!-- 极速 0ms 通用预签名版：复制一次配置 + Safari 下载直接导入（100% 兼容 iOS 15–18+，规避 shortcuts:// 远程导入失败） -->
           <div id="iosStaticBlock" class="step-list">
             <div class="step-item">
-              <div class="step-label">① 复制配对配置</div>
-              <button id="copyShortcutConfigBtn" class="btn btn-primary" type="button">复制配对配置</button>
+              <div class="step-label">① 复制配对配置（仅首次安装时粘贴 1 次）</div>
+              <button id="copyShortcutConfigBtn" class="btn btn-primary" type="button">一键复制配对配置</button>
             </div>
             <div class="step-item">
-              <div class="step-label">② 添加快捷指令（首次添加时粘贴上方配置）</div>
-              <a id="installStaticShortcutBtn" class="btn btn-secondary" href="./shortcuts/anShot-Sync.shortcut">添加到「快捷指令」</a>
-              <div style="text-align:center;margin-top:4px">
-                <a class="link-btn" href="./shortcuts/anShot-Sync.shortcut">无法跳转？下载文件导入</a>
-              </div>
+              <div class="step-label">② 下载并添加到「快捷指令」</div>
+              <a id="installStaticShortcutBtn" class="btn btn-secondary" href="./shortcuts/anShot-Sync.shortcut" download="anShot-Sync.shortcut">下载快捷指令（anShot-Sync.shortcut）</a>
+              <p class="hint">在 Safari 点「下载」→ 轻点地址栏下载图标打开文件 → 点「设置快捷指令」并粘贴第 ① 步配置即可完成。</p>
+              <p id="staticPrewarmHint" class="hint hidden"></p>
             </div>
           </div>
         </div>
@@ -474,15 +480,6 @@
     </div>
   </div>
 
-  <!-- 局域网动态生成快捷指令用的隐藏表单（避免凭证进入浏览器 URL 历史） -->
-  <form id="shortcutPostForm" method="POST" action="/api/v1/shortcuts/download" class="hidden">
-    <input type="hidden" name="kind" value="sync" />
-    <input type="hidden" name="url" id="scUrl" />
-    <input type="hidden" name="room" id="scRoom" />
-    <input type="hidden" name="token" id="scToken" />
-    <input type="hidden" name="key" id="scKey" />
-  </form>
-
   <!-- 全屏图片预览弹层 -->
   <div id="imgPreviewModal" class="modal-backdrop hidden">
     <div style="text-align:center">
@@ -504,6 +501,7 @@
       const ua = navigator.userAgent || '';
       const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
       const isAndroid = /Android/i.test(ua);
+      const isInAppWebView = /MicroMessenger|QQ\/|Weibo|AlipayClient|DingTalk|Lark|Feishu|FBAN|FBAV|Instagram|Line\//i.test(ua);
 
       const statusPill = document.getElementById('statusPill');
       const statusText = document.getElementById('statusText');
@@ -524,11 +522,13 @@
       const androidApkLink = document.getElementById('androidApkLink');
       const androidReleaseLink = document.getElementById('androidReleaseLink');
       const copySchemeBtn = document.getElementById('copySchemeBtn');
+      const iosInAppBanner = document.getElementById('iosInAppBanner');
       const iosDynamicBlock = document.getElementById('iosDynamicBlock');
       const iosStaticBlock = document.getElementById('iosStaticBlock');
       const installDynamicShortcutBtn = document.getElementById('installDynamicShortcutBtn');
-      const dynamicFallbackLink = document.getElementById('dynamicFallbackLink');
+      const switchToStaticShortcutBtn = document.getElementById('switchToStaticShortcutBtn');
       const installStaticShortcutBtn = document.getElementById('installStaticShortcutBtn');
+      const staticPrewarmHint = document.getElementById('staticPrewarmHint');
       const copyShortcutConfigBtn = document.getElementById('copyShortcutConfigBtn');
       const footerSwitch = document.getElementById('footerSwitch');
       const switchPlatformBtn = document.getElementById('switchPlatformBtn');
@@ -703,60 +703,199 @@
         lanFileTransfer: false,
         uploadChunkSize: 8 * 1024 * 1024,
         preparedFileURL: '',
-        preparedImportURL: '',
+        preparedAtMs: 0,
+        preferStaticShortcut: false,
+        userCopiedStaticConfig: false,
         preparePromise: null,
+        prepareAbortCtrl: null,
+        preparePollTimer: null,
+        preparePollCount: 0,
+        sessionEpoch: 0,
         androidApkUrl: 'https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk',
         androidReleasesUrl: 'https://github.com/zzhang-AL/anShot/releases',
         webDeviceId: 'web-' + Math.random().toString(36).slice(2, 10),
         webDeviceName: detectWebDeviceName(),
       };
 
+      const PREPARED_TICKET_TTL_MS = 8 * 60 * 1000;
+
+      function safeHttpUrl(raw, base) {
+        if (!raw || typeof raw !== 'string') return '';
+        try {
+          const parsed = base ? new URL(raw, base) : new URL(raw);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+          return parsed.href;
+        } catch (_) {
+          return '';
+        }
+      }
+
+      function parseIPv4Octets(host) {
+        const parts = host.split('.');
+        if (parts.length !== 4) return null;
+        const octets = [];
+        for (const p of parts) {
+          if (!/^\d{1,3}$/.test(p)) return null;
+          const n = Number(p);
+          if (n < 0 || n > 255) return null;
+          octets.push(n);
+        }
+        return octets;
+      }
+
+      function isPrivateOrLoopbackHost(urlStr) {
+        if (!urlStr) return false;
+        try {
+          const parsed = new URL(urlStr);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+          const host = (parsed.hostname || '').replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+          if (!host) return true;
+          if (host === 'localhost' || host === '::1' || host === '::' || host.endsWith('.local')) return true;
+          const v4 = parseIPv4Octets(host);
+          if (v4) {
+            const [a, b] = v4;
+            if (a === 0 || a === 10 || a === 127) return true;
+            if (a === 192 && b === 168) return true;
+            if (a === 172 && b >= 16 && b <= 31) return true;
+            if (a === 169 && b === 254) return true;
+            return false;
+          }
+          if (host.includes(':')) {
+            const firstHextet = host.split(':')[0] || '';
+            if (firstHextet === 'fe80') return true;
+            if (firstHextet.length === 4 && (firstHextet.startsWith('fc') || firstHextet.startsWith('fd'))) return true;
+          }
+          return false;
+        } catch (_) {
+          return true;
+        }
+      }
+
+      function isTailscaleHost(urlStr) {
+        if (!urlStr) return false;
+        try {
+          const host = (new URL(urlStr).hostname || '').toLowerCase();
+          if (host.endsWith('.ts.net')) return true;
+          const v4 = parseIPv4Octets(host);
+          if (v4 && v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127) return true;
+          return false;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function isPublicServerUrl(urlStr) {
+        if (!safeHttpUrl(urlStr)) return false;
+        return !isPrivateOrLoopbackHost(urlStr) && !isTailscaleHost(urlStr);
+      }
+
+      // 服务器为中心优先：无论新格式（u=服务器, f=局域网）还是旧格式（u=局域网, f=服务器），
+      // 只要存在公网自部署服务器就优先让快捷指令直连服务器（5G 与 Wi-Fi 全网可用）。
       function effectiveShortcutEndpoint() {
-        if (state.fallbackURL) {
+        if (isPublicServerUrl(state.serverURL)) {
+          return { url: state.serverURL, key: state.accessKey || '' };
+        }
+        if (isPublicServerUrl(state.fallbackURL)) {
           return { url: state.fallbackURL, key: state.fallbackAccessKey || '' };
         }
         return { url: state.serverURL, key: state.accessKey || '' };
       }
 
-      function buildShortcutsImportURL(fileURL) {
-        return 'shortcuts://import-shortcut?url=' + encodeURIComponent(fileURL) + '&name=' + encodeURIComponent('anShot 同步');
+      function hasFreshPreparedTicket() {
+        return Boolean(
+          state.preparedFileURL &&
+          state.preparedAtMs > 0 &&
+          (Date.now() - state.preparedAtMs) < PREPARED_TICKET_TTL_MS
+        );
       }
 
-      async function prepareDynamicShortcut() {
-        if (state.preparedImportURL) return state.preparedImportURL;
-        if (state.preparePromise) return state.preparePromise;
-        if (!state.roomID || !state.authToken) return '';
+      function applyShortcutInstallMode() {
+        const staticAbsURL = new URL('./shortcuts/anShot-Sync.shortcut', location.href).href;
+        installStaticShortcutBtn.href = staticAbsURL;
+        if (iosInAppBanner) {
+          iosInAppBanner.classList.toggle('hidden', !(isIOS && isInAppWebView));
+        }
 
-        installDynamicShortcutBtn.textContent = '正在准备快捷指令…';
+        if (hasFreshPreparedTicket() && !state.preferStaticShortcut && !state.userCopiedStaticConfig) {
+          installDynamicShortcutBtn.href = state.preparedFileURL;
+          installDynamicShortcutBtn.textContent = '下载免填版快捷指令';
+          iosDynamicBlock.classList.remove('hidden');
+          iosStaticBlock.classList.add('hidden');
+        } else {
+          iosDynamicBlock.classList.add('hidden');
+          iosStaticBlock.classList.remove('hidden');
+        }
+      }
+
+      async function probeDynamicShortcut(waitMs) {
+        if (hasFreshPreparedTicket()) return state.preparedFileURL;
+        if (state.preparePromise) return state.preparePromise;
+        if (!state.roomID || !state.authToken || !state.dynamicShortcuts) return '';
+
+        const epoch = state.sessionEpoch;
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        state.prepareAbortCtrl = ctrl;
+
         state.preparePromise = (async () => {
           try {
             const sc = effectiveShortcutEndpoint();
             const resp = await fetch('./api/v1/shortcuts/prepare', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              signal: ctrl ? ctrl.signal : undefined,
               body: JSON.stringify({
                 kind: 'sync',
                 url: sc.url,
                 room: state.roomID,
                 token: state.authToken,
                 key: sc.key,
+                waitMs: typeof waitMs === 'number' ? waitMs : 600,
               }),
             });
-            if (!resp.ok) throw new Error('prepare failed');
+            if (epoch !== state.sessionEpoch || !state.roomID || !state.authToken) return '';
+            if (!resp.ok) {
+              if (staticPrewarmHint) staticPrewarmHint.classList.add('hidden');
+              return '';
+            }
             const info = await resp.json();
-            if (info && info.path) {
-              const absURL = new URL(info.path, location.href).href;
+            if (epoch !== state.sessionEpoch || !state.roomID || !state.authToken) return '';
+            if (info && info.ready && info.path) {
+              const absURL = safeHttpUrl(info.path, location.href);
+              if (!absURL || new URL(absURL).origin !== location.origin) return '';
               state.preparedFileURL = absURL;
-              state.preparedImportURL = buildShortcutsImportURL(absURL);
-              installDynamicShortcutBtn.href = state.preparedImportURL;
-              installDynamicShortcutBtn.textContent = '添加到「快捷指令」';
-              dynamicFallbackLink.href = absURL;
-              dynamicFallbackLink.classList.remove('hidden');
-              return state.preparedImportURL;
+              state.preparedAtMs = Date.now();
+              if (state.preparePollTimer) {
+                clearTimeout(state.preparePollTimer);
+                state.preparePollTimer = null;
+              }
+              if (staticPrewarmHint) staticPrewarmHint.classList.add('hidden');
+              applyShortcutInstallMode();
+              return absURL;
+            }
+            if (info && info.pending && !state.preferStaticShortcut && !state.userCopiedStaticConfig && state.preparePollCount < 3) {
+              state.preparePollCount += 1;
+              if (staticPrewarmHint) {
+                staticPrewarmHint.textContent = '已为你直接展示 0 秒可用的通用预签名版（后台同步缓存免填版，无需等待）。';
+                staticPrewarmHint.classList.remove('hidden');
+              }
+              clearTimeout(state.preparePollTimer);
+              const delay = state.preparePollCount === 1 ? 5000 : 7000;
+              state.preparePollTimer = setTimeout(() => {
+                if (epoch === state.sessionEpoch && !hasFreshPreparedTicket() && !state.preferStaticShortcut && !state.userCopiedStaticConfig) {
+                  probeDynamicShortcut(0);
+                }
+              }, delay);
+            } else if (staticPrewarmHint) {
+              staticPrewarmHint.classList.add('hidden');
             }
           } catch (_) {
-            installDynamicShortcutBtn.textContent = '添加到「快捷指令」';
+            if (epoch === state.sessionEpoch && staticPrewarmHint) {
+              staticPrewarmHint.classList.add('hidden');
+            }
           } finally {
+            if (state.prepareAbortCtrl === ctrl) {
+              state.prepareAbortCtrl = null;
+            }
             state.preparePromise = null;
           }
           return '';
@@ -855,12 +994,27 @@
         workbench.blobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
         workbench.blobUrls.clear();
         workbench.fetchingBlobs.clear();
+        state.sessionEpoch += 1;
+        if (state.prepareAbortCtrl) {
+          try { state.prepareAbortCtrl.abort(); } catch (_) {}
+          state.prepareAbortCtrl = null;
+        }
         state.rawS = '';
         state.passphrase = '';
         state.roomID = '';
         state.authToken = '';
         state.derivedKeys = null;
         state.schemeURL = '';
+        state.preparedFileURL = '';
+        state.preparedAtMs = 0;
+        state.preferStaticShortcut = false;
+        state.userCopiedStaticConfig = false;
+        state.preparePollCount = 0;
+        if (state.preparePollTimer) {
+          clearTimeout(state.preparePollTimer);
+          state.preparePollTimer = null;
+        }
+        if (staticPrewarmHint) staticPrewarmHint.classList.add('hidden');
         activeMainMode = 'pair';
         render();
         showToast('已清除当前网页会话');
@@ -1052,7 +1206,9 @@
           const plainBytes = entry.encrypted
             ? await window.AnShotCrypto.decryptBytes(state.derivedKeys, rawBytes)
             : rawBytes;
-          const blob = new Blob([plainBytes], { type: entry.mime || 'image/png' });
+          const rawMime = String(entry.mime || '').split(';')[0].trim().toLowerCase();
+          const safeMime = SAFE_INLINE_IMAGE_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
+          const blob = new Blob([plainBytes], { type: safeMime });
           const objUrl = URL.createObjectURL(blob);
           storeBlobUrl(key, objUrl);
           renderFeed();
@@ -1540,10 +1696,17 @@
               state.authToken = derived.authToken;
             }
             state.schemeURL = 'anshot-sync://pair?s=' + encodeURIComponent(rawS);
-            // 解析完成后已持久化至 sessionStorage，从地址栏清除敏感 #s= / ?s= 片段，避免留在历史记录或截图中
+            // 解析完成后：普通浏览器立刻剥离地址栏 #s= / ?s=；
+            // 但 iOS 微信/QQ 等内置 WebView 必须保留 #s=，否则用户点击「在 Safari 中打开」后 Safari 收不到配对凭据。
             if ((location.hash || location.search) && window.history && window.history.replaceState) {
               try {
-                window.history.replaceState(null, '', location.pathname);
+                if (isInAppWebView) {
+                  if (location.search || !location.hash) {
+                    window.history.replaceState(null, '', location.pathname + '#s=' + encodeURIComponent(rawS));
+                  }
+                } else {
+                  window.history.replaceState(null, '', location.pathname);
+                }
               } catch (_) {}
             }
           } catch (e) {
@@ -1558,8 +1721,10 @@
             state.dynamicShortcuts = Boolean(prof.dynamicShortcuts);
             state.lanFileTransfer = Boolean(prof.lanFileTransfer);
             if (prof.chunkSize) state.uploadChunkSize = Number(prof.chunkSize) || state.uploadChunkSize;
-            if (prof.androidApkUrl) state.androidApkUrl = prof.androidApkUrl;
-            if (prof.androidReleasesUrl) state.androidReleasesUrl = prof.androidReleasesUrl;
+            const safeApk = safeHttpUrl(prof.androidApkUrl);
+            const safeRel = safeHttpUrl(prof.androidReleasesUrl);
+            if (safeApk) state.androidApkUrl = safeApk;
+            if (safeRel) state.androidReleasesUrl = safeRel;
           }
         } catch (_) {}
 
@@ -1599,16 +1764,10 @@
           quickWebBanner.classList.add('hidden');
         }
 
-        const staticAbsURL = new URL('./shortcuts/anShot-Sync.shortcut', location.href).href;
-        installStaticShortcutBtn.href = isIOS ? buildShortcutsImportURL(staticAbsURL) : staticAbsURL;
+        applyShortcutInstallMode();
 
-        if (state.dynamicShortcuts && state.roomID && state.authToken) {
-          iosDynamicBlock.classList.remove('hidden');
-          iosStaticBlock.classList.add('hidden');
-          prepareDynamicShortcut();
-        } else {
-          iosDynamicBlock.classList.add('hidden');
-          iosStaticBlock.classList.remove('hidden');
+        if (state.dynamicShortcuts && state.roomID && state.authToken && !state.preparedFileURL) {
+          probeDynamicShortcut(600);
         }
 
         applyMainModeView();
@@ -1627,6 +1786,8 @@
           showToast('请先扫描配对二维码');
           return;
         }
+        state.userCopiedStaticConfig = true;
+        if (staticPrewarmHint) staticPrewarmHint.classList.add('hidden');
         const sc = effectiveShortcutEndpoint();
         const cfg = JSON.stringify({
           url: sc.url,
@@ -1634,30 +1795,24 @@
           token: state.authToken,
           key: sc.key,
         });
-        copyText(cfg, '已复制配置，请点下方添加快捷指令');
+        copyText(cfg, '已复制配置，请点下方下载快捷指令');
       });
 
-      installDynamicShortcutBtn.addEventListener('click', async (ev) => {
-        if (!state.roomID || !state.authToken) {
+      if (switchToStaticShortcutBtn) {
+        switchToStaticShortcutBtn.addEventListener('click', () => {
+          state.preferStaticShortcut = true;
+          applyShortcutInstallMode();
+        });
+      }
+
+      installDynamicShortcutBtn.addEventListener('click', (ev) => {
+        if (!hasFreshPreparedTicket()) {
           ev.preventDefault();
-          showToast('缺少配对信息，请重新扫码');
-          return;
-        }
-        if (state.preparedImportURL) {
-          return;
-        }
-        ev.preventDefault();
-        showToast('正在准备快捷指令…');
-        const importURL = await prepareDynamicShortcut();
-        if (importURL) {
-          location.href = importURL;
-        } else {
-          const sc = effectiveShortcutEndpoint();
-          document.getElementById('scUrl').value = sc.url;
-          document.getElementById('scRoom').value = state.roomID;
-          document.getElementById('scToken').value = state.authToken;
-          document.getElementById('scKey').value = sc.key;
-          document.getElementById('shortcutPostForm').submit();
+          state.preparedFileURL = '';
+          state.preparedAtMs = 0;
+          state.preferStaticShortcut = true;
+          applyShortcutInstallMode();
+          showToast('免填版链接已过期，已切为通用预签名版（先复制配置再下载）');
         }
       });
 
