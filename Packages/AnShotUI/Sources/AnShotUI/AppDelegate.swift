@@ -320,6 +320,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onOpenSettings = { [weak self] in
             self?.openSettings(initialPage: .shelf)
         }
+        controller.onPlacementChanged = { _ in
+            NotificationCenter.default.post(name: Self.topDockShelfDidChangeNotification, object: nil)
+        }
+        controller.onThemeChanged = { _ in
+            NotificationCenter.default.post(name: Self.topDockShelfDidChangeNotification, object: nil)
+        }
         controller.onShareToLANTransfer = { [weak self] item in
             self?.shareShelfItemToLANTransfer(item)
         }
@@ -646,7 +652,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.syncTopDockShelfState(reloadStore: shouldReloadStore)
                 if shouldExpand, self.topDockShelfPreferences.isEnabled {
-                    self.ensureTopDockShelfController().toggleShelf()
+                    self.ensureTopDockShelfController().expandShelf()
                 }
             }
         }
@@ -1026,6 +1032,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             isTopDockShelfEnabled: topDockShelfPreferences.isEnabled,
             isTopDockShelfVisible: topDockShelfControllerStorage?.isShelfVisible ?? false,
             shelfItemCount: topDockShelfControllerStorage?.store.items.count ?? 0,
+            shelfPlacement: topDockShelfPreferences.placement,
             isSelectionTranslateFloatingEnabled: settings.selectionTranslateFloatingButton,
             captureShortcut: settings.optionalShortcut(for: .capture)?.displayName,
             windowCaptureShortcut: settings.optionalShortcut(for: .windowCapture)?.displayName,
@@ -1033,7 +1040,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             ocrShortcut: settings.optionalShortcut(for: .ocr)?.displayName,
             ocrTranslateShortcut: settings.optionalShortcut(for: .ocrAutoTranslate)?.displayName,
             selectionTranslateShortcut: settings.optionalShortcut(for: .selectionTranslate)?.displayName,
-            recordingShortcut: settings.optionalShortcut(for: .recording)?.displayName
+            recordingShortcut: settings.optionalShortcut(for: .recording)?.displayName,
+            toggleShelfShortcut: settings.optionalShortcut(for: .toggleShelf)?.displayName
         )
     }
 
@@ -1061,6 +1069,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             onToggleSelectionTranslateFloating: { [weak self] in self?.toggleSelectionTranslateFloatingButton() },
             onToggleTopDockShelf: { [weak self] in self?.toggleTopDockShelfFromMenu() },
             onSetTopDockShelfEnabled: { [weak self] enabled in self?.setTopDockShelfEnabledFromMenu(enabled) },
+            onSelectTopDockShelfPlacement: { [weak self] placement in self?.selectTopDockShelfPlacement(placement) },
             onOpenShelfSettings: { [weak self] in self?.openSettings(initialPage: .shelf) },
             onOpenImageStudio: { [weak self] in self?.openImageStudio() },
             onStartDemoWhiteboard: { [weak self] in self?.startDemoWhiteboardFlow() },
@@ -1129,7 +1138,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             String(describing: permission),
             "\(clickThroughCount):\(pinCount):\(historyStore.entries.count)",
             "\(recActive):\(recState):\(recElapsed):\(exportPct)",
-            "\(topDockShelfPreferences.isEnabled):\(settings.selectionTranslateFloatingButton):\(hasAccessibility)",
+            "\(topDockShelfPreferences.isEnabled):\(topDockShelfPreferences.placement.rawValue):\(settings.selectionTranslateFloatingButton):\(hasAccessibility)",
             "\(scrollProblems)",
             shortcutSummary,
             errorSummary,
@@ -1182,11 +1191,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ""
         )
         shelfRoot.target = self
-        shelfRoot.image = menuSymbol("menubar.dock.rectangle")
+        shelfRoot.image = menuSymbol(topDockShelfPreferences.placement.symbolName)
         let shelfSub = NSMenu()
         let shelfOpenTitle = topDockShelfPreferences.isEnabled ? "展开 / 收起暂存坞" : "开启并展开暂存坞"
-        shelfSub.addItem(makeAction(shelfOpenTitle, #selector(toggleTopDockShelfFromMenu), symbol: "menubar.dock.rectangle"))
-        let shelfToggleTitle = topDockShelfPreferences.isEnabled ? "停用顶边暂存坞" : "启用顶边暂存坞"
+        shelfSub.addItem(makeAction(
+            shelfOpenTitle,
+            #selector(toggleTopDockShelfFromMenu),
+            symbol: topDockShelfPreferences.placement.symbolName,
+            shortcutAction: .toggleShelf
+        ))
+        let placementMenuRoot = NSMenuItem(
+            title: "显示位置（\(topDockShelfPreferences.placement.displayName)）",
+            action: nil,
+            keyEquivalent: ""
+        )
+        placementMenuRoot.image = menuSymbol(topDockShelfPreferences.placement.symbolName)
+        let placementSub = NSMenu()
+        for option in TopDockShelfPlacement.allCases {
+            let item = makeAction(
+                option.displayName,
+                #selector(selectTopDockShelfPlacementFromMenu(_:)),
+                symbol: option.symbolName
+            )
+            item.representedObject = option.rawValue
+            item.state = (option == topDockShelfPreferences.placement) ? .on : .off
+            placementSub.addItem(item)
+        }
+        placementMenuRoot.submenu = placementSub
+        shelfSub.addItem(placementMenuRoot)
+        let shelfToggleTitle = topDockShelfPreferences.isEnabled ? "停用灵动暂存坞" : "启用灵动暂存坞"
         shelfSub.addItem(makeAction(
             shelfToggleTitle,
             #selector(toggleTopDockShelfEnabledFromMenu),
@@ -1473,6 +1506,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             .ocr,
             .ocrAutoTranslate,
             .selectionTranslate,
+            .toggleShelf,
         ] {
             if let error = intentHotKeyErrors[action] {
                 items.append(makeStatus("\(action.displayName)快捷键不可用：\(error)"))
@@ -1601,6 +1635,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         installIntentHotKey(.ocr, role: .ocr)
         installIntentHotKey(.ocrAutoTranslate, role: .ocrAutoTranslate)
         installIntentHotKey(.selectionTranslate, role: .selectionTranslate)
+        installIntentHotKey(.toggleShelf, role: .toggleShelf)
     }
 
     /// 安装一个「直达动作」热键（若该动作已解绑则静默跳过注册）。
@@ -1657,6 +1692,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.overlayController.present(intent: .ocrAutoTranslate)
             case .selectionTranslate:
                 self.selectionTranslationController.triggerSelectionTranslate()
+            case .toggleShelf:
+                self.toggleTopDockShelfFromMenu()
             case .capture, .pinToggle:
                 break
             }
@@ -2259,13 +2296,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.post(name: Self.topDockShelfDidChangeNotification, object: nil)
     }
 
-    /// 菜单入口：开启或切换顶边灵动暂存坞（随后会立即展开面板，无需再弹冗余气泡）。
+    /// 菜单 / 快捷键入口：开启或切换灵动暂存坞（若未启用将自动开启并立即展开）。
     @objc private func toggleTopDockShelfFromMenu() {
         if !topDockShelfPreferences.isEnabled {
             topDockShelfPreferences.isEnabled = true
             syncTopDockShelfState()
+            NotificationCenter.default.post(name: Self.topDockShelfDidChangeNotification, object: nil)
         }
         ensureTopDockShelfController().toggleShelf()
+    }
+
+    private func selectTopDockShelfPlacement(_ placement: TopDockShelfPlacement) {
+        if let controller = topDockShelfControllerStorage {
+            controller.selectPlacement(placement)
+        } else {
+            topDockShelfPreferences.placement = placement
+            NotificationCenter.default.post(name: Self.topDockShelfDidChangeNotification, object: nil)
+        }
+    }
+
+    @objc private func selectTopDockShelfPlacementFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let placement = TopDockShelfPlacement(rawValue: raw)
+        else { return }
+        selectTopDockShelfPlacement(placement)
     }
 
     @objc private func toggleTopDockShelfEnabledFromMenu() {
@@ -3211,7 +3265,7 @@ extension AppDelegate: ShortcutHosting {
             return applyCaptureShortcut(shortcut)
         case .pinToggle:
             return applyPinToggleShortcut(shortcut)
-        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate:
+        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate, .toggleShelf:
             if let conflict = internalConflictMessage(for: shortcut, excluding: action) {
                 return conflict
             }
@@ -3254,7 +3308,7 @@ extension AppDelegate: ShortcutHosting {
             return suspendCaptureShortcut()
         case .pinToggle:
             return suspendPinToggleShortcut()
-        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate:
+        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate, .toggleShelf:
             guard suspendedIntentShortcuts[action] == nil else { return true }
             guard let hotKey = intentHotKeys[action] else {
                 logger.notice(
@@ -3276,7 +3330,7 @@ extension AppDelegate: ShortcutHosting {
             return resumeCaptureShortcut()
         case .pinToggle:
             return resumePinToggleShortcut()
-        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate:
+        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate, .toggleShelf:
             guard let shortcut = suspendedIntentShortcuts[action] else { return nil }
             suspendedIntentShortcuts[action] = nil
             if let reason = applyGlobalShortcut(shortcut, for: action) {
@@ -3303,7 +3357,7 @@ extension AppDelegate: ShortcutHosting {
             pinToggleHotKey = nil
             pinToggleHotKeyError = nil
             suspendedPinToggleShortcut = nil
-        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate:
+        case .windowCapture, .recording, .longScreenshot, .ocr, .ocrAutoTranslate, .selectionTranslate, .toggleShelf:
             intentHotKeys[action]?.invalidate()
             intentHotKeys[action] = nil
             intentHotKeyErrors[action] = nil
@@ -3320,6 +3374,7 @@ extension AppDelegate: ShortcutHosting {
         case .ocr: return .ocr
         case .ocrAutoTranslate: return .ocrAutoTranslate
         case .selectionTranslate: return .selectionTranslate
+        case .toggleShelf: return .toggleShelf
         case .capture: return .capture
         case .pinToggle: return .pinToggle
         }

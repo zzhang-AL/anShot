@@ -1999,4 +1999,495 @@ struct TopDockShelfAndClipboardTests {
 
         #expect(card.cardRasterizeCountForTesting == 1, "悬停与按压动画期间整卡 CPU 光栅次数必须维持 1 次（增量 0）")
     }
+
+    // MARK: - 多停靠形态（底部托盘 / 居中浮窗 / 左右侧边抽屉）与全局快捷键
+
+    @Test("暂存坞五种停靠形态持久化往返与语义属性完整")
+    func placementPreferencePersistenceAndAllModes() throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = TopDockShelfPreferences(userDefaults: defaults)
+        #expect(prefs.placement == .topNotch, "默认必须保持顶部刘海兼容既有用户")
+        #expect(TopDockShelfPlacement.allCases.count == 5)
+
+        for option in TopDockShelfPlacement.allCases {
+            prefs.placement = option
+            let reloaded = TopDockShelfPreferences(userDefaults: defaults)
+            #expect(reloaded.placement == option)
+            #expect(!option.displayName.isEmpty)
+            #expect(!option.symbolName.isEmpty)
+        }
+
+        #expect(TopDockShelfPlacement.leftEdge.isVerticalLayout)
+        #expect(TopDockShelfPlacement.rightEdge.isVerticalLayout)
+        #expect(!TopDockShelfPlacement.topNotch.isVerticalLayout)
+        #expect(!TopDockShelfPlacement.bottomDock.isVerticalLayout)
+        #expect(!TopDockShelfPlacement.floatingCenter.isVerticalLayout)
+        #expect(TopDockShelfPlacement.topNotch.supportsEdgeHover, "仅顶部刘海支持鼠标边缘悬停")
+        #expect(!TopDockShelfPlacement.bottomDock.supportsEdgeHover)
+        #expect(!TopDockShelfPlacement.floatingCenter.supportsEdgeHover)
+        #expect(!TopDockShelfPlacement.leftEdge.supportsEdgeHover)
+        #expect(!TopDockShelfPlacement.rightEdge.supportsEdgeHover)
+    }
+
+    @Test("五种停靠形态的面板几何、Dock 避让、侧边贴壁与轮廓形变精准")
+    func multiPlacementGeometryAndTriggerFrames() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, _, _) = makeController(root: root, defaults: defaults, isEnabled: true)
+        defer { controller.discard() }
+
+        // 模拟一台 1440×900 带 36pt 刘海 + 60pt 常驻底部系统 Dock 的 MacBook
+        let screenFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = CGRect(x: 0, y: 60, width: 1440, height: 804)
+        let notchRect = CGRect(x: 622, y: 864, width: 196, height: 36)
+        let geometry = TopDockNotchGeometry(
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame,
+            hasNotch: true,
+            notchRect: notchRect
+        )
+
+        // 1. 底部悬浮托盘：壳体底沿严格在系统 Dock 上方，且不创建底边鼠标触发条（仅快捷键/菜单栏呼出）
+        let bottomFrame = TopDockShelfController.panelFrame(for: geometry, placement: .bottomDock)
+        let bottomShadow = ShelfShadowInsets.forPlacement(.bottomDock)
+        #expect(bottomFrame.minY + bottomShadow.bottom >= visibleFrame.minY + 8, "底部悬浮托盘可见壳体必须避开系统常驻 Dock")
+        #expect(controller.triggerFrame(for: .bottomDock, geometry: geometry) == .zero, "非刘海位置不得占用鼠标边缘热区")
+
+        // 2. 居中独立浮窗：水平居中且无边缘触发条
+        let centerFrame = TopDockShelfController.panelFrame(for: geometry, placement: .floatingCenter)
+        #expect(abs(centerFrame.midX - visibleFrame.midX) <= 1.0)
+        #expect(controller.triggerFrame(for: .floatingCenter, geometry: geometry) == .zero)
+
+        // 3. 左侧边 / 右侧边抽屉：严格贴壁且高度适配屏幕可见区，且同样不创建边缘鼠标触发条
+        let leftFrame = TopDockShelfController.panelFrame(for: geometry, placement: .leftEdge)
+        let rightFrame = TopDockShelfController.panelFrame(for: geometry, placement: .rightEdge)
+        #expect(leftFrame.minX == screenFrame.minX, "左侧抽屉必须零缝隙贴齐左物理壁")
+        #expect(rightFrame.maxX == screenFrame.maxX, "右侧抽屉必须零缝隙贴齐右物理壁")
+        #expect(leftFrame.height > leftFrame.width, "侧边抽屉必须为竖向比例")
+        #expect(controller.triggerFrame(for: .leftEdge, geometry: geometry) == .zero)
+        #expect(controller.triggerFrame(for: .rightEdge, geometry: geometry) == .zero)
+        #expect(controller.triggerFrame(for: .topNotch, geometry: geometry).width > 100)
+
+        // 4. 五种形态的 120Hz 形变轮廓在起止点均有效闭合
+        for placement in TopDockShelfPlacement.allCases {
+            let size = TopDockShelfController.panelWindowSize(for: geometry, placement: placement)
+            let start = TopDockNotchGeometry.morphedSilhouette(
+                for: placement,
+                stageSize: size,
+                notchSize: notchRect.size,
+                widthProgress: 0,
+                heightProgress: 0
+            )
+            let end = TopDockNotchGeometry.morphedSilhouette(
+                for: placement,
+                stageSize: size,
+                notchSize: notchRect.size,
+                widthProgress: 1,
+                heightProgress: 1
+            )
+            #expect(!start.path.boundingBoxOfPath.isEmpty)
+            #expect(!end.path.boundingBoxOfPath.isEmpty)
+            if placement == .leftEdge {
+                #expect(abs(end.rect.minX) < 0.01)
+            } else if placement == .rightEdge {
+                #expect(abs(end.rect.maxX - size.width) < 0.01)
+            }
+        }
+    }
+
+    @Test("居中浮窗 0 边缘触发条不因鼠标移动误收，展开态可无缝切换五种形态")
+    func floatingCenterHasZeroTriggerWindowAndLivePlacementSwitch() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, _, preferences) = makeController(
+            root: root,
+            defaults: defaults,
+            isEnabled: true,
+            autoHoverExpand: true
+        )
+        defer { controller.discard() }
+
+        var notifiedPlacements: [TopDockShelfPlacement] = []
+        controller.onPlacementChanged = { notifiedPlacements.append($0) }
+
+        preferences.placement = .floatingCenter
+        controller.syncWithPreferences()
+        #expect(controller.triggerWindowForTesting == nil, "居中浮窗即使开启自动悬停也绝不创建边缘触发条")
+
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+        #expect(controller.currentPlacementForTesting == .floatingCenter)
+
+        // 鼠标移到面板远端绝不误收居中浮窗
+        let hitRect = try #require(controller.visiblePanelHitRect())
+        controller.simulatePointerMoveForTesting(to: NSPoint(x: hitRect.minX - 200, y: hitRect.minY - 200))
+        #expect(controller.isShelfVisible, "居中浮窗不得因鼠标位于外部而自动收起")
+
+        // 展开态实时切换全部形态：非刘海形态始终 0 边缘触发条，仅切回顶部刘海才恢复刘海触发条
+        controller.selectPlacement(.bottomDock)
+        #expect(controller.isShelfVisible)
+        #expect(controller.currentPlacementForTesting == .bottomDock)
+        #expect(controller.triggerWindowForTesting == nil, "底部悬浮托盘不得创建鼠标边缘触发条")
+
+        controller.selectPlacement(.leftEdge)
+        #expect(controller.isShelfVisible)
+        #expect(controller.currentPlacementForTesting == .leftEdge)
+        #expect(controller.triggerWindowForTesting == nil, "左侧边抽屉不得创建鼠标边缘触发条")
+        let drawerFrame = try #require(controller.panelWindowForTesting?.frame)
+        #expect(drawerFrame.height > drawerFrame.width, "侧边抽屉展开态必须自动切为竖向尺寸")
+
+        controller.selectPlacement(.topNotch)
+        #expect(controller.isShelfVisible)
+        #expect(controller.triggerWindowForTesting != nil, "切回顶部刘海且开启自动悬停后应恢复刘海触发条")
+
+        controller.selectPlacement(.floatingCenter)
+        #expect(controller.isShelfVisible)
+        #expect(controller.triggerWindowForTesting == nil, "切回居中浮窗必须立即销毁刘海触发条")
+        #expect(notifiedPlacements == [.bottomDock, .leftEdge, .topNotch, .floatingCenter])
+
+        // 外部点击立即收起居中浮窗
+        let latestHit = try #require(controller.visiblePanelHitRect())
+        controller.simulateExternalClickForTesting(at: NSPoint(x: latestHit.minX - 100, y: latestHit.minY - 100))
+        #expect(!controller.isShelfVisible, "点击居中浮窗外部必须立即收起")
+    }
+
+    @Test("左右侧边抽屉支持双列竖向虚拟化排版与 120Hz 纵向滚动")
+    func sideDrawerVerticalGridVirtualizationAndVerticalScroll() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, store, preferences) = makeController(root: root, defaults: defaults, isEnabled: true)
+        defer { controller.discard() }
+
+        for idx in 0..<50 {
+            store.addText("侧边抽屉条目 \(idx)")
+        }
+
+        preferences.placement = .rightEdge
+        controller.syncWithPreferences()
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+
+        let shelfRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+        #expect(shelfRoot.liveCardViewCountForTesting > 0 && shelfRoot.liveCardViewCountForTesting <= 14)
+
+        // 独立验证容器双列排布与纵向虚拟化窗口推进
+        let container = ShelfCardsContainerView(frame: NSRect(x: 0, y: 0, width: 360, height: 1000))
+        container.layoutMode = .verticalGrid(columns: 2)
+        let items = (0..<40).map { ShelfClipboardItem(kind: .text, title: "卡片 \($0)", textContent: "内容 \($0)") }
+        container.setItems(items, theme: .liquidGlass, controller: nil) { _ in 0 }
+        container.frame = NSRect(x: 0, y: 0, width: 360, height: container.requiredHeight())
+
+        let card0 = container.frameForCard(at: 0)
+        let card1 = container.frameForCard(at: 1)
+        let card2 = container.frameForCard(at: 2)
+        #expect(abs(card0.minY - card1.minY) < 0.01, "双列同排卡片必须顶对齐")
+        #expect(card1.minX > card0.maxX, "第 2 列必须位于第 1 列右侧")
+        #expect(card2.minY > card0.maxY, "第 2 行必须位于第 1 行下方")
+
+        let scroll = ShelfHorizontalScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 420))
+        scroll.scrollAxis = .vertical
+        scroll.documentView = container
+        container.syncVisibleCards(for: scroll.contentView.bounds)
+        let initialRange = container.mountedIndexRange
+        #expect(initialRange.lowerBound == 0)
+        #expect(container.liveCardViewCountForTesting <= 10)
+
+        let moved = scroll.scrollVertically(by: 700)
+        #expect(moved)
+        #expect(scroll.contentView.bounds.origin.y >= 699)
+        container.syncVisibleCards(for: scroll.contentView.bounds)
+        #expect(container.mountedIndexRange.lowerBound > 0, "纵向滚离顶部后必须回收上方离屏卡片")
+        #expect(container.liveCardViewCountForTesting <= 14, "纵向虚拟化内存卡片数必须始终受控")
+    }
+
+    @Test("暂存坞全局快捷键（toggleShelf）默认 ⌥V，支持自定义、清空解绑与恢复默认")
+    func toggleShelfGlobalShortcutPersistence() throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(store: defaults)
+        #expect(settings.optionalShortcut(for: .toggleShelf) == AppSettings.defaultToggleShelfShortcut)
+        #expect(settings.optionalShortcut(for: .toggleShelf)?.displayName == "⌥V")
+        #expect(settings.toggleShelfShortcut?.displayName == "⌥V")
+
+        let custom = Shortcut(keyCode: 0x09, modifiers: Shortcut.carbonModifiers(from: [.control, .shift]))
+        settings.setShortcut(custom, for: .toggleShelf)
+        #expect(settings.optionalShortcut(for: .toggleShelf) == custom)
+        #expect(settings.toggleShelfShortcut == custom)
+
+        let reloaded = AppSettings(store: defaults)
+        #expect(reloaded.optionalShortcut(for: .toggleShelf) == custom, "快捷键必须无损持久化")
+
+        reloaded.clearShortcut(for: .toggleShelf)
+        #expect(reloaded.optionalShortcut(for: .toggleShelf) == nil)
+        #expect(AppSettings(store: defaults).optionalShortcut(for: .toggleShelf) == nil)
+
+        reloaded.resetShortcut(.toggleShelf)
+        #expect(reloaded.optionalShortcut(for: .toggleShelf)?.displayName == "⌥V")
+    }
+
+    @Test("动效与交互精修：五形态收起快于展开、双段 Esc 先清搜索、expandShelf 幂等及窄宽筛选防截断")
+    func polishedMotionDirectionsTwoStageEscAndNarrowFilter() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, store, preferences) = makeController(root: root, defaults: defaults, isEnabled: true)
+        controller.shelfAnimationDuration = 0.26
+        defer { controller.discard() }
+
+        for idx in 0..<8 {
+            store.addText("精修验证条目 \(idx)")
+        }
+
+        // 1. 验证五种形态的 120Hz 物理弹簧均平稳收敛，且收起步数严格少于或快于展开（Impeccable 退出更快原则）
+        for placement in TopDockShelfPlacement.allCases {
+            preferences.placement = placement
+            preferences.theme = .clothesline
+            controller.syncWithPreferences()
+            controller.toggleShelf()
+            #expect(controller.isShelfVisible)
+
+            let shelfRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+            var expandSteps = 0
+            for _ in 0..<90 where shelfRoot.isMorphAnimatingForTesting {
+                shelfRoot.stepMorphForTesting(dt: 1.0 / 120.0)
+                expandSteps += 1
+            }
+            #expect(!shelfRoot.isMorphAnimatingForTesting, "\(placement.rawValue) 展开动画应在预算内平稳落定")
+
+            controller.toggleShelf()
+            var collapseSteps = 0
+            for _ in 0..<90 where shelfRoot.isMorphAnimatingForTesting {
+                shelfRoot.stepMorphForTesting(dt: 1.0 / 120.0)
+                collapseSteps += 1
+            }
+            #expect(!shelfRoot.isMorphAnimatingForTesting, "\(placement.rawValue) 收起动画应在预算内平稳落定")
+            #expect(collapseSteps < expandSteps, "\(placement.rawValue) 收起步数(\(collapseSteps))应快于展开(\(expandSteps))")
+        }
+
+        // 2. 验证幂等 expandShelf() 与双段 Esc（先清空搜索词，再按一次收起）
+        controller.shelfAnimationDuration = 0
+        preferences.placement = .floatingCenter
+        controller.syncWithPreferences()
+        controller.expandShelf()
+        #expect(controller.isShelfVisible)
+        controller.expandShelf()
+        #expect(controller.isShelfVisible, "已展开态调用 expandShelf() 不得反手关闭")
+
+        controller.updateSearchQuery("精修")
+        #expect(controller.searchQuery == "精修")
+        controller.handleEscapeKey()
+        #expect(controller.searchQuery.isEmpty, "首次 Esc 应先清空搜索词")
+        #expect(controller.isShelfVisible, "清空搜索词时面板应保持展开")
+        controller.handleEscapeKey()
+        #expect(!controller.isShelfVisible, "搜索词为空后再按 Esc 应立即收起面板")
+
+        // 3. 验证纯图标 7 分段筛选条：窄宽与均分满宽模式均无溢出，且每个图标段保留完整中文 Tooltip 与无障碍标签
+        let filterBar = ShelfFilterBarView(frame: NSRect(x: 0, y: 0, width: 290, height: ShelfFilterBarView.controlHeight))
+        filterBar.layoutSubtreeIfNeeded()
+        #expect(filterBar.subviews.count == ShelfFilterBarView.definitions.count)
+        for (idx, subview) in filterBar.subviews.enumerated() {
+            #expect(subview.frame.maxX <= filterBar.bounds.width + 0.5, "窄宽下分段按钮绝不得溢出右边界")
+            #expect(subview.toolTip == ShelfFilterBarView.definitions[idx].title)
+            #expect(subview.accessibilityLabel() == ShelfFilterBarView.definitions[idx].title)
+        }
+
+        filterBar.distributesEqually = true
+        filterBar.frame = NSRect(x: 0, y: 0, width: 348, height: ShelfFilterBarView.controlHeight)
+        filterBar.layoutSubtreeIfNeeded()
+        let firstSeg = try #require(filterBar.subviews.first)
+        let lastSeg = try #require(filterBar.subviews.last)
+        #expect(abs(firstSeg.frame.minX - 3) < 0.5)
+        #expect(abs(lastSeg.frame.maxX - (348 - 3)) <= 1.5, "侧边抽屉均分模式应严丝合缝铺满轨道")
+
+        // 4. 验证设置页可视化位置选择器与主题选择器交互与禁用门禁
+        var pickedPlacement: TopDockShelfPlacement?
+        let placementPicker = ShelfPlacementVisualPicker(selected: .topNotch)
+        placementPicker.onSelect = { pickedPlacement = $0 }
+        placementPicker.simulateSelectForTesting(.rightEdge)
+        #expect(placementPicker.selectedPlacement == .rightEdge)
+        #expect(pickedPlacement == .rightEdge)
+        placementPicker.isEnabled = false
+        placementPicker.simulateSelectForTesting(.bottomDock)
+        #expect(placementPicker.selectedPlacement == .rightEdge, "禁用态下点击示意图不得触发切换")
+
+        var pickedTheme: TopDockShelfTheme?
+        let themePicker = ShelfThemeVisualPicker(selected: .liquidGlass)
+        themePicker.onSelect = { pickedTheme = $0 }
+        themePicker.simulateSelectForTesting(.clothesline)
+        #expect(themePicker.selectedTheme == .clothesline)
+        #expect(pickedTheme == .clothesline)
+        themePicker.isEnabled = false
+        themePicker.simulateSelectForTesting(.obsidian)
+        #expect(themePicker.selectedTheme == .clothesline, "禁用态下点击主题预览卡不得触发切换")
+    }
+
+    @Test("纯键盘秒贴流、空格快速预览、主题同步、分组渐隐遮罩与居中拖拽钳制全闭环")
+    func keyboardWorkflowQuickPreviewFadeMaskAndSync() throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, store, prefs) = makeController(root: root, defaults: defaults, isEnabled: true)
+        prefs.placement = .rightEdge
+        prefs.autoPasteOnClick = true
+        controller.syncWithPreferences()
+        for i in 1...6 {
+            store.addText("快捷条目-\(i)")
+        }
+
+        controller.shelfAnimationDuration = 0
+        controller.suppressesToast = true
+        controller.accessibilityTrustProvider = { true }
+        var pasteCount = 0
+        controller.pasteCommandDispatcher = { _ in
+            pasteCount += 1
+            return true
+        }
+        var syncedThemes: [TopDockShelfTheme] = []
+        controller.onThemeChanged = { syncedThemes.append($0) }
+        defer { controller.discard() }
+
+        // 1. 显式呼出（模拟 ⌥V）自动选中首条卡片，双列抽屉支持 ↑↓←→ 二维导航
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+        #expect(controller.selectedCardIndexForTesting == 0, "显式呼出应自动高亮第 0 张卡片")
+        #expect(controller.simulateKeyboardActionForTesting(.moveSelection(dx: 1, dy: 0)))
+        #expect(controller.selectedCardIndexForTesting == 1)
+        #expect(controller.simulateKeyboardActionForTesting(.moveSelection(dx: 0, dy: 1)))
+        #expect(controller.selectedCardIndexForTesting == 3, "双列抽屉向下应步进 2 格到下一行同列")
+        #expect(controller.simulateKeyboardActionForTesting(.moveSelection(dx: 0, dy: -1)))
+        #expect(controller.selectedCardIndexForTesting == 1)
+
+        // 2. ⌘1~9 映射与按住 ⌥ 仅复制不触发粘贴
+        #expect(ShelfPanelWindow.numberSlot(forKeyCode: 18) == 1)
+        #expect(ShelfPanelWindow.numberSlot(forKeyCode: 25) == 9)
+        #expect(controller.simulateKeyboardActionForTesting(.quickActivate(slot: 2, forceCopyOnly: true)))
+        #expect(pasteCount == 0, "⌥+⌘2 应仅复制而不派发 ⌘V")
+        #expect(controller.isShelfVisible)
+
+        // 3. Space 切换快速预览，首次 Esc 先关预览保持暂存坞展开
+        #expect(controller.simulateKeyboardActionForTesting(.toggleQuickPreview))
+        #expect(controller.isQuickPreviewVisibleForTesting, "按 Space 应打开当前选中卡片的快速预览浮层")
+        controller.handleEscapeKey()
+        #expect(!controller.isQuickPreviewVisibleForTesting, "首次 Esc 应优先关闭快速预览浮层")
+        #expect(controller.isShelfVisible, "关闭快速预览时暂存坞应保持展开")
+
+        // 4. 快速预览智能定位验证：五种形态均严守屏幕可见工作区
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let anchor = NSRect(x: 1120, y: 400, width: 158, height: 170)
+        for placement in TopDockShelfPlacement.allCases {
+            let previewFrame = ShelfQuickPreviewController.resolvedFrame(
+                size: NSSize(width: 440, height: 286),
+                anchorRect: anchor,
+                placement: placement,
+                visibleFrame: visible
+            )
+            #expect(visible.contains(previewFrame), "形态 \(placement.rawValue) 的快速预览浮层不得越出屏幕可见区")
+        }
+
+        // 5. Enter 直接自动粘贴当前选中卡片
+        #expect(controller.simulateKeyboardActionForTesting(.activateSelected(forceCopyOnly: false)))
+        #expect(pasteCount == 1, "按 Enter 应自动输入粘贴当前选中卡片")
+        #expect(!controller.isShelfVisible, "自动粘贴后暂存坞应立即收起")
+
+        // 6. 顶栏切换主题实时触发 onThemeChanged 同步设置页
+        controller.selectTheme(.clothesline)
+        controller.selectTheme(.obsidian)
+        #expect(syncedThemes == [.clothesline, .obsidian])
+
+        // 7. 灵动分类栏：仅当前选中项展示「图标 + 短名」，其余 6 段为纯图标，348pt 与 290pt 均无溢出
+        let filterBar = ShelfFilterBarView(frame: NSRect(x: 0, y: 0, width: 348, height: ShelfFilterBarView.controlHeight))
+        filterBar.distributesEqually = true
+        filterBar.apply(selectedKind: .image, animated: false)
+        filterBar.layoutSubtreeIfNeeded()
+        let pills = filterBar.subviews.compactMap { $0 as? ShelfPillButton }
+        #expect(pills.count == 7)
+        #expect(pills.filter { !$0.title.isEmpty }.count == 1, "仅当前选中的分类段应展开短标签")
+        #expect(pills[1].title == "图片")
+        #expect(pills.allSatisfy { $0.frame.maxX <= 348.5 })
+
+        // 8. 分组胶囊条窄宽溢出时启用左右渐隐遮罩，宽容器不溢出时自动关闭
+        let collectionBar = ShelfCollectionBarView(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        let cols = (1...5).map { idx in
+            (collection: ShelfCollection(name: "分组项目\(idx)"), count: idx)
+        }
+        collectionBar.update(selectedScope: .all, favoritesCount: 2, pinnedCount: 1, collections: cols)
+        collectionBar.layoutSubtreeIfNeeded()
+        #expect(collectionBar.hasEdgeFadeMaskForTesting, "窄宽超出内容时应启用边缘渐隐遮罩提示可横滑")
+        collectionBar.frame = NSRect(x: 0, y: 0, width: 1200, height: 24)
+        collectionBar.layoutSubtreeIfNeeded()
+        #expect(!collectionBar.hasEdgeFadeMaskForTesting, "内容完整可见时应自动撤掉遮罩以保持零合成开销")
+
+        // 9. 设置页位置选择器联动快捷键摘要与外观主题
+        let picker = ShelfPlacementVisualPicker(selected: .rightEdge, theme: .obsidian, shortcutDisplayText: "⌥V")
+        #expect(picker.summaryTextForTesting.contains("⌥V"))
+        picker.shortcutDisplayText = nil
+        #expect(!picker.summaryTextForTesting.contains("⌥V"))
+        picker.previewTheme = .clothesline
+        #expect(picker.previewTheme == .clothesline)
+
+        // 10. 居中浮窗拖拽坐标钳制不跑出屏幕
+        controller.selectPlacement(.floatingCenter)
+        let clamped = controller.clampedFloatingOrigin(
+            for: NSPoint(x: -5000, y: 9000),
+            windowSize: NSSize(width: 820, height: 254)
+        )
+        #expect(clamped.x > -100 && clamped.y < 5000, "极端拖拽坐标应被钳制在屏幕工作区内")
+
+        // 11. 回归：显式呼出保持 becomesKeyOnlyIfNeeded == true 且焦点落在专用非文本键盘宿主（不吞左右键与 Space）
+        controller.selectPlacement(.rightEdge)
+        controller.toggleShelf()
+        let panel = try #require(controller.panelWindowForTesting as? ShelfPanelWindow)
+        #expect(panel.becomesKeyOnlyIfNeeded, "暂存坞必须全程保持 becomesKeyOnlyIfNeeded == true 防止点卡片误聚焦搜索框")
+        #expect(!(panel.firstResponder is NSText), "显式呼出绝不得自动把焦点塞进搜索框导致左右键和空格键失效")
+        let responderView = try #require(panel.firstResponder as? NSView)
+        #expect(responderView.needsPanelToBecomeKey, "键盘导航宿主必须声明 needsPanelToBecomeKey 才能在非激活面板中稳定接管键盘")
+
+        // 12. 回归：即便焦点在空搜索框内，左右方向键也能无缝移动卡片选中焦点；文字中间则保留文本编辑光标
+        let shelfRoot = try #require(panel.contentView as? ShelfRootView)
+        let dummyTextView = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 20))
+        dummyTextView.string = ""
+        let searchField = try #require(findFirstSearchField(in: shelfRoot))
+        #expect(controller.selectedCardIndexForTesting == 0)
+        #expect(shelfRoot.control(searchField, textView: dummyTextView, doCommandBy: #selector(NSResponder.moveRight(_:))))
+        #expect(controller.selectedCardIndexForTesting == 1, "空搜索框按右方向键应顺畅切到右侧卡片")
+        #expect(shelfRoot.control(searchField, textView: dummyTextView, doCommandBy: #selector(NSResponder.moveLeft(_:))))
+        #expect(controller.selectedCardIndexForTesting == 0, "空搜索框按左方向键应顺畅切回左侧卡片")
+        dummyTextView.string = "hello"
+        dummyTextView.selectedRange = NSRange(location: 2, length: 0)
+        #expect(!shelfRoot.control(searchField, textView: dummyTextView, doCommandBy: #selector(NSResponder.moveLeft(_:))), "搜索词中间按左键应保留正常文字光标移动")
+
+        controller.toggleShelf()
+        #expect(panel.becomesKeyOnlyIfNeeded, "收起面板后应立即恢复 becomesKeyOnlyIfNeeded 保护底层焦点")
+    }
+
+    private func findFirstSearchField(in root: NSView) -> NSSearchField? {
+        if let field = root as? NSSearchField { return field }
+        for child in root.subviews {
+            if let found = findFirstSearchField(in: child) {
+                return found
+            }
+        }
+        return nil
+    }
 }

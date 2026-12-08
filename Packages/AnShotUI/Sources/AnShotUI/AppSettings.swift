@@ -366,6 +366,7 @@ public enum GlobalShortcutAction: String, CaseIterable, Sendable {
     case recording
     case ocrAutoTranslate
     case selectionTranslate
+    case toggleShelf
     case pinToggle
 
     public var displayName: String {
@@ -377,6 +378,7 @@ public enum GlobalShortcutAction: String, CaseIterable, Sendable {
         case .ocr: return "识别文字"
         case .ocrAutoTranslate: return "框选翻译"
         case .selectionTranslate: return "划词翻译"
+        case .toggleShelf: return "展开 / 收起暂存坞"
         case .pinToggle: return "收起 / 展开全部固定截图"
         }
     }
@@ -390,19 +392,21 @@ public enum GlobalShortcutAction: String, CaseIterable, Sendable {
         case .ocr: return "框选后识别文字与二维码"
         case .ocrAutoTranslate: return "框选文字后立即自动翻译"
         case .selectionTranslate: return "读取选中文字并弹出翻译浮窗"
+        case .toggleShelf: return "随时呼出或隐藏暂存坞（未启用时自动开启）"
         case .pinToggle: return "收起或展开全部贴图"
         }
     }
 
     /// 新装低冲突克制默认热键（schema v3）：
-    /// 仅默认启用 3 项低冲突双强修饰键核心热键（`⌃⇧A` 截图、`⌃⇧S` 长截图、`⌃⇧O` 识别文字），
+    /// 默认启用核心热键（`⌃⇧A` 截图、`⌃⇧S` 长截图、`⌃⇧O` 识别文字、`⌥V` 暂存坞），
     /// 避开终端/Emacs 光标键（`⌃A/⌃D/⌃F/⌃R`）、Mission Control（`⌃1`–`⌃4`）与输入法冲突；
-    /// 其余 5 项默认未绑定，按需在「设置 → 快捷键」启用或通过菜单栏随时使用。
+    /// 其余项默认未绑定，按需在「设置 → 快捷键」启用或通过菜单栏随时使用。
     public var v3DefaultShortcut: Shortcut? {
         switch self {
         case .capture: return AppSettings.defaultCaptureShortcut
         case .longScreenshot: return AppSettings.defaultLongScreenshotShortcut
         case .ocr: return AppSettings.defaultOCRShortcut
+        case .toggleShelf: return AppSettings.defaultToggleShelfShortcut
         case .windowCapture, .recording, .ocrAutoTranslate, .selectionTranslate, .pinToggle:
             return nil
         }
@@ -418,6 +422,7 @@ public enum GlobalShortcutAction: String, CaseIterable, Sendable {
         case .ocr: return AppSettings.v2OCRShortcut
         case .ocrAutoTranslate: return AppSettings.v2OCRAutoTranslateShortcut
         case .selectionTranslate: return AppSettings.v2SelectionTranslateShortcut
+        case .toggleShelf: return AppSettings.defaultToggleShelfShortcut
         case .pinToggle: return AppSettings.v2PinToggleShortcut
         }
     }
@@ -437,6 +442,7 @@ public enum GlobalShortcutAction: String, CaseIterable, Sendable {
         case .ocr: return AppSettings.legacyOCRShortcut
         case .ocrAutoTranslate: return AppSettings.v2OCRAutoTranslateShortcut
         case .selectionTranslate: return AppSettings.v2SelectionTranslateShortcut
+        case .toggleShelf: return AppSettings.defaultToggleShelfShortcut
         case .pinToggle: return AppSettings.legacyPinToggleShortcut
         }
     }
@@ -452,6 +458,7 @@ public enum GlobalShortcutAction: String, CaseIterable, Sendable {
         case .ocr: return "settings.ocr"
         case .ocrAutoTranslate: return "settings.ocrAutoTranslate"
         case .selectionTranslate: return "settings.selectionTranslate"
+        case .toggleShelf: return "settings.toggleShelf"
         case .pinToggle: return "settings.pin"
         }
     }
@@ -530,6 +537,11 @@ public final class AppSettings {
     nonisolated public static let defaultPinToggleShortcut = v2PinToggleShortcut
     nonisolated public static let defaultOCRAutoTranslateShortcut = v2OCRAutoTranslateShortcut
     nonisolated public static let defaultSelectionTranslateShortcut = v2SelectionTranslateShortcut
+    /// 暂存坞展开 / 收起默认快捷键 `⌥V`（与 `⌘V` 粘贴形成自然肌肉记忆，且与 v1/v2/v3 既有默认键位零冲突）。
+    nonisolated public static let defaultToggleShelfShortcut = Shortcut(
+        keyCode: UInt32(kVK_ANSI_V),
+        modifiers: UInt32(optionKey)
+    )
 
     // MARK: 老用户升级兼容默认热键（Schema v1）
 
@@ -833,6 +845,7 @@ public final class AppSettings {
     public var ocrShortcut: Shortcut { shortcut(for: .ocr) }
     public var ocrAutoTranslateShortcut: Shortcut { shortcut(for: .ocrAutoTranslate) }
     public var selectionTranslateShortcut: Shortcut { shortcut(for: .selectionTranslate) }
+    public var toggleShelfShortcut: Shortcut? { optionalShortcut(for: .toggleShelf) }
 
     public func setCaptureShortcut(_ shortcut: Shortcut) {
         setShortcut(shortcut, for: .capture)

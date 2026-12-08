@@ -123,13 +123,13 @@ enum SettingsPage: String, CaseIterable {
         case .capture:
             return ["截图", "标注", "capture", "annotation", "阴影", "shadow", "esc", "防误关", "工具栏", "toolbar", "槽位", "长截图", "滚动", "自动翻页", "autoscroll", "速度", "录屏", "recording"]
         case .shortcuts:
-            return ["快捷键", "热键", "shortcut", "hotkey", "f1", "f12", "解绑", "清空", "窗体", "window", "截图", "录制", "长截图", "ocr", "翻译", "贴图", "速查"]
+            return ["快捷键", "热键", "shortcut", "hotkey", "f1", "f12", "解绑", "清空", "窗体", "window", "截图", "录制", "长截图", "ocr", "翻译", "贴图", "暂存坞", "shelf", "速查"]
         case .save:
             return ["保存", "导出", "save", "export", "文件夹", "folder", "每次询问", "png", "jpeg", "jpg", "heic", "webp", "质量", "quality", "压缩", "oxipng", "无损", "剪贴板", "tiff", "pasteboard", "dpi"]
         case .pin:
             return ["固定", "贴图", "pin", "上限", "limit", "边框", "border", "穿透", "隐藏"]
         case .shelf:
-            return ["暂存坞", "shelf", "dock", "剪贴板", "clipboard", "直接输入", "粘贴", "paste", "存储", "storage", "保留", "时长", "天数", "数量", "大小", "空间", "整理", "自检", "撤销", "自定义位置", "迁移", "导出", "导入", "清除", "置顶", "收藏", "分组", "黑名单", "刘海", "防误触", "主题"]
+            return ["暂存坞", "shelf", "dock", "剪贴板", "clipboard", "直接输入", "粘贴", "paste", "存储", "storage", "保留", "时长", "天数", "数量", "大小", "空间", "整理", "自检", "撤销", "自定义位置", "迁移", "导出", "导入", "清除", "置顶", "收藏", "分组", "黑名单", "刘海", "防误触", "主题", "显示位置", "形态", "底部", "托盘", "居中", "浮窗", "左侧", "右侧", "侧边", "抽屉", "placement", "drawer", "floating", "快捷键", "热键"]
         case .sync:
             return ["多端同步", "同步", "sync", "局域网", "lan", "wifi", "wi-fi", "免部署", "直连", "跨端", "安卓", "android", "ios", "iphone", "ipad", "手机", "自部署", "self-host", "一键部署", "脚本", "docker", "服务器", "server", "websocket", "二维码", "扫码", "配对", "加密", "e2ee", "快捷指令", "shortcuts", "自动化", "http", "剪贴板", "暂存坞", "deck"]
         case .recognition:

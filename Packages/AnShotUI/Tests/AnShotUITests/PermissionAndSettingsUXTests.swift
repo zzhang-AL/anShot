@@ -131,10 +131,10 @@ struct PermissionAndSettingsUXTests {
         // 用户确认：新装 v3 下核心直达项（长截图/OCR）恢复默认，其余默认未绑定项清空解绑。
         controller.confirmResetShortcutsOverride = { true }
         controller.resetAllIntentShortcutsForTesting()
-        #expect(host.appliedActions == [.longScreenshot, .ocr])
+        #expect(host.appliedActions == [.longScreenshot, .ocr, .toggleShelf])
         #expect(host.clearedActions == [.windowCapture, .recording, .ocrAutoTranslate, .selectionTranslate])
         let allIntentActions: [GlobalShortcutAction] = [
-            .windowCapture, .longScreenshot, .ocr, .recording, .ocrAutoTranslate, .selectionTranslate,
+            .windowCapture, .longScreenshot, .ocr, .recording, .ocrAutoTranslate, .selectionTranslate, .toggleShelf,
         ]
         for action in allIntentActions {
             #expect(settings.optionalShortcut(for: action) == settings.defaultShortcut(for: action))

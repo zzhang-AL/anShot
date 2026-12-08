@@ -502,8 +502,14 @@ final class SettingsToggleRow: NSView {
     /// 折叠进 `?` 气泡的渐进帮助按钮（无帮助说明时为 `nil`）。
     let helpButton: SettingsHelpHintButton?
 
+    private let titleLabel: NSTextField
     private let subtitleLabel: NSTextField
     private let noticeLabel: NSTextField
+
+    var title: String {
+        get { titleLabel.stringValue }
+        set { titleLabel.stringValue = newValue }
+    }
 
     var isOn: Bool {
         get { toggle.state == .on }
@@ -511,6 +517,7 @@ final class SettingsToggleRow: NSView {
     }
 
     init(title: String, subtitle: String? = nil, help: String? = nil) {
+        titleLabel = NSTextField(labelWithString: title)
         subtitleLabel = NSTextField(labelWithString: subtitle ?? "")
         subtitleLabel.font = .systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
@@ -531,7 +538,6 @@ final class SettingsToggleRow: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail

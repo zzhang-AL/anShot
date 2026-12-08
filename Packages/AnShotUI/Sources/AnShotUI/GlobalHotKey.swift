@@ -75,6 +75,8 @@ public final class GlobalHotKey {
         case selectionTranslate = 7
         /// 直达独立窗体无遮挡截图（新装默认 ⌃S）。
         case windowCapture = 8
+        /// 展开 / 收起灵动暂存坞。
+        case toggleShelf = 9
     }
 
     private let action: () -> Void

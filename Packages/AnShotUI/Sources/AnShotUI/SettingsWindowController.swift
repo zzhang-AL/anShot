@@ -693,9 +693,15 @@ private final class SettingsViewController: NSViewController {
     private var toolbarSlotGrid: SettingsToolbarSlotChipGrid!
     /// 工具栏可视化拖拽定制窗（按需懒建、关闭即销毁）。
     private var toolbarCustomizerStorage: ToolbarCustomizerWindowController?
-    /// 顶边灵动暂存坞偏好与控件引用。
+    /// 灵动暂存坞偏好与控件引用。
     private let topDockShelfPreferences = TopDockShelfPreferences()
     private var topDockEnabledRow: SettingsToggleRow!
+    private var topDockPlacementPicker: ShelfPlacementVisualPicker?
+    private var topDockThemePicker: ShelfThemeVisualPicker?
+    private var shelfToggleShortcutRecorder: ShortcutRecorderView?
+    private var shelfToggleShortcutClearButton: SettingsIconButton?
+    private var shelfToggleShortcutResetButton: SettingsIconButton?
+    private var shelfToggleShortcutMessageLabel: NSTextField?
     private var topDockAutoPasteRow: SettingsToggleRow!
     private var topDockMonitorClipboardRow: SettingsToggleRow!
     private var topDockAutoAddRow: SettingsToggleRow!
@@ -703,8 +709,6 @@ private final class SettingsViewController: NSViewController {
     private var topDockAntiTouchRow: SettingsToggleRow!
     private var topDockAntiTouchModifierRow: SettingsControlRow?
     private var topDockAntiTouchModifierPopUp: NSPopUpButton!
-    private var topDockThemeRow: SettingsControlRow?
-    private var topDockThemePopUp: NSPopUpButton!
     private var topDockExpandButton: SettingsPushButton?
     private var topDockAutoPasteAccessLabel: NSTextField?
     private var topDockAutoPasteAccessButton: SettingsPushButton?
@@ -880,9 +884,9 @@ private final class SettingsViewController: NSViewController {
     private var intentResetButtons: [GlobalShortcutAction: SettingsIconButton] = [:]
     private var intentMessageLabel: NSTextField!
 
-    /// 直达动作的显示顺序（也是重置按钮 tag 的序号来源，含 Phase 5 新增 `.windowCapture`）。
+    /// 直达动作的显示顺序（也是重置按钮 tag 的序号来源，含 Phase 5 新增 `.windowCapture` 与暂存坞 `.toggleShelf`）。
     private static let intentShortcutActions: [GlobalShortcutAction] = [
-        .windowCapture, .longScreenshot, .ocr, .recording, .ocrAutoTranslate, .selectionTranslate
+        .windowCapture, .longScreenshot, .ocr, .recording, .ocrAutoTranslate, .selectionTranslate, .toggleShelf
     ]
 
     // MARK: 关于页的状态
@@ -1444,6 +1448,13 @@ private final class SettingsViewController: NSViewController {
             intentResetButtons[action]?.isEnabled = (current != desired) || hasIntentError
         }
 
+        let shelfCurrent = shelfToggleShortcutRecorder?.shortcut ?? intentRecorders[.toggleShelf]?.shortcut
+        let shelfDefault = settings.defaultShortcut(for: .toggleShelf)
+        let hasShelfShortcutError = !(shelfToggleShortcutMessageLabel?.stringValue.isEmpty ?? true)
+        shelfToggleShortcutClearButton?.isEnabled = (shelfCurrent != nil)
+        shelfToggleShortcutResetButton?.isEnabled = (shelfCurrent != shelfDefault) || hasShelfShortcutError || hasIntentError
+        topDockPlacementPicker?.shortcutDisplayText = shelfCurrent?.displayName
+
         let pinCurrent = pinToggleRecorder?.shortcut ?? shortcutsPagePinToggleRecorder?.shortcut
         let pinDefault = settings.defaultShortcut(for: .pinToggle)
         let hasPinError = !(pinMessageLabel?.stringValue.isEmpty ?? true)
@@ -1475,7 +1486,7 @@ private final class SettingsViewController: NSViewController {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "将全部直达快捷键恢复默认？"
-        alert.informativeText = "这会覆盖你为窗体截图、长截图、OCR、录屏与框选/划词翻译入口自定义的组合键，并恢复为当前版本的默认方案（未设默认项将清空解绑）。"
+        alert.informativeText = "这会覆盖你为窗体截图、长截图、OCR、录屏、框选/划词翻译与暂存坞自定义的组合键，并恢复为当前版本的默认方案（未设默认项将清空解绑）。"
         alert.addButton(withTitle: "恢复默认")
         alert.addButton(withTitle: "取消")
         return alert.runModal() == .alertFirstButtonReturn
@@ -1490,13 +1501,20 @@ private final class SettingsViewController: NSViewController {
                     if firstError == nil { firstError = reason }
                 } else {
                     intentRecorders[action]?.shortcut = desired
+                    if action == .toggleShelf {
+                        shelfToggleShortcutRecorder?.shortcut = desired
+                    }
                 }
             } else {
                 shortcutHost?.clearGlobalShortcut(for: action)
                 intentRecorders[action]?.shortcut = nil
+                if action == .toggleShelf {
+                    shelfToggleShortcutRecorder?.shortcut = nil
+                }
             }
         }
         setIntentMessage(firstError)
+        setShelfShortcutMessage(nil)
         refreshShortcutRowButtonStates()
     }
 
@@ -1517,11 +1535,19 @@ private final class SettingsViewController: NSViewController {
         recorder.commitHandler = { [weak self] candidate in
             guard let self else { return "设置窗口已关闭，请重新打开。" }
             let error = self.shortcutHost?.applyGlobalShortcut(candidate, for: action)
+            if error == nil, action == .toggleShelf {
+                self.shelfToggleShortcutRecorder?.shortcut = candidate
+                self.setShelfShortcutMessage(nil)
+            }
             self.refreshShortcutRowButtonStates()
             return error
         }
         recorder.clearHandler = { [weak self] in
             self?.shortcutHost?.clearGlobalShortcut(for: action)
+            if action == .toggleShelf {
+                self?.shelfToggleShortcutRecorder?.shortcut = nil
+                self?.setShelfShortcutMessage(nil)
+            }
             self?.setIntentMessage(nil)
             self?.refreshShortcutRowButtonStates()
         }
@@ -2988,6 +3014,10 @@ private final class SettingsViewController: NSViewController {
         let action = Self.intentShortcutActions[sender.tag]
         shortcutHost?.clearGlobalShortcut(for: action)
         intentRecorders[action]?.shortcut = nil
+        if action == .toggleShelf {
+            shelfToggleShortcutRecorder?.shortcut = nil
+            setShelfShortcutMessage(nil)
+        }
         setIntentMessage(nil)
         refreshShortcutRowButtonStates()
     }
@@ -3371,13 +3401,44 @@ private final class SettingsViewController: NSViewController {
         return store
     }
 
-    /// 卡片 1：「暂存坞与交互行为」——总开关独占顶行，子开关和外观联动受控。
+    /// 卡片 1：「暂存坞与交互行为」——总开关独占顶行，显示位置、快捷键、子开关和外观联动受控。
     private func makeShelfBehaviorCard() -> SettingsCardView {
-        let enabledRow = SettingsToggleRow(title: "启用顶边灵动暂存坞")
+        let currentPlacement = topDockShelfPreferences.placement
+
+        let enabledRow = SettingsToggleRow(title: "启用灵动暂存坞")
         enabledRow.isOn = topDockShelfPreferences.isEnabled
         enabledRow.toggle.target = self
         enabledRow.toggle.action = #selector(topDockEnabledChanged(_:))
         topDockEnabledRow = enabledRow
+
+        let placementPicker = ShelfPlacementVisualPicker(
+            selected: currentPlacement,
+            theme: topDockShelfPreferences.theme,
+            shortcutDisplayText: settings.optionalShortcut(for: .toggleShelf)?.displayName,
+            help: "仅「顶部刘海」支持鼠标悬停拉出；底部托盘、居中浮窗与左右抽屉不占任何屏幕边缘热区，均通过快捷键或菜单栏呼出，可彻底避开 Kettu 等顶边工具。"
+        )
+        placementPicker.isEnabled = topDockShelfPreferences.isEnabled
+        placementPicker.onSelect = { [weak self] chosen in
+            self?.handleTopDockPlacementSelected(chosen)
+        }
+        topDockPlacementPicker = placementPicker
+
+        let themePicker = ShelfThemeVisualPicker(selected: topDockShelfPreferences.theme)
+        themePicker.isEnabled = topDockShelfPreferences.isEnabled
+        themePicker.onSelect = { [weak self] chosen in
+            self?.handleTopDockThemeSelected(chosen)
+        }
+        topDockThemePicker = themePicker
+
+        let shelfShortcutRow = makeShelfPageToggleShortcutRow()
+        let shelfShortcutMsg = makeShelfShortcutMessageLabel()
+        let shelfShortcutGroup = NSStackView(views: [shelfShortcutRow, shelfShortcutMsg])
+        shelfShortcutGroup.orientation = .vertical
+        shelfShortcutGroup.alignment = .leading
+        shelfShortcutGroup.spacing = 4
+        shelfShortcutGroup.translatesAutoresizingMaskIntoConstraints = false
+        shelfShortcutRow.widthAnchor.constraint(equalTo: shelfShortcutGroup.widthAnchor).isActive = true
+        shelfShortcutMsg.widthAnchor.constraint(equalTo: shelfShortcutGroup.widthAnchor).isActive = true
 
         let autoPasteRow = SettingsToggleRow(
             title: "点击直接输入到输入框",
@@ -3400,7 +3461,7 @@ private final class SettingsViewController: NSViewController {
         autoAddRow.toggle.action = #selector(topDockAutoAddChanged(_:))
         topDockAutoAddRow = autoAddRow
 
-        let autoHoverRow = SettingsToggleRow(title: "悬停刘海自动展开")
+        let autoHoverRow = SettingsToggleRow(title: currentPlacement.hoverToggleTitle)
         autoHoverRow.isOn = topDockShelfPreferences.autoHoverExpand
         autoHoverRow.toggle.target = self
         autoHoverRow.toggle.action = #selector(topDockAutoHoverChanged(_:))
@@ -3412,8 +3473,8 @@ private final class SettingsViewController: NSViewController {
         ])
 
         let antiTouchRow = SettingsToggleRow(
-            title: "刘海悬停防误触",
-            help: "开启后，鼠标普通滑过或停在刘海区域不会误弹暂存坞；需配合按下指定修饰键（如 ⌥ Option）才会从刘海展开。"
+            title: currentPlacement.antiTouchToggleTitle,
+            help: "仅在「顶部刘海」位置生效：开启后，鼠标普通滑过或停在刘海不会误弹暂存坞；需配合按下指定修饰键（如 ⌥ Option）才会展开。"
         )
         antiTouchRow.isOn = topDockShelfPreferences.antiAccidentalTouch
         antiTouchRow.toggle.target = self
@@ -3430,7 +3491,7 @@ private final class SettingsViewController: NSViewController {
         modifierPopUp.target = self
         modifierPopUp.action = #selector(topDockAntiTouchModifierChanged)
         modifierPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 124).isActive = true
-        modifierPopUp.isEnabled = topDockShelfPreferences.isEnabled && topDockShelfPreferences.antiAccidentalTouch
+        modifierPopUp.isEnabled = topDockShelfPreferences.isEnabled && currentPlacement.supportsEdgeHover && topDockShelfPreferences.antiAccidentalTouch
         topDockAntiTouchModifierPopUp = modifierPopUp
 
         let modifierRow = SettingsControlRow(
@@ -3438,24 +3499,6 @@ private final class SettingsViewController: NSViewController {
             control: modifierPopUp
         )
         topDockAntiTouchModifierRow = modifierRow
-
-        let themePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
-        for theme in TopDockShelfTheme.allCases {
-            themePopUp.addItem(withTitle: theme.displayName)
-        }
-        if let idx = TopDockShelfTheme.allCases.firstIndex(of: topDockShelfPreferences.theme) {
-            themePopUp.selectItem(at: idx)
-        }
-        themePopUp.target = self
-        themePopUp.action = #selector(topDockThemeChanged)
-        themePopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 124).isActive = true
-        topDockThemePopUp = themePopUp
-
-        let themeRow = SettingsControlRow(
-            label: "暂存坞外观主题",
-            control: themePopUp
-        )
-        topDockThemeRow = themeRow
 
         let previewButton = SettingsPushButton(
             title: "立即展开暂存坞",
@@ -3489,9 +3532,130 @@ private final class SettingsViewController: NSViewController {
             symbolName: "menubar.dock.rectangle",
             title: "开关与交互行为",
             accentColor: SettingsPage.shelf.badgeColor,
-            rows: [enabledRow, toggleGrid, antiTouchRow, modifierRow, themeRow, actionRow],
-            rowSpacing: 10
+            rows: [enabledRow, placementPicker, themePicker, shelfShortcutGroup, toggleGrid, antiTouchRow, modifierRow, actionRow],
+            rowSpacing: 12
         )
+    }
+
+    /// 暂存坞页内的「展开 / 收起快捷键」录制行（与「快捷键」页的 `.toggleShelf` 双向同步）。
+    private func makeShelfPageToggleShortcutRow() -> NSView {
+        let recorder = ShortcutRecorderView(shortcut: settings.optionalShortcut(for: .toggleShelf))
+        recorder.translatesAutoresizingMaskIntoConstraints = false
+        recorder.willBeginRecording = { [weak self] in
+            guard let self else { return false }
+            return self.shortcutHost?.suspendGlobalShortcut(for: .toggleShelf) ?? false
+        }
+        recorder.didEndRecording = { [weak self] in
+            guard let self else { return }
+            if let reason = self.shortcutHost?.resumeGlobalShortcut(for: .toggleShelf) {
+                self.setShelfShortcutMessage("原快捷键恢复失败：\(reason)")
+            }
+            self.refreshShortcutRowButtonStates()
+        }
+        recorder.commitHandler = { [weak self] candidate in
+            guard let self else { return "设置窗口已关闭，请重新打开。" }
+            let error = self.shortcutHost?.applyGlobalShortcut(candidate, for: .toggleShelf)
+            if error == nil {
+                self.intentRecorders[.toggleShelf]?.shortcut = candidate
+                self.setIntentMessage(nil)
+                self.setShelfShortcutMessage(nil)
+                self.refreshShelfStorageSummaryIfLoaded()
+            }
+            self.refreshShortcutRowButtonStates()
+            return error
+        }
+        recorder.clearHandler = { [weak self] in
+            self?.shortcutHost?.clearGlobalShortcut(for: .toggleShelf)
+            self?.intentRecorders[.toggleShelf]?.shortcut = nil
+            self?.setIntentMessage(nil)
+            self?.setShelfShortcutMessage(nil)
+            self?.refreshShelfStorageSummaryIfLoaded()
+        }
+        recorder.onMessage = { [weak self] message in
+            self?.setShelfShortcutMessage(message)
+        }
+        shelfToggleShortcutRecorder = recorder
+
+        let nameLabel = NSTextField(labelWithString: "展开 / 收起快捷键")
+        nameLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        nameLabel.textColor = .labelColor
+
+        let hintLabel = NSTextField(labelWithString: "任意应用内随时呼出暂存坞（非刘海位置仅通过快捷键或菜单栏触发）")
+        hintLabel.font = .systemFont(ofSize: 11.5)
+        hintLabel.textColor = .secondaryLabelColor
+
+        let text = NSStackView(views: [nameLabel, hintLabel])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 2
+        text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        text.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        let clearButton = SettingsIconButton(
+            symbolName: "xmark.circle",
+            toolTip: "清空并解绑暂存坞快捷键",
+            target: self,
+            action: #selector(clearShelfToggleShortcutFromShelfPage)
+        )
+        let resetButton = SettingsIconButton(
+            symbolName: "arrow.counterclockwise",
+            toolTip: "恢复默认暂存坞快捷键",
+            target: self,
+            action: #selector(resetShelfToggleShortcutFromShelfPage)
+        )
+        shelfToggleShortcutClearButton = clearButton
+        shelfToggleShortcutResetButton = resetButton
+
+        return makeShortcutRow(text: text, recorder: recorder, clearButton: clearButton, resetButton: resetButton)
+    }
+
+    private func makeShelfShortcutMessageLabel() -> NSView {
+        let message = NSTextField(labelWithString: "")
+        message.font = .systemFont(ofSize: 11)
+        message.textColor = .systemRed
+        message.lineBreakMode = .byWordWrapping
+        message.maximumNumberOfLines = 3
+        message.isHidden = true
+        message.translatesAutoresizingMaskIntoConstraints = false
+        message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        shelfToggleShortcutMessageLabel = message
+        return message
+    }
+
+    private func setShelfShortcutMessage(_ message: String?) {
+        guard let message, !message.isEmpty else {
+            shelfToggleShortcutMessageLabel?.stringValue = ""
+            shelfToggleShortcutMessageLabel?.isHidden = true
+            return
+        }
+        shelfToggleShortcutMessageLabel?.stringValue = message
+        shelfToggleShortcutMessageLabel?.isHidden = false
+    }
+
+    @objc private func clearShelfToggleShortcutFromShelfPage() {
+        shortcutHost?.clearGlobalShortcut(for: .toggleShelf)
+        shelfToggleShortcutRecorder?.shortcut = nil
+        intentRecorders[.toggleShelf]?.shortcut = nil
+        setShelfShortcutMessage(nil)
+        setIntentMessage(nil)
+        refreshShelfStorageSummaryIfLoaded()
+    }
+
+    @objc private func resetShelfToggleShortcutFromShelfPage() {
+        guard let desired = settings.defaultShortcut(for: .toggleShelf) else {
+            clearShelfToggleShortcutFromShelfPage()
+            return
+        }
+        if let reason = shortcutHost?.applyGlobalShortcut(desired, for: .toggleShelf) {
+            setShelfShortcutMessage(reason)
+            refreshShortcutRowButtonStates()
+            return
+        }
+        shelfToggleShortcutRecorder?.shortcut = desired
+        intentRecorders[.toggleShelf]?.shortcut = desired
+        setShelfShortcutMessage(nil)
+        setIntentMessage(nil)
+        refreshShelfStorageSummaryIfLoaded()
     }
 
     /// 卡片 2：「存储与一键整理」（合并原存储信息与整理自检，右对齐按钮并把常驻说明收进 `?` 气泡）
@@ -3807,30 +3971,47 @@ private final class SettingsViewController: NSViewController {
         guard topDockEnabledRow != nil else { return }
 
         let enabled = topDockShelfPreferences.isEnabled
+        let placement = topDockShelfPreferences.placement
+        let supportsHover = placement.supportsEdgeHover
+
         topDockEnabledRow.isOn = enabled
         topDockAutoPasteRow.isOn = topDockShelfPreferences.autoPasteOnClick
         topDockMonitorClipboardRow.isOn = topDockShelfPreferences.monitorClipboard
         topDockAutoAddRow.isOn = topDockShelfPreferences.autoAddScreenshots
+        topDockAutoHoverRow.title = placement.hoverToggleTitle
         topDockAutoHoverRow.isOn = topDockShelfPreferences.autoHoverExpand
+        topDockAntiTouchRow.title = placement.antiTouchToggleTitle
         topDockAntiTouchRow.isOn = topDockShelfPreferences.antiAccidentalTouch
 
-        // 关闭暂存坞总开关时联动淡化禁用子开关；含原生 NSPopUpButton 的行用轻收退 0.80 避免与系统 disabled 叠成双重变暗。
-        for row in [topDockAutoPasteRow, topDockMonitorClipboardRow, topDockAutoAddRow, topDockAutoHoverRow, topDockAntiTouchRow] {
+        // 关闭暂存坞总开关时联动淡化禁用子开关；居中浮窗模式不占屏幕边缘，联动禁用边缘悬停与防误触。
+        for row in [topDockAutoPasteRow, topDockMonitorClipboardRow, topDockAutoAddRow] {
             row?.toggle.isEnabled = enabled
             row?.alphaValue = enabled ? 1.0 : 0.60
         }
-        let antiTouchActive = enabled && topDockShelfPreferences.antiAccidentalTouch
+        // 非刘海形态直接折叠隐藏「防误触」两行以减少无效灰项干扰，仅在顶部刘海形态展开。
+        topDockAntiTouchRow?.isHidden = !supportsHover
+        topDockAntiTouchModifierRow?.isHidden = !supportsHover
+
+        let edgeHoverActive = enabled && supportsHover
+        for row in [topDockAutoHoverRow, topDockAntiTouchRow] {
+            row?.toggle.isEnabled = edgeHoverActive
+            row?.alphaValue = edgeHoverActive ? 1.0 : 0.55
+        }
+        let antiTouchActive = edgeHoverActive && topDockShelfPreferences.antiAccidentalTouch
         topDockAntiTouchModifierPopUp.isEnabled = antiTouchActive
-        topDockAntiTouchModifierRow?.alphaValue = 1.0
-        topDockThemePopUp.isEnabled = enabled
-        topDockThemeRow?.alphaValue = 1.0
+        topDockAntiTouchModifierRow?.alphaValue = edgeHoverActive ? 1.0 : 0.65
+        topDockPlacementPicker?.isEnabled = enabled
+        topDockPlacementPicker?.selectedPlacement = placement
+        topDockPlacementPicker?.previewTheme = topDockShelfPreferences.theme
+        topDockPlacementPicker?.shortcutDisplayText = settings.optionalShortcut(for: .toggleShelf)?.displayName
+        topDockThemePicker?.isEnabled = enabled
+        topDockThemePicker?.selectedTheme = topDockShelfPreferences.theme
 
         if let modIdx = TopDockShelfModifierKey.allCases.firstIndex(of: topDockShelfPreferences.antiAccidentalModifier) {
             topDockAntiTouchModifierPopUp.selectItem(at: modIdx)
         }
-        if let themeIdx = TopDockShelfTheme.allCases.firstIndex(of: topDockShelfPreferences.theme) {
-            topDockThemePopUp.selectItem(at: themeIdx)
-        }
+        shelfToggleShortcutRecorder?.shortcut = settings.optionalShortcut(for: .toggleShelf)
+        refreshShortcutRowButtonStates()
 
         let hasAX = AXIsProcessTrusted()
         if !enabled {
@@ -3841,7 +4022,10 @@ private final class SettingsViewController: NSViewController {
         } else {
             topDockExpandButton?.title = "立即展开暂存坞"
             topDockExpandButton?.emphasis = .primary
-            if !topDockShelfPreferences.autoPasteOnClick {
+            if !placement.supportsEdgeHover && settings.optionalShortcut(for: .toggleShelf) == nil {
+                topDockAutoPasteAccessLabel?.stringValue = "当前位置不占边缘悬停，推荐在上方绑定快捷键随时呼出"
+                topDockAutoPasteAccessButton?.isHidden = true
+            } else if !topDockShelfPreferences.autoPasteOnClick {
                 topDockAutoPasteAccessLabel?.stringValue = "当前为仅复制模式（点击不自动粘贴）"
                 topDockAutoPasteAccessButton?.isHidden = true
             } else if hasAX {
@@ -3967,10 +4151,16 @@ private final class SettingsViewController: NSViewController {
     @objc private func topDockAntiTouchChanged(_ sender: NSSwitch) {
         let on = (sender.state == .on)
         topDockShelfPreferences.antiAccidentalTouch = on
-        let active = topDockShelfPreferences.isEnabled && on
+        let active = topDockShelfPreferences.isEnabled && topDockShelfPreferences.placement.supportsEdgeHover && on
         topDockAntiTouchModifierPopUp?.isEnabled = active
         topDockAntiTouchModifierRow?.alphaValue = 1.0
         notifyTopDockShelfChanged()
+    }
+
+    private func handleTopDockPlacementSelected(_ placement: TopDockShelfPlacement) {
+        topDockShelfPreferences.placement = placement
+        notifyTopDockShelfChanged()
+        refreshShelfStorageSummaryIfLoaded()
     }
 
     @objc private func topDockAntiTouchModifierChanged() {
@@ -3980,11 +4170,10 @@ private final class SettingsViewController: NSViewController {
         notifyTopDockShelfChanged()
     }
 
-    @objc private func topDockThemeChanged() {
-        let index = topDockThemePopUp.indexOfSelectedItem
-        guard index >= 0, index < TopDockShelfTheme.allCases.count else { return }
-        topDockShelfPreferences.theme = TopDockShelfTheme.allCases[index]
+    private func handleTopDockThemeSelected(_ theme: TopDockShelfTheme) {
+        topDockShelfPreferences.theme = theme
         notifyTopDockShelfChanged()
+        refreshShelfStorageSummaryIfLoaded()
     }
 
     @objc private func expandTopDockShelfNow() {
@@ -7087,6 +7276,10 @@ private final class SettingsViewController: NSViewController {
         guard let desired = settings.defaultShortcut(for: action) else {
             shortcutHost?.clearGlobalShortcut(for: action)
             intentRecorders[action]?.shortcut = nil
+            if action == .toggleShelf {
+                shelfToggleShortcutRecorder?.shortcut = nil
+                setShelfShortcutMessage(nil)
+            }
             setIntentMessage(nil)
             refreshShortcutRowButtonStates()
             return
@@ -7098,6 +7291,10 @@ private final class SettingsViewController: NSViewController {
             return
         }
         intentRecorders[action]?.shortcut = desired
+        if action == .toggleShelf {
+            shelfToggleShortcutRecorder?.shortcut = desired
+            setShelfShortcutMessage(nil)
+        }
         setIntentMessage(nil)
         refreshShortcutRowButtonStates()
     }

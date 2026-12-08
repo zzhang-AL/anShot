@@ -31,6 +31,7 @@ struct StatusBarMenuSnapshot {
     let isTopDockShelfEnabled: Bool
     var isTopDockShelfVisible: Bool = false
     var shelfItemCount: Int = 0
+    var shelfPlacement: TopDockShelfPlacement = .topNotch
     let isSelectionTranslateFloatingEnabled: Bool
 
     let captureShortcut: String?
@@ -40,6 +41,7 @@ struct StatusBarMenuSnapshot {
     let ocrTranslateShortcut: String?
     let selectionTranslateShortcut: String?
     let recordingShortcut: String?
+    var toggleShelfShortcut: String? = nil
 }
 
 /// 状态栏快捷面板动作回调集合。
@@ -67,6 +69,7 @@ struct StatusBarMenuActions {
 
     let onToggleTopDockShelf: () -> Void
     var onSetTopDockShelfEnabled: ((Bool) -> Void)? = nil
+    var onSelectTopDockShelfPlacement: ((TopDockShelfPlacement) -> Void)? = nil
     var onOpenShelfSettings: (() -> Void)? = nil
     let onOpenImageStudio: () -> Void
     let onStartDemoWhiteboard: () -> Void
@@ -727,7 +730,7 @@ private final class StatusBarPopoverRootView: NSView {
             shelfSubtitle = "已开启 · 点击展开"
         }
         let shelfTile = PopoverActionTile(
-            symbol: "menubar.dock.rectangle",
+            symbol: snapshot.shelfPlacement.symbolName,
             title: "灵动暂存坞",
             subtitle: shelfSubtitle,
             isStatusActive: snapshot.isTopDockShelfEnabled,
@@ -1007,12 +1010,34 @@ private final class StatusBarPopoverRootView: NSView {
         let menu = NSMenu()
         if snapshot.isTopDockShelfEnabled {
             let toggleVisibleTitle = snapshot.isTopDockShelfVisible ? "收起暂存坞" : "展开暂存坞"
-            let toggleVisibleSymbol = snapshot.isTopDockShelfVisible ? "chevron.up" : "menubar.dock.rectangle"
-            menu.addItem(makePopupMenuItem(title: toggleVisibleTitle, symbol: toggleVisibleSymbol, shortcut: nil) { [weak self] in
+            let toggleVisibleSymbol = snapshot.isTopDockShelfVisible ? "chevron.up" : snapshot.shelfPlacement.symbolName
+            menu.addItem(makePopupMenuItem(
+                title: toggleVisibleTitle,
+                symbol: toggleVisibleSymbol,
+                shortcut: snapshot.toggleShelfShortcut
+            ) { [weak self] in
                 self?.dismissHandler(true)
                 self?.actions.onToggleTopDockShelf()
             })
         }
+
+        let placementRoot = NSMenuItem(title: "显示位置（\(snapshot.shelfPlacement.displayName)）", action: nil, keyEquivalent: "")
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        placementRoot.image = NSImage(systemSymbolName: snapshot.shelfPlacement.symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg)
+        placementRoot.image?.isTemplate = true
+        let placementSubmenu = NSMenu()
+        for option in TopDockShelfPlacement.allCases {
+            let optionItem = makePopupMenuItem(title: option.displayName, symbol: option.symbolName, shortcut: nil) { [weak self] in
+                self?.dismissHandler(true)
+                self?.actions.onSelectTopDockShelfPlacement?(option)
+            }
+            optionItem.state = (option == snapshot.shelfPlacement) ? .on : .off
+            placementSubmenu.addItem(optionItem)
+        }
+        placementRoot.submenu = placementSubmenu
+        menu.addItem(placementRoot)
+
         let powerTitle = snapshot.isTopDockShelfEnabled ? "关闭灵动暂存坞" : "开启灵动暂存坞"
         let powerSymbol = snapshot.isTopDockShelfEnabled ? "power" : "checkmark.circle"
         let powerItem = makePopupMenuItem(title: powerTitle, symbol: powerSymbol, shortcut: nil) { [weak self] in
