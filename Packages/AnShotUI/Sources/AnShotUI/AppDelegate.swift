@@ -348,7 +348,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 按偏好启停多端加密同步引擎：关闭时彻底释放网络会话与无窗口存储，保持零后台占用。
-    private func syncShelfSyncState(forceRestart: Bool = false) {
+    private func syncShelfSyncState(forceRestart: Bool = false, seedPeerURL: String? = nil) {
         guard shelfSyncPreferences.isEnabled else {
             shelfSyncServiceStorage?.stop()
             shelfSyncServiceStorage = nil
@@ -403,10 +403,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             service = created
         }
 
+        if let seedPeerURL, !seedPeerURL.isEmpty {
+            service.addLANSeedPeerURL(seedPeerURL)
+        }
         if forceRestart {
             service.restart()
         } else {
             service.applyPreferences()
+        }
+        if let seedPeerURL, !seedPeerURL.isEmpty {
+            service.addLANSeedPeerURL(seedPeerURL)
         }
         NotificationCenter.default.post(name: Self.shelfSyncStateDidChangeNotification, object: nil)
     }
@@ -650,8 +656,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] note in
             let forceRestart = (note.userInfo?["restart"] as? Bool) ?? false
+            let seedPeerURL = note.userInfo?["seedPeerURL"] as? String
             Task { @MainActor [weak self] in
-                self?.syncShelfSyncState(forceRestart: forceRestart)
+                self?.syncShelfSyncState(forceRestart: forceRestart, seedPeerURL: seedPeerURL)
             }
         }
 

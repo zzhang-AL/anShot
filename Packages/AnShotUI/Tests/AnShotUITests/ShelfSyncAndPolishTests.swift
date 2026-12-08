@@ -865,17 +865,47 @@ struct ShelfSyncAndPolishTests {
         #expect(r4.1 == "pulled")
         #expect(String(data: r4.2, encoding: .utf8) == "Mac 新文本 3003")
 
-        // 3) 验证扫码引导页已清理用户不关心的内部术语并采用 shortcuts://import-shortcut 直跳快捷指令导入
+        // 3) 验证扫码引导页已清理用户不关心的内部术语，移除失效的 shortcuts://import-shortcut 并改为签名文件直下安装
         let (pairHTMLData, _) = try await URLSession.shared.data(from: URL(string: "\(base)/pair")!)
         let pairHTML = try #require(String(data: pairHTMLData, encoding: .utf8))
         #expect(!pairHTML.contains("$99"))
         #expect(!pairHTML.contains("证书"))
         #expect(!pairHTML.contains("认证"))
+        #expect(!pairHTML.contains("shortcuts://import-shortcut"), "不再使用 iOS 上会导致导入失败的 shortcuts://import-shortcut")
         #expect(pairHTML.contains("自动同步"))
-        #expect(pairHTML.contains("shortcuts://import-shortcut"))
+        #expect(pairHTML.contains("anShot-Sync.shortcut"))
         #expect(pairHTML.contains("/api/v1/shortcuts/prepare"))
 
-        // 4) 验证 /api/v1/shortcuts/prepare 预热签发短票据 → GET /api/v1/shortcuts/file/<ticket>.shortcut 返回合法 inline 快捷指令
+        // 4) 验证签名磁盘缓存秒回 + /api/v1/shortcuts/prepare 非阻塞快速响应 + GET/HEAD 返回 attachment 下载头
+        let cacheDir = workDir.appendingPathComponent("shortcut-cache", isDirectory: true)
+        IOSShortcutGenerator.setCacheDirectoryOverrideForTesting(cacheDir)
+        defer { IOSShortcutGenerator.setCacheDirectoryOverrideForTesting(nil) }
+
+        let scConfig = IOSShortcutConfig(serverURL: base, roomID: keys.roomID, authToken: keys.authToken)
+        // 4a) 缓存未命中且 waitMs=0 时必须立即非阻塞返回 pending + fallbackPath（绝不阻塞用户 17 秒）
+        var missReq = URLRequest(url: URL(string: "\(base)/api/v1/shortcuts/prepare")!)
+        missReq.httpMethod = "POST"
+        missReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        missReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "kind": "sync",
+            "url": base,
+            "room": keys.roomID,
+            "token": keys.authToken,
+            "waitMs": 0,
+        ])
+        let missStart = Date()
+        let (missData, missResp) = try await URLSession.shared.data(for: missReq)
+        let missElapsed = Date().timeIntervalSince(missStart)
+        #expect((missResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(missElapsed < 3.0, "缓存未命中且 waitMs=0 必须毫秒级返回，实际耗时 \(missElapsed)s")
+        let missObj = try #require(try JSONSerialization.jsonObject(with: missData) as? [String: Any])
+        #expect((missObj["fallbackPath"] as? String) == "/shortcuts/anShot-Sync.shortcut")
+
+        // 4b) 写入有效 AEA1 签名缓存后，/api/v1/shortcuts/prepare 必须 0ms 命中并返回 attachment + HEAD
+        let fakeSignedAEA = Data("AEA1".utf8) + Data(repeating: 0x42, count: 64)
+        IOSShortcutGenerator.seedCachedShortcutForTesting(kind: .sync, config: scConfig, data: fakeSignedAEA)
+        #expect(IOSShortcutGenerator.cachedSignedShortcut(kind: .sync, config: scConfig) == fakeSignedAEA)
+
         var prepReq = URLRequest(url: URL(string: "\(base)/api/v1/shortcuts/prepare")!)
         prepReq.httpMethod = "POST"
         prepReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -888,6 +918,7 @@ struct ShelfSyncAndPolishTests {
         let (prepData, prepResp) = try await URLSession.shared.data(for: prepReq)
         #expect((prepResp as? HTTPURLResponse)?.statusCode == 200)
         let prepObj = try #require(try JSONSerialization.jsonObject(with: prepData) as? [String: Any])
+        #expect((prepObj["ready"] as? Bool) == true)
         let ticketPath = try #require(prepObj["path"] as? String)
         #expect(ticketPath.hasPrefix("/api/v1/shortcuts/file/"))
         #expect(ticketPath.hasSuffix(".shortcut"))
@@ -896,8 +927,17 @@ struct ShelfSyncAndPolishTests {
         let fileHTTP = try #require(fileResp as? HTTPURLResponse)
         #expect(fileHTTP.statusCode == 200)
         #expect(fileHTTP.value(forHTTPHeaderField: "Content-Type") == "application/x-apple-shortcut")
-        #expect(fileHTTP.value(forHTTPHeaderField: "Content-Disposition")?.contains("inline") == true)
-        #expect(!fileData.isEmpty)
+        #expect(fileHTTP.value(forHTTPHeaderField: "Content-Disposition")?.contains("attachment") == true)
+        #expect(fileData == fakeSignedAEA)
+
+        var headReq = URLRequest(url: URL(string: "\(base)\(ticketPath)")!)
+        headReq.httpMethod = "HEAD"
+        let (headData, headResp) = try await URLSession.shared.data(for: headReq)
+        let headHTTP = try #require(headResp as? HTTPURLResponse)
+        #expect(headHTTP.statusCode == 200)
+        #expect(headData.isEmpty)
+        #expect(headHTTP.value(forHTTPHeaderField: "Content-Disposition")?.contains("attachment") == true)
+        #expect(headHTTP.value(forHTTPHeaderField: "Content-Length") == "\(fakeSignedAEA.count)")
     }
 
     @Test("Tailscale CGNAT 探测、双通道配对协议编码与端点解析")
@@ -921,15 +961,33 @@ struct ShelfSyncAndPolishTests {
         let mockLAN = [ShelfLANInterface(name: "en0", displayName: "主网络 (en0)", ipAddress: "192.168.31.20", priority: 0)]
         let mockTS = [ShelfLANInterface(name: "utun5", displayName: "Tailscale (utun5)", ipAddress: "100.88.12.34", priority: 0)]
 
-        // 2) 局域网优先 + 自部署兜底
+        // 2) 服务器为中心 + 局域网直传：公网服务器必须作为主中心，二维码页面宿主为公网域名（支持 5G/外网与局域网扫码）
         prefs.mode = .lanWithSelfHosted
         prefs.serverURL = "https://sync.example.com"
         prefs.serverAccessKey = "secret-key-01"
         let shEndpoints = try #require(prefs.resolvePairingEndpoints(activeLANPort: 8788, interfaces: mockLAN, tailscaleInterfaces: []))
-        #expect(shEndpoints.primaryURL == "http://192.168.31.20:8788")
-        #expect(shEndpoints.primaryAccessKey == "")
-        #expect(shEndpoints.fallbackURL == "https://sync.example.com")
-        #expect(shEndpoints.fallbackAccessKey == "secret-key-01")
+        #expect(shEndpoints.primaryURL == "https://sync.example.com")
+        #expect(shEndpoints.primaryAccessKey == "secret-key-01")
+        #expect(shEndpoints.fallbackURL == "http://192.168.31.20:8788")
+        #expect(shEndpoints.fallbackAccessKey == "")
+
+        let smartURL = try #require(ShelfSyncCrypto.smartPairingURL(
+            serverURL: shEndpoints.primaryURL,
+            passphrase: prefs.passphrase,
+            accessKey: shEndpoints.primaryAccessKey,
+            fallbackServerURL: shEndpoints.fallbackURL,
+            fallbackAccessKey: shEndpoints.fallbackAccessKey
+        ))
+        #expect(smartURL.absoluteString.hasPrefix("https://sync.example.com/pair#s="), "有公网服务器时扫码引导页必须托管在公网域名以支持外网扫码")
+
+        // 即使传入私网主地址 + 公网兜底地址，smartPairingURL 也必须自动将公网域名作为页面宿主
+        let legacyOrderSmart = try #require(ShelfSyncCrypto.smartPairingURL(
+            serverURL: "http://192.168.31.20:8788",
+            passphrase: prefs.passphrase,
+            fallbackServerURL: "https://sync.example.com",
+            fallbackAccessKey: "secret-key-01"
+        ))
+        #expect(legacyOrderSmart.absoluteString.hasPrefix("https://sync.example.com/pair#s="))
 
         let appURL = try #require(ShelfSyncCrypto.appPairingURL(
             serverURL: shEndpoints.primaryURL,
@@ -944,10 +1002,10 @@ struct ShelfSyncAndPolishTests {
         while b64.count % 4 != 0 { b64.append("=") }
         let jsonData = try #require(Data(base64Encoded: b64))
         let obj = try #require(try JSONSerialization.jsonObject(with: jsonData) as? [String: String])
-        #expect(obj["u"] == "http://192.168.31.20:8788")
-        #expect(obj["f"] == "https://sync.example.com")
-        #expect(obj["fk"] == "secret-key-01")
-        #expect(obj["k"] == nil)
+        #expect(obj["u"] == "https://sync.example.com")
+        #expect(obj["k"] == "secret-key-01")
+        #expect(obj["f"] == "http://192.168.31.20:8788")
+        #expect(obj["fk"] == nil)
 
         // 3) 局域网优先 + Tailscale 兜底（自动探测 + 自定义 MagicDNS / HTTPS）
         prefs.mode = .lanWithTailscale
@@ -1348,5 +1406,323 @@ struct ShelfSyncAndPolishTests {
         #expect(controller.isSyncSelfHostedGuideVisibleForTesting == true)
         #expect(controller.presentSyncQRPreviewForTesting(selfHosted: true) == true)
         #expect(controller.isDetailSheetPresentedForTesting == true)
+    }
+
+    @Test("纯局域网去中心化网状互联：两台无服务器 Mac 对等节点通过 Seed 发现并双向同步且零重复")
+    func decentralizedLanPeerMeshBidirectionalSync() async throws {
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let (defA, suiteA) = try makeDefaults()
+        let (defB, suiteB) = try makeDefaults()
+        defer {
+            defA.removePersistentDomain(forName: suiteA)
+            defB.removePersistentDomain(forName: suiteB)
+        }
+
+        let pbA = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.meshA.\(UUID().uuidString)"))
+        let pbB = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.meshB.\(UUID().uuidString)"))
+        let storeA = ClipboardHistoryStore(directory: workDir.appendingPathComponent("meshA"), userDefaults: defA, pasteboard: pbA)
+        let storeB = ClipboardHistoryStore(directory: workDir.appendingPathComponent("meshB"), userDefaults: defB, pasteboard: pbB)
+
+        let sharedPass = ShelfSyncCrypto.generateStrongPassphrase()
+        let prefsA = ShelfSyncPreferences(defaults: defA)
+        prefsA.isEnabled = true
+        prefsA.mode = .lan
+        prefsA.passphrase = sharedPass
+        prefsA.deviceName = "Mac Peer A"
+        prefsA.autoCopyRemoteToPasteboard = false
+
+        let prefsB = ShelfSyncPreferences(defaults: defB)
+        prefsB.isEnabled = true
+        prefsB.mode = .lan
+        prefsB.passphrase = sharedPass
+        prefsB.deviceName = "Mac Peer B"
+        prefsB.autoCopyRemoteToPasteboard = false
+
+        let serviceA = ShelfSyncService(preferences: prefsA, store: storeA)
+        serviceA.bonjourEnabledForLAN = false
+        serviceA.lanPortOverrideForTesting = 0
+        let serviceB = ShelfSyncService(preferences: prefsB, store: storeB)
+        serviceB.bonjourEnabledForLAN = false
+        serviceB.lanPortOverrideForTesting = 0
+        defer {
+            serviceA.stop()
+            serviceB.stop()
+        }
+
+        serviceA.applyPreferences()
+        serviceB.applyPreferences()
+        for _ in 0..<60 {
+            if serviceA.activeLANPort > 0 && serviceB.activeLANPort > 0 && serviceA.state.isConnected && serviceB.state.isConnected {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(serviceA.activeLANPort > 0 && serviceB.activeLANPort > 0)
+
+        // 双向添加对等 Seed（模拟 Bonjour 互发现，两节点无主从之分）
+        serviceA.addLANSeedPeerURL("http://127.0.0.1:\(serviceB.activeLANPort)")
+        serviceB.addLANSeedPeerURL("http://127.0.0.1:\(serviceA.activeLANPort)")
+
+        for _ in 0..<80 {
+            if serviceA.connectedLANMeshPeersForTesting.count + serviceB.connectedLANMeshPeersForTesting.count >= 1 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(
+            serviceA.connectedLANMeshPeersForTesting.count + serviceB.connectedLANMeshPeersForTesting.count >= 1,
+            "同房间对等节点应通过 HMAC 校验自动建立去中心化长连接"
+        )
+
+        let textFromA = "去中心化节点A消息-\(UUID().uuidString.prefix(8))"
+        _ = storeA.addText(textFromA)
+        for _ in 0..<60 {
+            if storeB.items.contains(where: { $0.textContent == textFromA }) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(storeB.items.filter { $0.textContent == textFromA }.count == 1)
+
+        let textFromB = "去中心化节点B消息-\(UUID().uuidString.prefix(8))"
+        _ = storeB.addText(textFromB)
+        for _ in 0..<60 {
+            if storeA.items.contains(where: { $0.textContent == textFromB }) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(storeA.items.filter { $0.textContent == textFromB }.count == 1)
+    }
+
+    @Test("服务器断网自动局域网兜底与恢复对账：无需手动切换模式，断网自动拉起局域网网格，恢复后 Manifest 自动回补离线条目")
+    func serverOutageAutoFailoverToLanMeshAndReconcileOnRecovery() async throws {
+        _ = NSApplication.shared
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        // 1) 启动独立中继模拟公网中心服务器
+        let centralRelay1 = ShelfLANRelayServer(
+            blobDirectory: workDir.appendingPathComponent("central-1"),
+            bonjourServiceName: nil
+        )
+        let centralPort = try await centralRelay1.start(preferredPort: 0)
+        var centralRelay1Stopped = false
+        defer { if !centralRelay1Stopped { centralRelay1.stop() } }
+        let centralURL = "http://127.0.0.1:\(centralPort)"
+
+        let (defMac, suiteMac) = try makeDefaults()
+        let (defPeer, suitePeer) = try makeDefaults()
+        let (def5G, suite5G) = try makeDefaults()
+        defer {
+            defMac.removePersistentDomain(forName: suiteMac)
+            defPeer.removePersistentDomain(forName: suitePeer)
+            def5G.removePersistentDomain(forName: suite5G)
+        }
+
+        let pbMac = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.failover.mac.\(UUID().uuidString)"))
+        let pbPeer = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.failover.peer.\(UUID().uuidString)"))
+        let pb5G = NSPasteboard(name: NSPasteboard.Name("com.anshot.test.failover.5g.\(UUID().uuidString)"))
+        let storeMac = ClipboardHistoryStore(directory: workDir.appendingPathComponent("mac"), userDefaults: defMac, pasteboard: pbMac)
+        let storePeer = ClipboardHistoryStore(directory: workDir.appendingPathComponent("peer"), userDefaults: defPeer, pasteboard: pbPeer)
+        let store5G = ClipboardHistoryStore(directory: workDir.appendingPathComponent("5g"), userDefaults: def5G, pasteboard: pb5G)
+
+        let sharedPass = ShelfSyncCrypto.generateStrongPassphrase()
+
+        // 2) 启动同局域网对等节点（模拟 Wi-Fi 下的另一台 Mac / Android 兜底节点）
+        let prefsPeer = ShelfSyncPreferences(defaults: defPeer)
+        prefsPeer.isEnabled = true
+        prefsPeer.mode = .lan
+        prefsPeer.passphrase = sharedPass
+        prefsPeer.deviceName = "同网段兜底节点"
+        prefsPeer.autoCopyRemoteToPasteboard = false
+        let servicePeer = ShelfSyncService(preferences: prefsPeer, store: storePeer)
+        servicePeer.bonjourEnabledForLAN = false
+        servicePeer.lanPortOverrideForTesting = 0
+        servicePeer.applyPreferences()
+        defer { servicePeer.stop() }
+
+        for _ in 0..<60 {
+            if servicePeer.activeLANPort > 0 && servicePeer.state.isConnected { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(servicePeer.activeLANPort > 0)
+
+        // 3) 主 Mac 以「服务器中心 + 自动局域网加速与断网兜底」启动
+        let prefsMac = ShelfSyncPreferences(defaults: defMac)
+        prefsMac.isEnabled = true
+        prefsMac.mode = .lanWithSelfHosted
+        prefsMac.serverURL = centralURL
+        prefsMac.passphrase = sharedPass
+        prefsMac.deviceName = "主 Mac"
+        prefsMac.autoCopyRemoteToPasteboard = false
+        let serviceMac = ShelfSyncService(preferences: prefsMac, store: storeMac)
+        serviceMac.bonjourEnabledForLAN = false
+        serviceMac.lanPortOverrideForTesting = 0
+        serviceMac.addLANSeedPeerURL("http://127.0.0.1:\(servicePeer.activeLANPort)")
+        serviceMac.applyPreferences()
+        defer { serviceMac.stop() }
+
+        for _ in 0..<80 {
+            if serviceMac.fallbackConnected && serviceMac.activeLANPort > 0 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(serviceMac.fallbackConnected, "服务器在线时应建立服务器中心长连接")
+        #expect(!serviceMac.isLANFailoverActive, "服务器在线时不得误触发局域网兜底网格")
+
+        // 4) 模拟公网中心服务器宕机 -> 主 Mac 应自动切入局域网兜底网格并连上同网段节点（零手动切换）
+        centralRelay1.stop()
+        centralRelay1Stopped = true
+
+        for _ in 0..<100 {
+            if serviceMac.isLANFailoverActive && !serviceMac.connectedLANMeshPeersForTesting.isEmpty {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(serviceMac.isLANFailoverActive, "服务器断连后应自动激活局域网兜底")
+        try #require(!serviceMac.connectedLANMeshPeersForTesting.isEmpty, "兜底网格应自动连上同网段节点")
+
+        // 断网期间在主 Mac 和对等节点各自新增离线内容，验证局域网内即时互通
+        let offlineMacText = "断网期间Mac消息-\(UUID().uuidString.prefix(8))"
+        _ = storeMac.addText(offlineMacText)
+        let offlinePeerText = "断网期间对等消息-\(UUID().uuidString.prefix(8))"
+        _ = storePeer.addText(offlinePeerText)
+
+        for _ in 0..<80 {
+            let peerGot = storePeer.items.contains { $0.textContent == offlineMacText }
+            let macGot = storeMac.items.contains { $0.textContent == offlinePeerText }
+            if peerGot && macGot { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(storePeer.items.contains { $0.textContent == offlineMacText }, "断网兜底期间对等节点应实时收到 Mac 文本")
+        #expect(storeMac.items.contains { $0.textContent == offlinePeerText }, "断网兜底期间 Mac 应实时收到对等节点文本")
+
+        // 5) 模拟公网中心服务器重启恢复（全新空房间）-> 主 Mac 应自动回切服务器、退出局域网兜底并通过 Manifest 自动回补断网期间的离线记录
+        let centralRelay2 = ShelfLANRelayServer(
+            blobDirectory: workDir.appendingPathComponent("central-2"),
+            bonjourServiceName: nil
+        )
+        let recoveredPort = try await centralRelay2.startOnExactPortForTesting(centralPort)
+        defer { centralRelay2.stop() }
+        try #require(recoveredPort == centralPort, "测试恢复中继应绑定回原端口")
+
+        // 等待主 Mac 自动探测并回切（或由退避重连自动恢复）
+        for _ in 0..<160 {
+            if serviceMac.fallbackConnected && !serviceMac.isLANFailoverActive {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(serviceMac.fallbackConnected, "服务器恢复后应自动重连回服务器中心")
+        #expect(!serviceMac.isLANFailoverActive, "服务器恢复后应自动关闭局域网兜底网格")
+
+        // 启动第 3 台纯公网 5G 设备连上恢复后的服务器，验证断网期间的离线数据已由 Manifest 自动补齐到服务器
+        let prefs5G = ShelfSyncPreferences(defaults: def5G)
+        prefs5G.isEnabled = true
+        prefs5G.mode = .selfHosted
+        prefs5G.serverURL = centralURL
+        prefs5G.passphrase = sharedPass
+        prefs5G.deviceName = "5G 验证手机"
+        prefs5G.autoCopyRemoteToPasteboard = false
+        let service5G = ShelfSyncService(preferences: prefs5G, store: store5G)
+        service5G.applyPreferences()
+        defer { service5G.stop() }
+
+        for _ in 0..<100 {
+            let gotMacOffline = store5G.items.contains { $0.textContent == offlineMacText }
+            let gotPeerOffline = store5G.items.contains { $0.textContent == offlinePeerText }
+            if gotMacOffline && gotPeerOffline { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(store5G.items.contains { $0.textContent == offlineMacText }, "服务器恢复后 5G 设备应自动拿到断网期间 Mac 的离线消息")
+        #expect(store5G.items.contains { $0.textContent == offlinePeerText }, "服务器恢复后 5G 设备应自动拿到断网期间同局域网对等节点的消息")
+    }
+
+    @Test("粘性删除墓碑、大小写无关 UUID 匹配与客户端孤立删除跳过")
+    func stickyDeleteTombstoneAndCaseInsensitiveManifestReconcile() async throws {
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let relay = ShelfLANRelayServer(
+            blobDirectory: workDir.appendingPathComponent("sticky-blobs"),
+            bonjourServiceName: nil
+        )
+        let port = try await relay.start(preferredPort: 0)
+        defer { relay.stop() }
+
+        let keys = ShelfSyncCrypto.deriveKeys(passphrase: ShelfSyncCrypto.generateStrongPassphrase())
+        let wsURL = try #require(URL(string: "ws://127.0.0.1:\(port)/ws?room=\(keys.roomID)&token=\(keys.authToken)&deviceId=test-sticky-a&platform=macos"))
+        let ws = URLSession.shared.webSocketTask(with: wsURL)
+        ws.resume()
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        func readJSON() async throws -> [String: Any] {
+            let msg = try await ws.receive()
+            let data: Data
+            switch msg {
+            case .string(let s): data = Data(s.utf8)
+            case .data(let d): data = d
+            @unknown default: data = Data()
+            }
+            return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        // 读取初始 hello
+        let hello = try await readJSON()
+        #expect((hello["type"] as? String) == "hello")
+
+        let sharedUpper = "550E8400-E29B-41D4-A716-4466554400AA"
+        let deletedID = "deleted-sticky-item"
+
+        // 推送 1 条正常记录 + 1 条删除墓碑 + 1 次更高时间戳尝试复活已删条目
+        let push1 = try JSONSerialization.data(withJSONObject: [
+            "type": "push",
+            "item": ["id": sharedUpper, "op": "upsert", "encrypted": false, "payload": "ok", "createdAt": 1000]
+        ])
+        try await ws.send(.string(String(decoding: push1, as: UTF8.self)))
+
+        let pushDel = try JSONSerialization.data(withJSONObject: [
+            "type": "push",
+            "item": ["id": deletedID, "op": "delete", "encrypted": false, "payload": "", "createdAt": 2500]
+        ])
+        try await ws.send(.string(String(decoding: pushDel, as: UTF8.self)))
+
+        let pushZombie = try JSONSerialization.data(withJSONObject: [
+            "type": "push",
+            "item": ["id": deletedID, "op": "upsert", "encrypted": false, "payload": "zombie", "createdAt": 9999]
+        ])
+        try await ws.send(.string(String(decoding: pushZombie, as: UTF8.self)))
+
+        // 等服务端顺序处理后再发送 manifest（使用小写 UUID + 更高时间戳的已删项 + 客户端孤立 delete + 客户端独有 upsert）
+        try await Task.sleep(for: .milliseconds(80))
+        let manifestReq = try JSONSerialization.data(withJSONObject: [
+            "type": "manifest",
+            "manifest": [
+                ["id": sharedUpper.lowercased(), "updatedAt": 1000, "op": "upsert"],
+                ["id": deletedID, "updatedAt": 9999, "op": "upsert"],
+                ["id": "client-orphan-del", "updatedAt": 4000, "op": "delete"],
+                ["id": "client-only-live", "updatedAt": 3000, "op": "upsert"],
+            ]
+        ])
+        try await ws.send(.string(String(decoding: manifestReq, as: UTF8.self)))
+
+        var reconcileResp: [String: Any]?
+        for _ in 0..<8 {
+            let msg = try await readJSON()
+            if (msg["type"] as? String) == "reconcile" {
+                reconcileResp = msg
+                break
+            }
+        }
+        let rec = try #require(reconcileResp, "应收到 reconcile 响应")
+        let items = rec["items"] as? [[String: Any]] ?? []
+        let byID = Dictionary(uniqueKeysWithValues: items.compactMap { obj -> (String, [String: Any])? in
+            guard let id = obj["id"] as? String else { return nil }
+            return (id, obj)
+        })
+        #expect(byID[sharedUpper] == nil, "大小写无关已同步条目不应重复下发")
+        #expect((byID[deletedID]?["op"] as? String) == "delete", "粘性删除墓碑即使面对更高时间戳也不得复活")
+
+        let missingIDs = rec["missingIds"] as? [String] ?? []
+        #expect(missingIDs == ["client-only-live"], "客户端孤立 delete 墓碑不得进入 missingIds")
     }
 }

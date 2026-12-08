@@ -561,6 +561,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     private let receiveDirectory: URL
     private let webRootURL: URL?
     private let bonjourServiceName: String?
+    private let hostDeviceID: String
 
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: LANConnection] = [:]
@@ -737,6 +738,21 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         queue.sync { !isStopped && listener != nil }
     }
 
+    /// 当前已入站连接到本机中继的远端设备 ID 集合（用于去中心化局域网对等连接去重）。
+    public var connectedPeerDeviceIDs: Set<String> {
+        queue.sync {
+            var ids = Set<String>()
+            for roomClients in wsClientsByRoom.values {
+                for client in roomClients.values {
+                    if !client.wsDeviceID.isEmpty {
+                        ids.insert(client.wsDeviceID)
+                    }
+                }
+            }
+            return ids
+        }
+    }
+
     /// 仅用于测试验证防休眠活动计数是否在传输结束后彻底归零。
     internal var hasActiveSleepAssertionForTesting: Bool {
         queue.sync { sleepAssertionToken != nil }
@@ -757,7 +773,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         bonjourServiceName: String? = Host.current().localizedName,
         pairedRoomID: String? = nil,
         pairedAuthToken: String? = nil,
-        allowPublicIPv6Connections: Bool = false
+        allowPublicIPv6Connections: Bool = false,
+        hostDeviceID: String = ""
     ) {
         if let blobDirectory {
             self.blobDirectory = blobDirectory
@@ -777,6 +794,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         }
         self.webRootURL = webRootURL ?? ShelfLANNetworkInspector.locateBundledWebRoot()
         self.bonjourServiceName = bonjourServiceName
+        self.hostDeviceID = hostDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.allowPublicIPv6Storage = allowPublicIPv6Connections
         if let rid = pairedRoomID?.trimmingCharacters(in: .whitespacesAndNewlines),
            let tok = pairedAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -824,6 +842,11 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             }
         }
         throw lastError
+    }
+
+    /// 仅供单元测试在模拟服务器停机重启时复用同一端口（绕过 kernel TIME_WAIT 端口顺延）。
+    internal func startOnExactPortForTesting(_ port: UInt16) async throws -> UInt16 {
+        try await startOnPort(port)
     }
 
     /// 精确探测本机 TCP 端口是否已被任何进程（包括仅绑 IPv4/IPv6 loopback 或通配地址的服务）监听占用。
@@ -1322,6 +1345,9 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                    Self.isValidDiscoveryNonce(nonce)
                 {
                     obj["roomProof"] = Self.computeDiscoveryProof(roomID: queryRoom, authToken: tok, nonce: nonce)
+                    if !hostDeviceID.isEmpty {
+                        obj["deviceId"] = hostDeviceID
+                    }
                 }
             }
             client.sendJSON(status: 200, object: obj)
@@ -1362,7 +1388,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
         if path.hasPrefix("/api/v1/shortcuts/file/") {
             let filePart = String(path.dropFirst("/api/v1/shortcuts/file/".count))
-            handleShortcutTicketFile(filePart, on: client)
+            handleShortcutTicketFile(req, filePart: filePart, on: client)
             return
         }
 
@@ -1423,7 +1449,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             client.sendRedirect(location: "/pair")
             return
         }
-        serveStaticPairingPage(path: path, on: client)
+        serveStaticPairingPage(req, path: path, on: client)
     }
 
     // MARK: WebSocket 升级与实时消息处理
@@ -1471,7 +1497,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             items: items,
             ts: Self.epochMsNow(),
             directEndpoints: directEndpoints.isEmpty ? nil : directEndpoints,
-            lanHostName: lanHostName
+            lanHostName: lanHostName,
+            hostDeviceId: hostDeviceID.isEmpty ? nil : hostDeviceID
         )
         if let data = try? JSONEncoder().encode(hello) {
             client.sendWSText(data)
@@ -1497,6 +1524,25 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             let (items, curSeq) = listEnvelopesSince(roomID: roomID, sinceSeq: inbound.since ?? 0, limit: 100)
             let snap = LANWSOutbound(type: "snapshot", seq: curSeq, peers: peers, item: nil, items: items, ts: nil)
             if let out = try? JSONEncoder().encode(snap) {
+                client.sendWSText(out)
+            }
+
+        case "manifest":
+            let (toClient, missingIDs, curSeq) = reconcile(
+                roomID: roomID,
+                clientManifest: inbound.manifest ?? [],
+                maxItems: 100
+            )
+            let resp = LANWSOutbound(
+                type: "reconcile",
+                seq: curSeq,
+                peers: peers,
+                item: nil,
+                items: toClient,
+                ts: Self.epochMsNow(),
+                missingIds: missingIDs.isEmpty ? nil : missingIDs
+            )
+            if let out = try? JSONEncoder().encode(resp) {
                 client.sendWSText(out)
             }
 
@@ -1526,12 +1572,14 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             if (env.originDeviceName ?? "").isEmpty { env.originDeviceName = client.wsDeviceName }
             if (env.platform ?? "").isEmpty { env.platform = client.wsPlatform }
 
-            let saved = appendEnvelope(roomID: roomID, envelope: env)
+            let (saved, changed) = appendEnvelope(roomID: roomID, envelope: env)
             let ack = LANWSOutbound(type: "ack", seq: saved.seq, peers: nil, item: saved, items: nil, ts: nil)
             if let ackData = try? JSONEncoder().encode(ack) {
                 client.sendWSText(ackData)
             }
-            broadcastEvent(roomID: roomID, saved: saved, exclude: client.id)
+            if changed {
+                broadcastEvent(roomID: roomID, saved: saved, exclude: client.id)
+            }
 
         default:
             break
@@ -1560,8 +1608,10 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 return
             }
             if env.id.isEmpty { env.id = UUID().uuidString }
-            let saved = appendEnvelope(roomID: roomID, envelope: env)
-            broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+            let (saved, changed) = appendEnvelope(roomID: roomID, envelope: env)
+            if changed {
+                broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+            }
             if let body = try? JSONEncoder().encode(saved) {
                 client.sendHTTP(status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: body)
             }
@@ -1597,8 +1647,10 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             contentType: nil,
             createdAt: Self.epochMsNow()
         )
-        let saved = appendEnvelope(roomID: roomID, envelope: env)
-        broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+        let (saved, changed) = appendEnvelope(roomID: roomID, envelope: env)
+        if changed {
+            broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+        }
         if let body = try? JSONEncoder().encode(saved) {
             client.sendHTTP(status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: body)
         }
@@ -2270,7 +2322,10 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         return (kind, roomID, authToken, config)
     }
 
-    /// 预热并签发一次性短票据路径，供 iPhone 通过 `shortcuts://import-shortcut?url=...` 0ms 直跳快捷指令 App 导入（不弹 Safari 下载框）。
+    /// 极速准备快捷指令下载票据：
+    /// - 命中内存/磁盘缓存时 0ms 直接返回预填版 `.shortcut` 票据；
+    /// - 未命中缓存时在后台静默预热签名，仅等待极短窗口（默认 1200ms，可通过 `waitMs` 覆盖），
+    ///   超时立即返回 `pending: true` 与 0ms 可用的预签名通用模板路径，绝不让 iPhone 卡在「正在准备快捷指令…」15~30 秒。
     private func handleShortcutPrepare(_ req: LANHTTPRequest, on client: LANConnection) {
         let ip = client.remoteIP
         if authRateLimiter.isBlocked(ip: ip) {
@@ -2288,42 +2343,107 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         }
         authRateLimiter.reset(ip: ip)
 
-        let fallbackRoot = webRootURL
         let kind = parsed.kind
         let config = parsed.config
-        shortcutSignQueue.async { [weak self] in
-            let data: Data?
-            if let signed = try? IOSShortcutGenerator.generateSignedShortcut(kind: kind, config: config) {
-                data = signed
-            } else if let fallback = fallbackRoot?
-                .appendingPathComponent("shortcuts", isDirectory: true)
-                .appendingPathComponent(kind.filename),
-                let bundled = try? Data(contentsOf: fallback)
-            {
-                data = bundled
-            } else {
-                data = nil
-            }
 
-            guard let server = self else { return }
-            server.queue.async { [weak server] in
-                guard let server, let data, !data.isEmpty else {
-                    client.sendHTTP(status: 500, reason: "Internal Server Error", contentType: "text/plain; charset=utf-8", body: Data("shortcut preparation failed".utf8))
-                    return
-                }
-                let ticket = server.storePreparedShortcutTicket(data: data, filename: kind.filename)
-                client.sendJSON(status: 200, object: [
-                    "ready": true,
-                    "ticket": ticket,
-                    "path": "/api/v1/shortcuts/file/\(ticket).shortcut",
-                    "filename": kind.filename,
-                ])
+        // 1) 0ms 缓存直出（内存 + 磁盘持久化缓存）
+        if let cached = IOSShortcutGenerator.cachedSignedShortcut(kind: kind, config: config) {
+            let ticket = storePreparedShortcutTicket(data: cached, filename: kind.filename)
+            client.sendJSON(status: 200, object: [
+                "ready": true,
+                "cached": true,
+                "ticket": ticket,
+                "path": "/api/v1/shortcuts/file/\(ticket).shortcut",
+                "filename": kind.filename,
+            ])
+            return
+        }
+
+        // 2) 解析可选短等待窗口（默认 1200ms，兼容单元测试传 waitMs=0 或更长超时）
+        var waitMs = 1200
+        if let rawWait = req.query["waitMs"], let parsedWait = Int(rawWait) {
+            waitMs = min(max(parsedWait, 0), 25_000)
+        } else if !req.body.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+                  let jsonWait = obj["waitMs"] as? Int
+        {
+            waitMs = min(max(jsonWait, 0), 25_000)
+        }
+
+        let fallbackPath = "/shortcuts/\(kind.filename)"
+        guard IOSShortcutGenerator.isSystemSignerAvailable else {
+            client.sendJSON(status: 200, object: [
+                "ready": false,
+                "pending": false,
+                "fallbackPath": fallbackPath,
+                "filename": kind.filename,
+            ])
+            return
+        }
+
+        // 3) 若 waitMs == 0，仅触发后台预热并立刻返回 pending，不阻塞等待也不持有连接
+        if waitMs <= 0 {
+            IOSShortcutGenerator.prewarmSignedShortcut(kind: kind, config: config)
+            client.sendJSON(status: 200, object: [
+                "ready": false,
+                "pending": true,
+                "fallbackPath": fallbackPath,
+                "filename": kind.filename,
+            ])
+            return
+        }
+
+        // 4) 触发后台非阻塞签名预热（落盘缓存），仅在短窗口内等待；未完成则立即返回通用模板路径零等待
+        final class ReplyGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var replied = false
+            func tryClaim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if replied { return false }
+                replied = true
+                return true
             }
+        }
+        let gate = ReplyGate()
+
+        IOSShortcutGenerator.prewarmSignedShortcut(kind: kind, config: config) { [weak self, weak client] signedData in
+            guard gate.tryClaim(), let server = self, let client else { return }
+            server.queue.async { [weak server, weak client] in
+                guard let server, let client else { return }
+                if let signedData, !signedData.isEmpty {
+                    let ticket = server.storePreparedShortcutTicket(data: signedData, filename: kind.filename)
+                    client.sendJSON(status: 200, object: [
+                        "ready": true,
+                        "cached": false,
+                        "ticket": ticket,
+                        "path": "/api/v1/shortcuts/file/\(ticket).shortcut",
+                        "filename": kind.filename,
+                    ])
+                } else {
+                    client.sendJSON(status: 200, object: [
+                        "ready": false,
+                        "pending": false,
+                        "fallbackPath": fallbackPath,
+                        "filename": kind.filename,
+                    ])
+                }
+            }
+        }
+
+        queue.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak client] in
+            guard gate.tryClaim(), let client else { return }
+            client.sendJSON(status: 200, object: [
+                "ready": false,
+                "pending": true,
+                "fallbackPath": fallbackPath,
+                "filename": kind.filename,
+            ])
         }
     }
 
-    /// 供 iPhone 快捷指令 App 拉取已预热签名的 `.shortcut` 二进制（内存直出，毫秒级响应，不暴露任何房间令牌）。
-    private func handleShortcutTicketFile(_ filePart: String, on client: LANConnection) {
+    /// 供 iPhone Safari 下载已预热签名的 `.shortcut` 二进制（支持 HEAD/GET，attachment 头确保 Safari 弹出原生下载而非乱码预览）。
+    private func handleShortcutTicketFile(_ req: LANHTTPRequest, filePart: String, on client: LANConnection) {
         let ticket = filePart.hasSuffix(".shortcut")
             ? String(filePart.dropLast(".shortcut".count))
             : filePart
@@ -2332,13 +2452,23 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             client.sendHTTP(status: 404, reason: "Not Found", contentType: "text/plain; charset=utf-8", body: Data("ticket expired".utf8))
             return
         }
+        let headers: [String: String] = [
+            "Content-Type": "application/x-apple-shortcut",
+            "Content-Length": "\(entry.data.count)",
+            "Content-Disposition": "attachment; filename=\"\(entry.filename)\"",
+            "Cache-Control": "no-store",
+        ]
+        if req.method == "HEAD" {
+            client.sendHTTPHeadOnly(status: 200, reason: "OK", headers: headers)
+            return
+        }
         client.sendHTTP(
             status: 200,
             reason: "OK",
             contentType: "application/x-apple-shortcut",
             body: entry.data,
             extraHeaders: [
-                "Content-Disposition": "inline; filename=\"\(entry.filename)\"",
+                "Content-Disposition": "attachment; filename=\"\(entry.filename)\"",
                 "Cache-Control": "no-store",
             ]
         )
@@ -2408,7 +2538,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                     contentType: "application/x-apple-shortcut",
                     body: data,
                     extraHeaders: [
-                        "Content-Disposition": "inline; filename=\"\(kind.filename)\"",
+                        "Content-Disposition": "attachment; filename=\"\(kind.filename)\"",
                         "Cache-Control": "no-store",
                     ]
                 )
@@ -2615,7 +2745,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 createdAtMs: nowMs
             )
             let payloadStr = (try? String(data: JSONEncoder().encode(payloadObj), encoding: .utf8)) ?? "{}"
-            let saved = appendEnvelope(
+            let (saved, changed) = appendEnvelope(
                 roomID: roomID,
                 envelope: SyncEnvelopeDTO(
                     seq: nil,
@@ -2634,7 +2764,9 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                 )
             )
             recordLastShortcutPush(roomID: roomID, fingerprint: item.fingerprint, envelope: saved)
-            broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+            if changed {
+                broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+            }
             return saved
         }
 
@@ -2647,7 +2779,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             createdAtMs: nowMs
         )
         let payloadStr = (try? String(data: JSONEncoder().encode(payloadObj), encoding: .utf8)) ?? "{}"
-        let saved = appendEnvelope(
+        let (saved, changed) = appendEnvelope(
             roomID: roomID,
             envelope: SyncEnvelopeDTO(
                 seq: nil,
@@ -2666,7 +2798,9 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             )
         )
         recordLastShortcutPush(roomID: roomID, fingerprint: item.fingerprint, envelope: saved)
-        broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+        if changed {
+            broadcastEvent(roomID: roomID, saved: saved, exclude: nil)
+        }
         return saved
     }
 
@@ -2823,7 +2957,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
     // MARK: 智能配对引导页与预签名快捷指令静态服务
 
-    private func serveStaticPairingPage(path: String, on client: LANConnection) {
+    private func serveStaticPairingPage(_ req: LANHTTPRequest, path: String, on client: LANConnection) {
         var rel = path
         if rel == "/" || rel == "/pair" || rel == "/pair/" {
             rel = "pair.html"
@@ -2863,9 +2997,17 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             mime = "text/css; charset=utf-8"
         case "shortcut":
             mime = "application/x-apple-shortcut"
-            extra["Content-Disposition"] = "inline; filename=\"\(target.lastPathComponent)\""
+            extra["Content-Disposition"] = "attachment; filename=\"\(target.lastPathComponent)\""
+            extra["Cache-Control"] = "no-store"
         default:
             mime = "application/octet-stream"
+        }
+        if req.method == "HEAD" {
+            var headHeaders = extra
+            headHeaders["Content-Type"] = mime
+            headHeaders["Content-Length"] = "\(data.count)"
+            client.sendHTTPHeadOnly(status: 200, reason: "OK", headers: headHeaders)
+            return
         }
         client.sendHTTP(status: 200, reason: "OK", contentType: mime, body: data, extraHeaders: extra)
     }
@@ -2901,19 +3043,69 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         return Self.constantTimeEquals(existing.authToken, authToken)
     }
 
-    private func appendEnvelope(roomID: String, envelope: SyncEnvelopeDTO) -> SyncEnvelopeDTO {
+    /// 本地零延迟写入加密 Blob 到本机局域网中继缓存（供同 Wi-Fi 设备直拉，不绕公网）。
+    public func saveLocalEncryptedBlob(roomID: String, blobID: String, data: Data) {
+        guard Self.isSafeIDStatic(roomID), Self.isSafeIDStatic(blobID), !data.isEmpty else { return }
+        let fileURL = blobFileURL(roomID: roomID, blobID: blobID)
+        queue.async {
+            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    /// 本地零延迟读取本机局域网中继已收到的加密 Blob（请在后台线程调用，经串行队列与写入/淘汰互斥）。
+    public func readLocalEncryptedBlob(roomID: String, blobID: String) -> Data? {
+        guard Self.isSafeIDStatic(roomID), Self.isSafeIDStatic(blobID) else { return nil }
+        let fileURL = blobFileURL(roomID: roomID, blobID: blobID)
+        return queue.sync {
+            try? Data(contentsOf: fileURL)
+        }
+    }
+
+    private func appendEnvelope(roomID: String, envelope: SyncEnvelopeDTO) -> (SyncEnvelopeDTO, Bool) {
         var room = rooms[roomID] ?? LANRoomState(roomID: roomID, authToken: "")
-        room.nextSeq += 1
         var env = envelope
-        env.seq = room.nextSeq
         env.room = roomID
+        env.id = env.id.trimmingCharacters(in: .whitespacesAndNewlines)
         if (env.createdAt ?? 0) <= 0 { env.createdAt = Self.epochMsNow() }
         if (env.op ?? "").isEmpty { env.op = "upsert" }
 
+        // 粘性删除墓碑 + 抗时钟偏差删除 + 重复内容抑制（ID 大小写无关匹配）：
+        // 1. 已删除墓碑不可被任何非 delete 信封复活；
+        // 2. 删除操作即使存在设备时钟偏差也强制生效，并将时间戳钳制为 >= 旧记录；
+        // 3. 过期或完全重复写入返回 changed=false，防止局域网网格回环广播。
+        let canonEnvID = env.id.lowercased()
+        if !canonEnvID.isEmpty,
+           let existing = room.envelopes.first(where: { $0.id.lowercased() == canonEnvID })
+        {
+            let oldTs = existing.createdAt ?? 0
+            let newTs = env.createdAt ?? 0
+            let oldOp = (existing.op ?? "").isEmpty ? "upsert" : (existing.op ?? "upsert")
+            let newOp = (env.op ?? "").isEmpty ? "upsert" : (env.op ?? "upsert")
+            if oldOp == "delete" {
+                return (existing, false)
+            }
+            if newOp == "delete" {
+                if newTs < oldTs {
+                    env.createdAt = oldTs
+                }
+            } else {
+                if newTs < oldTs {
+                    return (existing, false)
+                }
+                if newTs == oldTs && existing.payload == env.payload && existing.blobId == env.blobId {
+                    return (existing, false)
+                }
+            }
+        }
+
+        room.nextSeq += 1
+        env.seq = room.nextSeq
+
         // 同 ID 去重保留最新一条，避免重复置顶/收藏积压
-        if !env.id.isEmpty {
+        if !canonEnvID.isEmpty {
             room.envelopes.removeAll { old in
-                if old.id == env.id {
+                if old.id.lowercased() == canonEnvID {
                     if let oldBlob = old.blobId, !oldBlob.isEmpty, oldBlob != env.blobId {
                         try? FileManager.default.removeItem(at: blobFileURL(roomID: roomID, blobID: oldBlob))
                     }
@@ -2930,7 +3122,89 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             }
         }
         rooms[roomID] = room
-        return env
+        return (env, true)
+    }
+
+    private func reconcile(
+        roomID: String,
+        clientManifest: [LANManifestEntry],
+        maxItems: Int
+    ) -> ([SyncEnvelopeDTO], [String], Int64) {
+        let cappedMax = min(max(maxItems, 1), Self.maxItemsPerRoom)
+        let boundedManifest = clientManifest.prefix(512)
+        var clientByID: [String: (rawID: String, updatedAt: Int64, op: String)] = [:]
+        clientByID.reserveCapacity(boundedManifest.count)
+        for entry in boundedManifest {
+            let id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id.count <= 128 else { continue }
+            let canonID = id.lowercased()
+            let op = (entry.op ?? "").isEmpty ? "upsert" : (entry.op ?? "upsert")
+            let ts = entry.updatedAt ?? 0
+            if let prev = clientByID[canonID] {
+                if (op == "delete" && prev.op != "delete") || (prev.op != "delete" && ts > prev.updatedAt) || (op == "delete" && prev.op == "delete" && ts > prev.updatedAt) {
+                    clientByID[canonID] = (id, ts, op)
+                }
+            } else {
+                clientByID[canonID] = (id, ts, op)
+            }
+        }
+
+        guard let room = rooms[roomID] else {
+            let missing = clientByID.values
+                .filter { $0.op != "delete" }
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(min(cappedMax, 64))
+                .map(\.rawID)
+            return ([], Array(missing), 0)
+        }
+
+        var serverByID: [String: SyncEnvelopeDTO] = [:]
+        serverByID.reserveCapacity(room.envelopes.count)
+        var toClient: [SyncEnvelopeDTO] = []
+        for env in room.envelopes {
+            let canonID = env.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !canonID.isEmpty else { continue }
+            serverByID[canonID] = env
+            let sTs = env.createdAt ?? 0
+            let sOp = (env.op ?? "").isEmpty ? "upsert" : (env.op ?? "upsert")
+            if let cm = clientByID[canonID] {
+                if sOp == "delete" {
+                    if cm.op != "delete" {
+                        toClient.append(env)
+                    }
+                } else if cm.op != "delete" && sTs > cm.updatedAt {
+                    toClient.append(env)
+                }
+            } else {
+                toClient.append(env)
+            }
+        }
+        if toClient.count > cappedMax {
+            toClient = Array(toClient.suffix(cappedMax))
+        }
+
+        var missingCandidates: [(rawID: String, updatedAt: Int64, isDelete: Bool)] = []
+        for (canonID, cm) in clientByID {
+            if let sEnv = serverByID[canonID] {
+                let sTs = sEnv.createdAt ?? 0
+                let sOp = (sEnv.op ?? "").isEmpty ? "upsert" : (sEnv.op ?? "upsert")
+                if sOp == "delete" {
+                    continue
+                }
+                if cm.op == "delete" || cm.updatedAt > sTs {
+                    missingCandidates.append((cm.rawID, cm.updatedAt, cm.op == "delete"))
+                }
+            } else if cm.op != "delete" {
+                missingCandidates.append((cm.rawID, cm.updatedAt, false))
+            }
+        }
+        // 按更新时间倒序（删除墓碑优先）截断，确保最新离线变更与删除绝不被旧条目挤掉
+        missingCandidates.sort { lhs, rhs in
+            if lhs.isDelete != rhs.isDelete { return lhs.isDelete }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        let missingIDs = Array(missingCandidates.prefix(min(cappedMax, 64)).map(\.rawID))
+        return (toClient, missingIDs, room.nextSeq)
     }
 
     private func listEnvelopesSince(roomID: String, sinceSeq: Int64, limit: Int) -> ([SyncEnvelopeDTO], Int64) {
@@ -3099,6 +3373,12 @@ private struct LANHTTPRequest {
     }
 }
 
+private struct LANManifestEntry: Decodable {
+    let id: String
+    let updatedAt: Int64?
+    let op: String?
+}
+
 private struct LANWSOutbound: Encodable {
     let type: String
     let seq: Int64?
@@ -3106,8 +3386,10 @@ private struct LANWSOutbound: Encodable {
     let item: SyncEnvelopeDTO?
     let items: [SyncEnvelopeDTO]?
     let ts: Int64?
+    var missingIds: [String]? = nil
     var directEndpoints: [String]? = nil
     var lanHostName: String? = nil
+    var hostDeviceId: String? = nil
 }
 
 private struct LANItemsResponse: Encodable {
@@ -3131,6 +3413,7 @@ private struct LANWSInbound: Decodable {
     let since: Int64?
     let ts: Int64?
     let item: SyncEnvelopeDTO?
+    let manifest: [LANManifestEntry]?
 }
 
 private struct LANTransferDownloadTicket {

@@ -4852,13 +4852,13 @@ private final class SettingsViewController: NSViewController {
         // 模式副标题与两套引导容器互斥显示，零交叉干扰
         switch mode {
         case .lan:
-            syncModeSubtitleLabel?.stringValue = "同一 Wi-Fi 免部署直连（1~3 ms），零外部服务器依赖"
+            syncModeSubtitleLabel?.stringValue = "同一 Wi-Fi 去中心化对等直连（1~3 ms），任意设备离网其余节点仍可互通"
         case .lanWithSelfHosted:
-            syncModeSubtitleLabel?.stringValue = "同 Wi-Fi 优先局域网直连，切 5G / 异地时自动切换自部署服务器兜底不断连"
+            syncModeSubtitleLabel?.stringValue = "有网时以服务器为中心、同 Wi-Fi 大图直连加速；断网或服务器不可达时自动切局域网兜底，恢复后自动补齐"
         case .lanWithTailscale:
-            syncModeSubtitleLabel?.stringValue = "同 Wi-Fi 优先局域网直连，切 5G / 异地时自动走 Tailscale 虚拟内网直连 Mac"
+            syncModeSubtitleLabel?.stringValue = "同 Wi-Fi 去中心化直连，切 5G / 异地时自动走 Tailscale 虚拟内网直连 Mac"
         case .selfHosted:
-            syncModeSubtitleLabel?.stringValue = "所有设备直连自部署服务器，跨网 / 5G 随时加密互通"
+            syncModeSubtitleLabel?.stringValue = "所有设备以自部署服务器为中心直连，互联网 / 5G 随时加密互通"
         }
 
         let showLANContainer = (mode == .lan || mode == .lanWithTailscale)
@@ -4941,18 +4941,20 @@ private final class SettingsViewController: NSViewController {
             let tsNote = tsReady ? "Tailscale 兜底就绪" : "Tailscale 待启动"
             syncStatusLabel?.stringValue = "局域网已就绪（端口 \(activeLANPort)）· \(tsNote) · \(peers) 台在线\(rttText)"
         } else if mode == .lanWithSelfHosted, case .connected(let peers, let rttMs) = liveState {
-            let lanNote = activeLANPort > 0 ? "局域网就绪（端口 \(activeLANPort)）" : "局域网启动中"
-            let fbNote: String
+            let lanNote = activeLANPort > 0 ? "局域网加速就绪（端口 \(activeLANPort)）" : "局域网启动中"
+            let srvNote: String
             if let svc, svc.fallbackConnected {
-                let fbRtt = svc.fallbackRTTMs.map { " \($0) ms" } ?? ""
-                fbNote = "自部署兜底正常\(fbRtt)"
+                let srvRtt = svc.fallbackRTTMs.map { " \($0) ms" } ?? ""
+                srvNote = "服务器中心正常\(srvRtt)"
+            } else if let svc, svc.isLANFailoverActive {
+                srvNote = "已自动切局域网兜底"
             } else if let msg = svc?.fallbackStatusMessage, !msg.isEmpty {
-                fbNote = msg
+                srvNote = msg
             } else {
-                fbNote = "自部署连接中…"
+                srvNote = "服务器连接中…"
             }
             let rttText = (svc?.fallbackConnected == false) ? (rttMs.map { " · \($0) ms" } ?? "") : ""
-            syncStatusLabel?.stringValue = "\(lanNote) · \(fbNote) · \(peers) 台在线\(rttText)"
+            syncStatusLabel?.stringValue = "\(srvNote) · \(lanNote) · \(peers) 台在线\(rttText)"
         } else {
             syncStatusLabel?.stringValue = liveState.displayText
         }
@@ -5074,7 +5076,8 @@ private final class SettingsViewController: NSViewController {
                let pairURL = ShelfSyncCrypto.smartPairingURL(
                    serverURL: lanServerURL,
                    passphrase: shelfSyncPreferences.passphrase,
-                   fallbackServerURL: ipv6FallbackURL
+                   fallbackServerURL: ipv6FallbackURL,
+                   pageBaseURL: lanServerURL
                )
             {
                 let appURL = ShelfSyncCrypto.appPairingURL(
@@ -5137,25 +5140,26 @@ private final class SettingsViewController: NSViewController {
             }
         }
 
-        // ── 刷新「自部署 / 局域网+自部署兜底」三步引导区
+        // ── 刷新「自部署 / 服务器中心+局域网直传」三步引导区
         syncOneLineCmdLabel?.stringValue = buildOneLineInstallCommand(withHTTPSDomain: false)
         let shServerURL = ShelfSyncCrypto.normalizeServerURLString(shelfSyncPreferences.serverURL)
         let isHybridSelfHosted = (mode == .lanWithSelfHosted)
         syncSHStep1TitleLabel?.stringValue = isHybridSelfHosted
-            ? "① 部署兜底服务器（如已有自部署服务器，直接跳到第 ② 步）"
+            ? "① 部署中心服务器（如已有自部署服务器，直接跳到第 ② 步）"
             : "① 一行命令部署服务器（在 Linux VPS / NAS 终端粘贴回车，免上传包）"
         syncSHStep2TitleLabel?.stringValue = isHybridSelfHosted
-            ? "② 填入自部署兜底地址与访问密钥并测试连通性"
+            ? "② 填入自部署服务器地址与访问密钥并测试连通性"
             : "② 填入部署后输出的地址与访问密钥并测试连通性"
         syncSHStep3TitleLabel?.stringValue = isHybridSelfHosted
-            ? "③ 开启总开关后扫码配对（同 Wi-Fi 自动走局域网，切 5G 自动切自部署不断连）"
+            ? "③ 开启总开关后扫码配对（服务器为中心，5G/互联网与局域网均可打开，同网保留局域网直传）"
             : "③ 开启总开关后，用手机相机扫码安装与配对（5G / Wi-Fi 任意网络可用）"
 
         if !shServerURL.isEmpty {
-            let pairPrimary = (isHybridSelfHosted ? (lanServerURL ?? shServerURL) : shServerURL)
-            let pairPrimaryKey = (pairPrimary == shServerURL) ? shelfSyncPreferences.serverAccessKey : ""
-            let pairFallback: String? = (isHybridSelfHosted && pairPrimary != shServerURL) ? shServerURL : nil
-            let pairFallbackKey = (pairFallback != nil) ? shelfSyncPreferences.serverAccessKey : ""
+            // 有服务器时严格以服务器为中心与扫码引导宿主，确保互联网（5G/异地）与局域网均可打开二维码页面
+            let pairPrimary = shServerURL
+            let pairPrimaryKey = shelfSyncPreferences.serverAccessKey
+            let pairFallback: String? = (isHybridSelfHosted && lanServerURL != nil && lanServerURL != shServerURL) ? lanServerURL : nil
+            let pairFallbackKey = ""
 
             if let pairURL = ShelfSyncCrypto.smartPairingURL(
                 serverURL: pairPrimary,
@@ -5173,14 +5177,14 @@ private final class SettingsViewController: NSViewController {
                 )?.absoluteString ?? pairURL.absoluteString
                 let lines = isHybridSelfHosted
                     ? [
-                        lanServerURL.map { "优先局域网：\($0)" } ?? "优先局域网：暂未检测到 Wi-Fi",
-                        "兜底服务器：\(shServerURL)",
+                        "中心服务器（互联网/局域网通用）：\(shServerURL)/pair",
+                        lanServerURL.map { "局域网直传/兜底：\($0)" } ?? "局域网直传：暂未检测到 Wi-Fi",
                     ]
                     : ["服务器地址：\(shServerURL)/pair"]
                 syncSelfHostedQRPreviewInfo = SyncQRPreviewInfo(
-                    title: isHybridSelfHosted ? "扫码配对 · 局域网 + 自部署兜底" : "扫码配对 · 自部署服务器",
+                    title: isHybridSelfHosted ? "扫码配对 · 服务器中心 + 局域网直传" : "扫码配对 · 自部署服务器",
                     subtitle: isHybridSelfHosted
-                        ? "同 Wi-Fi 自动走局域网，外出 5G 自动切自部署服务器不断连"
+                        ? "以服务器为中心，5G 互联网与局域网均可扫码直连，Mac 关机不影响其他设备互通"
                         : "任意 Wi-Fi / 5G 网络扫码即连，支持 Android、iPhone 与多端剪贴板互通",
                     smartURL: pairURL.absoluteString,
                     appPairingURL: appURL,
@@ -5193,9 +5197,9 @@ private final class SettingsViewController: NSViewController {
                 if isHybridSelfHosted {
                     syncSelfHostedPrimaryLANLabel?.isHidden = false
                     syncSelfHostedPrimaryLANLabel?.textColor = enabled ? SettingsPage.sync.badgeColor : .secondaryLabelColor
-                    syncSelfHostedPrimaryLANLabel?.stringValue = lanServerURL.map { "优先局域网：\($0)" } ?? "优先局域网：暂未检测到 Wi-Fi（将直接走兜底）"
+                    syncSelfHostedPrimaryLANLabel?.stringValue = enabled ? "扫码中心：\(shServerURL)/pair" : "开启后可扫码：\(shServerURL)/pair"
                     syncSelfHostedAddressLabel?.textColor = .secondaryLabelColor
-                    syncSelfHostedAddressLabel?.stringValue = "兜底服务器：\(shServerURL)"
+                    syncSelfHostedAddressLabel?.stringValue = lanServerURL.map { "局域网直传/兜底：\($0)" } ?? "局域网直传：暂未检测到 Wi-Fi"
                 } else {
                     syncSelfHostedPrimaryLANLabel?.isHidden = true
                     syncSelfHostedAddressLabel?.textColor = enabled ? SettingsPage.sync.badgeColor : .secondaryLabelColor
@@ -5219,14 +5223,8 @@ private final class SettingsViewController: NSViewController {
             syncSelfHostedSyncNowButton?.isEnabled = false
         }
 
-        // ── 刷新高级区快捷指令摘要（双通道模式优先使用跨网兜底地址，保证 5G 可用）
-        let endpoints = shelfSyncPreferences.resolvePairingEndpoints(
-            activeLANPort: effectivePort,
-            interfaces: detectedLANInterfaces,
-            tailscaleInterfaces: detectedTailscaleInterfaces,
-            ipv6Interfaces: detectedGlobalIPv6Interfaces
-        )
-        let activeBase = endpoints?.fallbackURL ?? endpoints?.primaryURL
+        let preferredShortcutBase = preferredShortcutEndpoint(activeLANPort: effectivePort)?.url
+        let activeBase = preferredShortcutBase
             ?? (mode.usesLANRelay ? "http://<Mac局域网IP>:8787" : "https://<你的服务器域名>")
         if let keys = shelfSyncPreferences.derivedKeys {
             syncEndpointSummaryLabel?.stringValue = "快捷指令推送：\(activeBase)/api/v1/shortcuts/push\nRoom ID：\(keys.roomID.prefix(12))…（点下方按钮复制完整值）"
@@ -5235,11 +5233,36 @@ private final class SettingsViewController: NSViewController {
         }
     }
 
-    private func notifyShelfSyncChanged(restart: Bool = false) {
+    private func preferredShortcutEndpoint(activeLANPort: UInt16?) -> (url: String, accessKey: String)? {
+        let lanIfs = detectedLANInterfaces.isEmpty ? ShelfLANNetworkInspector.detectSelectableLANInterfaces() : detectedLANInterfaces
+        let v6Ifs = detectedGlobalIPv6Interfaces.isEmpty ? ShelfLANNetworkInspector.detectGlobalIPv6Interfaces() : detectedGlobalIPv6Interfaces
+        let tsIfs = detectedTailscaleInterfaces.isEmpty ? ShelfLANNetworkInspector.detectTailscaleInterfaces() : detectedTailscaleInterfaces
+        guard let ep = shelfSyncPreferences.resolvePairingEndpoints(
+            activeLANPort: activeLANPort,
+            interfaces: lanIfs,
+            tailscaleInterfaces: tsIfs,
+            ipv6Interfaces: v6Ifs
+        ) else {
+            return nil
+        }
+        if ShelfSyncCrypto.isPublicInternetURL(ep.primaryURL) {
+            return (ep.primaryURL, ep.primaryAccessKey)
+        }
+        if let fb = ep.fallbackURL, !ShelfSyncCrypto.isPrivateLANOrLoopbackURL(fb) {
+            return (fb, ep.fallbackAccessKey)
+        }
+        return (ep.primaryURL, ep.primaryAccessKey)
+    }
+
+    private func notifyShelfSyncChanged(restart: Bool = false, seedPeerURL: String? = nil) {
+        var info: [String: Any] = ["restart": restart]
+        if let seedPeerURL, !seedPeerURL.isEmpty {
+            info["seedPeerURL"] = seedPeerURL
+        }
         NotificationCenter.default.post(
             name: AppDelegate.shelfSyncDidChangeNotification,
             object: nil,
-            userInfo: ["restart": restart]
+            userInfo: info
         )
     }
 
@@ -5402,6 +5425,9 @@ private final class SettingsViewController: NSViewController {
             )
             return false
         }
+        if !forSelfHosted {
+            shelfSyncServiceProvider?()?.prewarmIOSShortcutIfAppropriate()
+        }
         let sheet = SettingsDetailSheetPanel.makeQRCodePreviewSheet(
             title: info.title,
             subtitle: info.subtitle,
@@ -5451,15 +5477,48 @@ private final class SettingsViewController: NSViewController {
             presentFeedback("未识别有效配对码或链接，请检查后重试", style: .warning)
             return false
         }
-        // 优先使用非空主地址；若来源为外部手机/自部署房间，切换至服务器直连模式即刻接入同一加密房间。
-        shelfSyncPreferences.mode = .selfHosted
-        shelfSyncPreferences.serverURL = cfg.serverURL
-        shelfSyncPreferences.serverAccessKey = cfg.accessKey
+        // 严格遵循架构边界：
+        // - 有公网/自部署服务器（或带 accessKey / 独立 Tailscale 自部署）时以服务器为中心；
+        // - 纯局域网地址（含局域网 + 公网 IPv6 双栈）则加入去中心化局域网对等网，并通过通知把 seedPeerURL 透传到新建服务。
+        let primaryIsPublic = ShelfSyncCrypto.isPublicInternetURL(cfg.serverURL)
+        let primaryIsTailscale: Bool = {
+            let host = URLComponents(string: cfg.serverURL)?.host?.lowercased() ?? ""
+            return host.hasSuffix(".ts.net") || ShelfLANNetworkInspector.isTailscaleIPv4(host)
+        }()
+        let primaryIsPrivateNAS = !cfg.accessKey.isEmpty
+        if primaryIsPublic || primaryIsPrivateNAS || (primaryIsTailscale && cfg.fallbackServerURL.isEmpty) {
+            shelfSyncPreferences.mode = .selfHosted
+            shelfSyncPreferences.serverURL = cfg.serverURL
+            shelfSyncPreferences.serverAccessKey = cfg.accessKey
+            shelfSyncPreferences.passphrase = cfg.passphrase
+            shelfSyncPreferences.isEnabled = true
+            refreshSyncPageIfLoaded()
+            notifyShelfSyncChanged(restart: true)
+            presentFeedback("已导入服务器配置并开始连接", style: .success)
+            return true
+        }
+        let fallbackIsIPv6Literal = cfg.fallbackServerURL.contains("[") && cfg.fallbackServerURL.contains("]")
+        if ShelfSyncCrypto.isPublicInternetURL(cfg.fallbackServerURL) && !fallbackIsIPv6Literal {
+            shelfSyncPreferences.mode = .selfHosted
+            shelfSyncPreferences.serverURL = cfg.fallbackServerURL
+            shelfSyncPreferences.serverAccessKey = cfg.fallbackAccessKey
+            shelfSyncPreferences.passphrase = cfg.passphrase
+            shelfSyncPreferences.isEnabled = true
+            refreshSyncPageIfLoaded()
+            notifyShelfSyncChanged(restart: true)
+            presentFeedback("已导入中心服务器配置并开始连接", style: .success)
+            return true
+        }
+        shelfSyncPreferences.mode = .lan
+        if fallbackIsIPv6Literal {
+            shelfSyncPreferences.enableIPv6Fallback = true
+        }
         shelfSyncPreferences.passphrase = cfg.passphrase
         shelfSyncPreferences.isEnabled = true
+        shelfSyncServiceProvider?()?.addLANSeedPeerURL(cfg.serverURL)
         refreshSyncPageIfLoaded()
-        notifyShelfSyncChanged(restart: true)
-        presentFeedback("已导入配对配置并开始连接", style: .success)
+        notifyShelfSyncChanged(restart: true, seedPeerURL: cfg.serverURL)
+        presentFeedback("已加入去中心化局域网房间", style: .success)
         return true
     }
 
@@ -5558,26 +5617,17 @@ private final class SettingsViewController: NSViewController {
     @objc private func exportSignedIOSShortcut() {
         persistSyncTextFields(restartIfChanged: false)
         let activePort = shelfSyncServiceProvider?()?.activeLANPort ?? 0
-        let lanIfs = detectedLANInterfaces.isEmpty ? ShelfLANNetworkInspector.detectSelectableLANInterfaces() : detectedLANInterfaces
-        let v6Ifs = lanIfs.filter(\.isIPv6)
-        guard let endpoints = shelfSyncPreferences.resolvePairingEndpoints(
-            activeLANPort: activePort > 0 ? activePort : nil,
-            interfaces: lanIfs,
-            tailscaleInterfaces: detectedTailscaleInterfaces.isEmpty ? ShelfLANNetworkInspector.detectTailscaleInterfaces() : detectedTailscaleInterfaces,
-            ipv6Interfaces: v6Ifs
-        ),
-        let keys = shelfSyncPreferences.derivedKeys else {
+        guard let scEndpoint = preferredShortcutEndpoint(activeLANPort: activePort > 0 ? activePort : nil),
+              let keys = shelfSyncPreferences.derivedKeys
+        else {
             presentFeedback(shelfSyncPreferences.mode.usesSelfHostedServer ? "请先填写服务器地址与口令" : "未检测到可用局域网或 Tailscale 地址", style: .warning)
             return
         }
-        // iOS 快捷指令为单地址请求：双通道模式下优先使用跨网兜底地址（自部署或 Tailscale），Wi-Fi 与 5G 均可用。
-        let shortcutServer = endpoints.fallbackURL ?? endpoints.primaryURL
-        let shortcutKey = (endpoints.fallbackURL != nil) ? endpoints.fallbackAccessKey : endpoints.primaryAccessKey
         let config = IOSShortcutConfig(
-            serverURL: shortcutServer,
+            serverURL: scEndpoint.url,
             roomID: keys.roomID,
             authToken: keys.authToken,
-            accessKey: shortcutKey
+            accessKey: scEndpoint.accessKey
         )
         presentFeedback("正在生成快捷指令…", style: .loading)
         Task.detached(priority: .userInitiated) {
@@ -5621,7 +5671,7 @@ private final class SettingsViewController: NSViewController {
     @objc private func copyShortcutPushURL() {
         persistSyncTextFields(restartIfChanged: false)
         let activePort = shelfSyncServiceProvider?()?.activeLANPort ?? 0
-        let base = shelfSyncPreferences.effectivePairingServerURL(activeLANPort: activePort > 0 ? activePort : nil)
+        let base = preferredShortcutEndpoint(activeLANPort: activePort > 0 ? activePort : nil)?.url
             ?? "http://<你的服务器IP>:8787"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString("\(base)/api/v1/shortcuts/push", forType: .string)

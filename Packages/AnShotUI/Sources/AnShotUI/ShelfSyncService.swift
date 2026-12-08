@@ -134,19 +134,60 @@ public enum ShelfSyncCrypto: Sendable {
         return URL(string: "anshot-sync://pair?s=\(encoded)")
     }
 
+    /// 判断规范化后的 URL 是否指向私有局域网或本机回环地址。
+    public static func isPrivateLANOrLoopbackURL(_ raw: String) -> Bool {
+        let norm = normalizeServerURLString(raw)
+        guard !norm.isEmpty, let comps = URLComponents(string: norm), let rawHost = comps.host else {
+            return false
+        }
+        let host = ShelfLANNetworkInspector.stripIPv6BracketsAndScope(rawHost).lowercased()
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
+            return true
+        }
+        if ShelfLANNetworkInspector.isPrivateLANIPv4(host) {
+            return true
+        }
+        if host.contains(":") {
+            return host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
+        return false
+    }
+
+    /// 判断 URL 是否为可通过互联网访问的公网/自部署服务器地址（排除私网、回环与 Tailscale 内网）。
+    public static func isPublicInternetURL(_ raw: String) -> Bool {
+        let norm = normalizeServerURLString(raw)
+        guard !norm.isEmpty,
+              let comps = URLComponents(string: norm),
+              let rawHost = comps.host,
+              !rawHost.isEmpty
+        else {
+            return false
+        }
+        if isPrivateLANOrLoopbackURL(norm) {
+            return false
+        }
+        let host = ShelfLANNetworkInspector.stripIPv6BracketsAndScope(rawHost).lowercased()
+        if host.hasSuffix(".ts.net") || ShelfLANNetworkInspector.isTailscaleIPv4(host) {
+            return false
+        }
+        return true
+    }
+
     /// 构造智能扫码配对与安装引导链接：`<pageBaseURL>/pair#s=<base64url(JSON)>`。
     ///
     /// 系统相机扫码打开后：
-    /// - 已安装 Android 原生客户端 → 自动唤起 `anshot-sync://pair` 秒配对（自动写入主地址与兜底地址）；
+    /// - 有公网/自部署服务器时，引导页宿主始终优先使用公网服务器地址，确保 5G 互联网与局域网均可打开；
+    /// - 已安装 Android 原生客户端 → 自动唤起 `anshot-sync://pair` 秒配对（自动写入主地址与备用地址）；
     /// - 未安装 Android 客户端 → 引导从 GitHub Releases 下载 APK 并一键配对；
-    /// - iPhone → 引导一键安装免证书苹果官方签名快捷指令（支持文本与图片双向直写系统剪贴板）。
+    /// - iPhone → 引导一键下载免证书苹果官方签名快捷指令（支持文本与图片双向直写系统剪贴板）。
     /// 配对参数位于 URL `#` 片段中，按 HTTP 规范不会发送到服务端或反向代理日志。
     public static func smartPairingURL(
         serverURL: String,
         passphrase: String,
         accessKey: String = "",
         fallbackServerURL: String? = nil,
-        fallbackAccessKey: String = ""
+        fallbackAccessKey: String = "",
+        pageBaseURL: String? = nil
     ) -> URL? {
         let trimmedServer = normalizeServerURLString(serverURL)
         guard let encoded = encodePairingPayload(
@@ -158,7 +199,17 @@ public enum ShelfSyncCrypto: Sendable {
         ) else {
             return nil
         }
-        return URL(string: "\(trimmedServer)/pair#s=\(encoded)")
+        let resolvedHostBase: String
+        if let explicit = pageBaseURL.map(normalizeServerURLString), !explicit.isEmpty, URL(string: explicit) != nil {
+            resolvedHostBase = explicit
+        } else if isPublicInternetURL(trimmedServer) {
+            resolvedHostBase = trimmedServer
+        } else if let fb = fallbackServerURL.map(normalizeServerURLString), isPublicInternetURL(fb) {
+            resolvedHostBase = fb
+        } else {
+            resolvedHostBase = trimmedServer
+        }
+        return URL(string: "\(resolvedHostBase)/pair#s=\(encoded)")
     }
 
     private static func encodePairingPayload(
@@ -382,17 +433,17 @@ public enum ShelfSyncMode: String, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .lan: return "局域网直连（免部署）"
-        case .lanWithSelfHosted: return "局域网优先（自部署兜底）"
-        case .lanWithTailscale: return "局域网优先（Tailscale 兜底）"
-        case .selfHosted: return "自部署服务器"
+        case .lan: return "局域网直连（去中心化 · 免部署）"
+        case .lanWithSelfHosted: return "服务器中心 + 自动局域网加速与断网兜底（推荐）"
+        case .lanWithTailscale: return "局域网 + Tailscale 跨网"
+        case .selfHosted: return "自部署服务器（中心化）"
         }
     }
 
     public var segmentTitle: String {
         switch self {
         case .lan: return "局域网"
-        case .lanWithSelfHosted: return "局域网+自部署"
+        case .lanWithSelfHosted: return "服务器+局域网"
         case .lanWithTailscale: return "局域网+Tailscale"
         case .selfHosted: return "自部署"
         }
@@ -753,24 +804,16 @@ public final class ShelfSyncPreferences {
             )
 
         case .lanWithSelfHosted:
-            if let lanURL, let selfURL {
-                return ShelfSyncPairingEndpoints(
-                    primaryURL: lanURL,
-                    primaryAccessKey: "",
-                    fallbackURL: selfURL,
-                    fallbackAccessKey: serverAccessKey,
-                    lanURL: lanURL,
-                    tailscaleURL: nil,
-                    selfHostedURL: selfURL
-                )
-            }
+            // 有服务器时严格以自部署服务器为中心：二维码宿主与主连接均指向服务器（互联网/局域网均可扫码直连），
+            // 局域网地址作为可选大文件直传与断外网离线兜底附带下发。
             if let selfURL {
+                let optionalLAN = (lanURL != nil && lanURL != selfURL) ? lanURL : nil
                 return ShelfSyncPairingEndpoints(
                     primaryURL: selfURL,
                     primaryAccessKey: serverAccessKey,
-                    fallbackURL: nil,
+                    fallbackURL: optionalLAN,
                     fallbackAccessKey: "",
-                    lanURL: nil,
+                    lanURL: optionalLAN,
                     tailscaleURL: nil,
                     selfHostedURL: selfURL
                 )
@@ -960,22 +1003,48 @@ public struct SyncEnvelopeDTO: Codable, Sendable {
     public var createdAt: Int64?
 }
 
-private struct WSServerMessageDTO: Decodable, Sendable {
+internal struct WSManifestEntryDTO: Codable, Sendable, Equatable {
+    let id: String
+    let updatedAt: Int64
+    let op: String
+}
+
+internal struct WSManifestMessageDTO: Encodable, Sendable {
+    let type: String
+    let manifest: [WSManifestEntryDTO]
+}
+
+internal struct WSAnnounceMessageDTO: Encodable, Sendable {
+    let type: String
+    let lanEndpoints: [String]
+}
+
+internal struct WSPeerLanInfoDTO: Decodable, Sendable, Equatable {
+    let deviceId: String?
+    let deviceName: String?
+    let platform: String?
+    let endpoints: [String]?
+}
+
+internal struct WSServerMessageDTO: Decodable, Sendable {
     let type: String
     let seq: Int64?
     let peers: Int?
     let item: SyncEnvelopeDTO?
     let items: [SyncEnvelopeDTO]?
+    let missingIds: [String]?
+    let peerLanEndpoints: [WSPeerLanInfoDTO]?
     let ts: Int64?
     let error: String?
+    let hostDeviceId: String?
 }
 
-private struct WSPushMessageDTO: Encodable, Sendable {
+internal struct WSPushMessageDTO: Encodable, Sendable {
     let type: String
     let item: SyncEnvelopeDTO
 }
 
-private struct WSControlMessageDTO: Encodable, Sendable {
+internal struct WSControlMessageDTO: Encodable, Sendable {
     let type: String
     let ts: Int64?
     let since: Int64?
@@ -1053,6 +1122,8 @@ public final class ShelfSyncService {
     private var isRunning = false
     private var activeMode: ShelfSyncMode?
     private var lanRelayServer: ShelfLANRelayServer?
+    private var lanPeerMesh: ShelfLANPeerMesh?
+    private var pendingSeedPeerURLs: [String] = []
     private var lanStartTask: Task<Void, Never>?
     private var lanRecoveryTask: Task<Void, Never>?
     private var lanRecoveryAttempt: Int = 0
@@ -1069,6 +1140,21 @@ public final class ShelfSyncService {
     public private(set) var fallbackPeers = 1
     public private(set) var fallbackRTTMs: Int?
     public private(set) var fallbackStatusMessage: String?
+    /// 服务器中心模式下因公网/服务器不可达而自动启用的局域网去中心化兜底网格状态。
+    public private(set) var isLANFailoverActive = false
+
+    /// 服务器下发的同房间其他设备私有局域网端点（用于同 Wi-Fi 大图直拉加速）。
+    private var peerLanEndpointsByDeviceID: [String: [URL]] = [:]
+    /// 已通过 `/healthz` HMAC `roomProof` 验签的局域网直拉端点缓存（防止跨同网段陌生 Wi-Fi 泄露 authToken）。
+    private var verifiedPeerLANBlobCache: [String: (verifiedAt: Date, ok: Bool)] = [:]
+    /// 本地最近删除墓碑时间戳（用于无游标 Manifest 差集对账，防离线删除被旧副本复活）。
+    private var recentDeletedItemTimestamps: [UUID: Int64] = [:]
+    /// 记录远端条目的原始 ID 文本与已同步时间戳，保证 Manifest 对账零误判与大小写一致。
+    private var rawRemoteIDByUUID: [UUID: String] = [:]
+    private var syncedTimestampByUUID: [UUID: Int64] = [:]
+    private var lastActiveRoomID: String = ""
+    private var sessionGeneration: UInt64 = 0
+    private var activeReconcileTasks: [Task<Void, Never>] = []
 
     /// 局域网直连模式下实际绑定的监听端口（未启用局域网中继时为 0）。
     public private(set) var activeLANPort: UInt16 = 0
@@ -1078,6 +1164,46 @@ public final class ShelfSyncService {
 
     /// 可选覆盖局域网监听端口（测试传入 `0` 由系统分配空闲端口；生产留 `nil` 读取 `preferences.lanPort`）。
     public var lanPortOverrideForTesting: UInt16?
+
+    /// 去中心化局域网模式下供单测观测已接入的出站对等节点。
+    internal var connectedLANMeshPeersForTesting: [ShelfLANPeerMesh.PeerLinkSummary] {
+        lanPeerMesh?.activeLinkSummariesForTesting ?? []
+    }
+
+    /// 显式登记已知局域网对等节点地址（如导入 Android 局域网配对码时直接接入去中心化对等网，无需等待 Bonjour）。
+    public func addLANSeedPeerURL(_ rawURL: String) {
+        let norm = ShelfSyncCrypto.normalizeServerURLString(rawURL)
+        guard !norm.isEmpty else { return }
+        if !pendingSeedPeerURLs.contains(norm) {
+            pendingSeedPeerURLs.append(norm)
+            if pendingSeedPeerURLs.count > 6 {
+                pendingSeedPeerURLs.removeFirst()
+            }
+        }
+        lanPeerMesh?.addSeedPeerURL(norm, forceDial: true)
+    }
+
+    /// 按当前同步配置后台静默预热 iOS 快捷指令签名并落盘缓存（仅纯局域网/Tailscale 模式需要动态预填签名）。
+    public func prewarmIOSShortcutIfAppropriate() {
+        guard isRunning,
+              preferences.isEnabled,
+              preferences.allowPlaintextShortcuts,
+              let mode = activeMode,
+              mode == .lan || mode == .lanWithTailscale,
+              let keys = activeKeys,
+              activeLANPort > 0
+        else { return }
+        guard let endpoints = preferences.resolvePairingEndpoints(activeLANPort: activeLANPort) else { return }
+        let targetURL = endpoints.fallbackURL ?? endpoints.primaryURL
+        let targetKey = (endpoints.fallbackURL != nil) ? endpoints.fallbackAccessKey : endpoints.primaryAccessKey
+        let config = IOSShortcutConfig(
+            serverURL: targetURL,
+            roomID: keys.roomID,
+            authToken: keys.authToken,
+            accessKey: targetKey
+        )
+        IOSShortcutGenerator.prewarmSignedShortcut(kind: .sync, config: config)
+    }
 
     /// 环形去重集合（上限 256，防止长跑内存增长）。
     private var seenEventKeys: [String] = []
@@ -1300,6 +1426,7 @@ public final class ShelfSyncService {
         }
         if let ws = webSocketTask, ws.state == .running {
             sendControlMessage(WSControlMessageDTO(type: "sync", ts: nil, since: preferences.lastSyncedSeq))
+            sendManifestMessage(channel: .primary)
             sendControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
         } else if activeServerURL != nil {
             reconnectAttempt = 0
@@ -1308,6 +1435,7 @@ public final class ShelfSyncService {
         if activeMode == .lanWithSelfHosted {
             if let fbWs = fallbackWebSocketTask, fbWs.state == .running {
                 sendFallbackControlMessage(WSControlMessageDTO(type: "sync", ts: nil, since: preferences.fallbackLastSyncedSeq))
+                sendManifestMessage(channel: .fallback)
                 sendFallbackControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
             } else if fallbackServerURL != nil {
                 fallbackReconnectAttempt = 0
@@ -1422,10 +1550,15 @@ public final class ShelfSyncService {
 
     /// 将本地新增/更新的暂存坞条目加密并实时推送至服务端。
     public func pushLocalItem(_ item: ShelfClipboardItem) {
-        pushLocalItemInternal(item, mirrorToFallback: true)
+        pushLocalItemInternal(item, mirrorToFallback: true, mirrorToLANMesh: true, createdAtMsOverride: nil)
     }
 
-    private func pushLocalItemInternal(_ item: ShelfClipboardItem, mirrorToFallback: Bool) {
+    private func pushLocalItemInternal(
+        _ item: ShelfClipboardItem,
+        mirrorToFallback: Bool,
+        mirrorToLANMesh: Bool = true,
+        createdAtMsOverride: Int64? = nil
+    ) {
         guard isRunning,
               preferences.isEnabled,
               let keys = activeKeys,
@@ -1435,6 +1568,7 @@ public final class ShelfSyncService {
         // 本地文件路径（如桌面大文件引用）仅在本机有效，不推送文件内容。
         if item.kind == .file { return }
         if item.kind == .image, !preferences.syncImages { return }
+        recentDeletedItemTimestamps.removeValue(forKey: item.id)
 
         let deviceID = preferences.deviceID
         let deviceName = preferences.deviceName
@@ -1442,6 +1576,7 @@ public final class ShelfSyncService {
         let syncPinFav = preferences.syncPinnedAndFavorites
         let maxImageBytes = preferences.maxSyncImageMB * 1024 * 1024
         let cachedBlob = uploadedBlobByItemID[item.id]
+        let wireID = rawRemoteIDByUUID[item.id] ?? item.id.uuidString
 
         if item.kind == .image {
             guard let path = item.imagePath, !path.isEmpty else { return }
@@ -1458,7 +1593,9 @@ public final class ShelfSyncService {
                     keys: keys,
                     accessKey: accessKey,
                     syncPinFav: syncPinFav,
-                    mirrorToFallback: mirrorToFallback
+                    mirrorToFallback: mirrorToFallback,
+                    mirrorToLANMesh: mirrorToLANMesh,
+                    createdAtMsOverride: createdAtMsOverride
                 )
             }
             return
@@ -1471,7 +1608,7 @@ public final class ShelfSyncService {
             .joined()
         let payload = SyncedItemPayload(
             v: 1,
-            id: item.id.uuidString,
+            id: wireID,
             kind: item.kind.rawValue,
             title: item.displayTitle,
             textContent: textValue,
@@ -1488,7 +1625,7 @@ public final class ShelfSyncService {
             lastUsedAtMs: Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
         )
         encryptAndTransmit(
-            itemID: item.id.uuidString,
+            itemID: wireID,
             payload: payload,
             blobID: nil,
             blobSize: nil,
@@ -1498,7 +1635,9 @@ public final class ShelfSyncService {
             deviceName: deviceName,
             serverURL: primaryURL,
             accessKey: accessKey,
-            mirrorToFallback: mirrorToFallback
+            mirrorToFallback: mirrorToFallback,
+            mirrorToLANMesh: mirrorToLANMesh,
+            createdAtMs: createdAtMsOverride
         )
         if preferences.allowPlaintextShortcuts, mirrorToFallback {
             recordAndPublishShortcutSnapshot(
@@ -1516,15 +1655,18 @@ public final class ShelfSyncService {
     public func pushLocalDelete(id: UUID) {
         uploadedBlobByItemID.removeValue(forKey: id)
         uploadedFallbackBlobByItemID.removeValue(forKey: id)
+        let nowMs = Self.epochMsNow()
+        recordDeletedTombstone(id: id, timestampMs: nowMs)
         guard isRunning,
               preferences.isEnabled,
               let keys = activeKeys,
               let primaryURL = activeServerURL ?? fallbackServerURL
         else { return }
 
+        let wireID = rawRemoteIDByUUID[id] ?? id.uuidString
         let env = SyncEnvelopeDTO(
             seq: nil,
-            id: id.uuidString,
+            id: wireID,
             room: keys.roomID,
             originDeviceId: preferences.deviceID,
             originDeviceName: preferences.deviceName,
@@ -1535,7 +1677,7 @@ public final class ShelfSyncService {
             blobId: nil,
             blobSize: nil,
             contentType: nil,
-            createdAt: Self.epochMsNow()
+            createdAt: nowMs
         )
         transmitEnvelope(env, serverURL: primaryURL, keys: keys, accessKey: preferences.serverAccessKey)
     }
@@ -1552,12 +1694,21 @@ public final class ShelfSyncService {
         keys: ShelfSyncCrypto.DerivedKeys,
         accessKey: String,
         syncPinFav: Bool,
-        mirrorToFallback: Bool = true
+        mirrorToFallback: Bool = true,
+        mirrorToLANMesh: Bool = true,
+        createdAtMsOverride: Int64? = nil
     ) async {
         guard isRunning else { return }
-        let isHybrid = mirrorToFallback && (activeMode == .lanWithSelfHosted && fallbackServerURL != nil)
-        let needsRemoteShortcutBytes = mirrorToFallback && preferences.allowPlaintextShortcuts && (activeMode == .selfHosted || isHybrid)
-        let primaryAccessKey = activeMode == .selfHosted ? accessKey : ""
+        let gen = sessionGeneration
+        let primaryIsSelfHosted = (activeMode == .selfHosted)
+            || (activeMode == .lanWithSelfHosted && activeServerURL == nil && serverURL == fallbackServerURL)
+        let isHybrid = mirrorToFallback && (activeMode == .lanWithSelfHosted && fallbackServerURL != nil && !primaryIsSelfHosted)
+        let hasLANMeshPeers = mirrorToLANMesh && (lanPeerMesh?.connectedOutboundDeviceIDs.isEmpty == false)
+        let needsRemoteShortcutBytes = mirrorToFallback && preferences.allowPlaintextShortcuts
+            && ((activeMode == .selfHosted) || (activeMode == .lanWithSelfHosted && fallbackConnected))
+        let primaryAccessKey = primaryIsSelfHosted ? accessKey : ""
+        let wireID = rawRemoteIDByUUID[item.id] ?? item.id.uuidString
+
         let uploaded: (blobId: String, size: Int64, mime: String, width: Int, height: Int, shortcutData: Data?, encryptedData: Data?)?
         if let cachedBlob {
             uploaded = (cachedBlob.blobId, cachedBlob.size, cachedBlob.mime, 0, 0, nil, nil)
@@ -1570,18 +1721,21 @@ public final class ShelfSyncService {
                 keys: keys,
                 accessKey: primaryAccessKey,
                 keepCompactDataForShortcut: needsRemoteShortcutBytes,
-                keepEncryptedDataForMirror: isHybrid,
+                keepEncryptedDataForMirror: isHybrid || hasLANMeshPeers,
                 session: sharedSession
             )
         }
-        guard let uploaded, isRunning else { return }
+        guard let uploaded, isRunning, sessionGeneration == gen else { return }
         uploadedBlobByItemID[item.id] = (uploaded.blobId, uploaded.size, uploaded.mime)
+        if primaryIsSelfHosted {
+            uploadedFallbackBlobByItemID[item.id] = (uploaded.blobId, uploaded.size, uploaded.mime)
+        }
         if uploadedBlobByItemID.count > 128 {
             uploadedBlobByItemID.removeAll(keepingCapacity: false)
         }
         let payload = SyncedItemPayload(
             v: 1,
-            id: item.id.uuidString,
+            id: wireID,
             kind: item.kind.rawValue,
             title: item.displayTitle,
             textContent: nil,
@@ -1599,7 +1753,7 @@ public final class ShelfSyncService {
         )
         // 若为双活模式，先仅向局域网秒发（不等待公网上传）；公网 Blob 传完后再向兜底通道广播同一信封，避免 5G 端拿到 404 Blob。
         encryptAndTransmit(
-            itemID: item.id.uuidString,
+            itemID: wireID,
             payload: payload,
             blobID: uploaded.blobId,
             blobSize: uploaded.size,
@@ -1609,42 +1763,87 @@ public final class ShelfSyncService {
             deviceName: deviceName,
             serverURL: serverURL,
             accessKey: primaryAccessKey,
-            mirrorToFallback: mirrorToFallback && !isHybrid
+            mirrorToFallback: mirrorToFallback && !isHybrid && !primaryIsSelfHosted,
+            mirrorToLANMesh: false,
+            createdAtMs: createdAtMsOverride
         )
 
-        if isHybrid, let fbURL = fallbackServerURL {
+        if hasLANMeshPeers,
+           let mesh = lanPeerMesh,
+           let meshEnv = makeEncryptedEnvelope(
+               itemID: wireID,
+               payload: payload,
+               blobID: uploaded.blobId,
+               blobSize: uploaded.size,
+               contentType: uploaded.mime,
+               keys: keys,
+               deviceID: deviceID,
+               deviceName: deviceName,
+               createdAtMs: createdAtMsOverride
+           )
+        {
+            if let encBytes = uploaded.encryptedData {
+                mesh.broadcastImageEnvelope(meshEnv, encryptedBlobData: encBytes, blobID: uploaded.blobId)
+            } else {
+                let blobID = uploaded.blobId
+                Task.detached(priority: .utility) { [weak self] in
+                    guard let compact = Self.prepareCompactImageData(at: imageURL, maxBytes: maxImageBytes),
+                          let encBytes = try? ShelfSyncCrypto.encrypt(compact.data, using: keys.aesKey)
+                    else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.isRunning, self.sessionGeneration == gen else { return }
+                        self.lanPeerMesh?.broadcastImageEnvelope(meshEnv, encryptedBlobData: encBytes, blobID: blobID)
+                    }
+                }
+            }
+        }
+
+        if isHybrid, fallbackConnected, let fbURL = fallbackServerURL {
             let cachedFallback = uploadedFallbackBlobByItemID[item.id]
             if cachedFallback != nil {
                 // 同一张图置顶/收藏变更：Blob 已在自部署服务器，直接转发元数据更新信封。
                 if let env = makeEncryptedEnvelope(
-                    itemID: item.id.uuidString,
+                    itemID: wireID,
                     payload: payload,
                     blobID: uploaded.blobId,
                     blobSize: uploaded.size,
                     contentType: uploaded.mime,
                     keys: keys,
                     deviceID: deviceID,
-                    deviceName: deviceName
+                    deviceName: deviceName,
+                    createdAtMs: createdAtMsOverride
                 ) {
                     transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
                 }
-            } else if let encryptedMirror = uploaded.encryptedData {
+            } else {
                 let sharedSession = urlSession
                 let blobID = uploaded.blobId
                 let blobSize = uploaded.size
                 let mime = uploaded.mime
                 let itemID = item.id
+                let preEncrypted = uploaded.encryptedData
                 let mirrorEnv = makeEncryptedEnvelope(
-                    itemID: item.id.uuidString,
+                    itemID: wireID,
                     payload: payload,
                     blobID: blobID,
                     blobSize: blobSize,
                     contentType: mime,
                     keys: keys,
                     deviceID: deviceID,
-                    deviceName: deviceName
+                    deviceName: deviceName,
+                    createdAtMs: createdAtMsOverride
                 )
                 Task.detached(priority: .utility) { [weak self] in
+                    let encryptedMirror: Data
+                    if let preEncrypted {
+                        encryptedMirror = preEncrypted
+                    } else if let compact = Self.prepareCompactImageData(at: imageURL, maxBytes: maxImageBytes),
+                              let enc = try? ShelfSyncCrypto.encrypt(compact.data, using: keys.aesKey)
+                    {
+                        encryptedMirror = enc
+                    } else {
+                        return
+                    }
                     let ok = await Self.uploadEncryptedBlobBytes(
                         encryptedMirror,
                         blobID: blobID,
@@ -1655,8 +1854,8 @@ public final class ShelfSyncService {
                     )
                     guard ok, let mirrorEnv else { return }
                     await MainActor.run { [weak self] in
-                        guard let self, self.isRunning else { return }
-                        self.uploadedFallbackBlobByItemID[itemID] = (blobID, blobSize, mime)
+                        guard let self, self.isRunning, self.sessionGeneration == gen else { return }
+                        self.uploadedFallbackBlobByItemID[itemID] = (blobID, Int64(encryptedMirror.count), mime)
                         if self.uploadedFallbackBlobByItemID.count > 128 {
                             self.uploadedFallbackBlobByItemID.removeAll(keepingCapacity: false)
                         }
@@ -1670,7 +1869,7 @@ public final class ShelfSyncService {
             let ts = Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
             // 局域网仅登记轻量文件引用（零常驻图片 Data），真正被手机拉取时才按需读取
             latestShortcutSnapshotBox.setImageFile(url: imageURL, maxBytes: maxImageBytes, createdAtMs: ts)
-            if activeMode == .selfHosted || isHybrid, let remoteURL = fallbackServerURL ?? activeServerURL {
+            if let remoteURL = selfHostedShortcutTargetURL() {
                 if let reused = uploaded.shortcutData {
                     publishShortcutSnapshotToSelfHosted(
                         contentType: uploaded.mime,
@@ -1679,14 +1878,20 @@ public final class ShelfSyncService {
                         keys: keys,
                         accessKey: accessKey
                     )
-                } else if let compact = Self.prepareCompactImageData(at: imageURL, maxBytes: maxImageBytes) {
-                    publishShortcutSnapshotToSelfHosted(
-                        contentType: compact.mime,
-                        data: compact.data,
-                        serverURL: remoteURL,
-                        keys: keys,
-                        accessKey: accessKey
-                    )
+                } else {
+                    Task.detached(priority: .utility) { [weak self] in
+                        guard let compact = Self.prepareCompactImageData(at: imageURL, maxBytes: maxImageBytes) else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self, self.isRunning, self.sessionGeneration == gen else { return }
+                            self.publishShortcutSnapshotToSelfHosted(
+                                contentType: compact.mime,
+                                data: compact.data,
+                                serverURL: remoteURL,
+                                keys: keys,
+                                accessKey: accessKey
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1694,8 +1899,20 @@ public final class ShelfSyncService {
 
     // MARK: 内部连接与收发循环
 
+    private func resetRoomScopedStateIfRoomChanged(_ newRoomID: String) {
+        guard !newRoomID.isEmpty, lastActiveRoomID != newRoomID else { return }
+        if !lastActiveRoomID.isEmpty {
+            pendingSeedPeerURLs.removeAll(keepingCapacity: false)
+            recentDeletedItemTimestamps.removeAll(keepingCapacity: false)
+            rawRemoteIDByUUID.removeAll(keepingCapacity: false)
+            syncedTimestampByUUID.removeAll(keepingCapacity: false)
+        }
+        lastActiveRoomID = newRoomID
+    }
+
     private func startLANMode(preferredPort: UInt16, keys: ShelfSyncCrypto.DerivedKeys, mode: ShelfSyncMode = .lan) {
         stopInternal(resetState: false)
+        resetRoomScopedStateIfRoomChanged(keys.roomID)
         isRunning = true
         activeMode = mode
         activeKeys = keys
@@ -1706,7 +1923,8 @@ public final class ShelfSyncService {
             bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil,
             pairedRoomID: keys.roomID,
             pairedAuthToken: keys.authToken,
-            allowPublicIPv6Connections: shouldAllowPublicIPv6Connections
+            allowPublicIPv6Connections: shouldAllowPublicIPv6Connections,
+            hostDeviceID: preferences.deviceID
         )
         seedLatestShortcutSnapshotFromStore()
         let snapshotBox = latestShortcutSnapshotBox
@@ -1739,8 +1957,6 @@ public final class ShelfSyncService {
                     return
                 }
                 self.activeLANPort = boundPort
-                // 快捷指令签名改为按需触发（手机打开 /pair 或用户在设置页导出时才签名并缓存），
-                // 避免每次 App 冷启动无条件派生 `/usr/bin/shortcuts` 外部子进程浪费 CPU 与内存。
                 guard let localURL = URL(string: "http://127.0.0.1:\(boundPort)") else { return }
                 self.activeServerURL = localURL
                 self.reconnectAttempt = 0
@@ -1748,7 +1964,9 @@ public final class ShelfSyncService {
                 self.bindStoreHooks()
                 self.observeSystemWake()
                 self.startNetworkPathMonitorIfNeeded()
+                self.startLANPeerMesh(localPort: boundPort, keys: keys)
                 self.openWebSocketIfRunning()
+                self.prewarmIOSShortcutIfAppropriate()
                 self.onStateChange?(self.state)
             } catch {
                 guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else { return }
@@ -1764,6 +1982,7 @@ public final class ShelfSyncService {
         keys: ShelfSyncCrypto.DerivedKeys
     ) {
         stopInternal(resetState: false)
+        resetRoomScopedStateIfRoomChanged(keys.roomID)
         isRunning = true
         activeMode = .lanWithSelfHosted
         fallbackServerURL = fallbackURL
@@ -1785,7 +2004,8 @@ public final class ShelfSyncService {
             bonjourServiceName: bonjourEnabledForLAN ? preferences.deviceName : nil,
             pairedRoomID: keys.roomID,
             pairedAuthToken: keys.authToken,
-            allowPublicIPv6Connections: shouldAllowPublicIPv6Connections
+            allowPublicIPv6Connections: shouldAllowPublicIPv6Connections,
+            hostDeviceID: preferences.deviceID
         )
         let snapshotBox = latestShortcutSnapshotBox
         relay.latestClipboardProvider = { [weak snapshotBox] in
@@ -1821,6 +2041,11 @@ public final class ShelfSyncService {
                 self.activeServerURL = localURL
                 self.reconnectAttempt = 0
                 self.openWebSocketIfRunning()
+                if self.fallbackConnected {
+                    self.announceLocalLANEndpointsToServer()
+                } else if self.fallbackReconnectAttempt > 0 {
+                    self.activateLANFailoverMeshIfNeeded()
+                }
                 self.onStateChange?(self.state)
             } catch {
                 guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else { return }
@@ -1837,6 +2062,7 @@ public final class ShelfSyncService {
 
     private func startSelfHostedMode(serverURL: URL, keys: ShelfSyncCrypto.DerivedKeys) {
         stopInternal(resetState: false)
+        resetRoomScopedStateIfRoomChanged(keys.roomID)
         isRunning = true
         activeMode = .selfHosted
         activeServerURL = serverURL
@@ -1852,6 +2078,7 @@ public final class ShelfSyncService {
         let hadActiveResources = primaryWebSocketSession != nil
             || fallbackWebSocketSession != nil
             || urlSession != nil
+        sessionGeneration &+= 1
         isRunning = false
         activeMode = nil
         didSeedLANHistory = false
@@ -1862,9 +2089,23 @@ public final class ShelfSyncService {
         lanRecoveryAttempt = 0
         lanSeedTask?.cancel()
         lanSeedTask = nil
+        for t in activeReconcileTasks { t.cancel() }
+        activeReconcileTasks.removeAll(keepingCapacity: false)
+        lanPeerMesh?.stop()
+        lanPeerMesh = nil
+        isLANFailoverActive = false
         lanRelayServer?.stop()
         lanRelayServer = nil
         activeLANPort = 0
+        peerLanEndpointsByDeviceID.removeAll(keepingCapacity: false)
+        verifiedPeerLANBlobCache.removeAll(keepingCapacity: false)
+        if resetState {
+            recentDeletedItemTimestamps.removeAll(keepingCapacity: false)
+            rawRemoteIDByUUID.removeAll(keepingCapacity: false)
+            syncedTimestampByUUID.removeAll(keepingCapacity: false)
+            pendingSeedPeerURLs.removeAll(keepingCapacity: false)
+            lastActiveRoomID = ""
+        }
 
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -1947,8 +2188,15 @@ public final class ShelfSyncService {
                 self.lastNetworkSnapshotSignature = nextSignature
             }
             // 网卡拓扑变动或监听器已意外失效时，立即自愈并刷新 Bonjour 广播与多网卡路由表
-            self.ensureLANRelayHealthyAndRefreshAdvertisement(forceRefresh: interfaceChanged)
             if interfaceChanged {
+                self.verifiedPeerLANBlobCache.removeAll(keepingCapacity: false)
+            }
+            self.ensureLANRelayHealthyAndRefreshAdvertisement(forceRefresh: interfaceChanged)
+            self.lanPeerMesh?.refreshAfterNetworkChange()
+            if interfaceChanged {
+                if self.activeMode == .lanWithSelfHosted, self.fallbackConnected {
+                    self.announceLocalLANEndpointsToServer()
+                }
                 self.onNetworkInterfacesChange?()
             }
         }
@@ -2005,7 +2253,8 @@ public final class ShelfSyncService {
                 bonjourServiceName: self.bonjourEnabledForLAN ? self.preferences.deviceName : nil,
                 pairedRoomID: keys.roomID,
                 pairedAuthToken: keys.authToken,
-                allowPublicIPv6Connections: self.shouldAllowPublicIPv6Connections
+                allowPublicIPv6Connections: self.shouldAllowPublicIPv6Connections,
+                hostDeviceID: self.preferences.deviceID
             )
             let snapshotBox = self.latestShortcutSnapshotBox
             relay.latestClipboardProvider = { [weak snapshotBox] in
@@ -2034,13 +2283,22 @@ public final class ShelfSyncService {
                 if let localURL = URL(string: "http://127.0.0.1:\(boundPort)") {
                     self.activeServerURL = localURL
                 }
+                self.lanPeerMesh?.updateLocalPort(boundPort)
                 self.reconnectAttempt = 0
                 self.openWebSocketIfRunning()
+                if self.activeMode == .lanWithSelfHosted, self.fallbackConnected {
+                    self.announceLocalLANEndpointsToServer()
+                }
                 self.onNetworkInterfacesChange?()
                 self.onStateChange?(self.state)
             } catch {
                 guard !Task.isCancelled, self.isRunning, self.lanRelayServer === relay else { return }
                 self.primaryConnected = false
+                self.activeLANPort = 0
+                self.activeServerURL = nil
+                if self.activeMode == .lanWithSelfHosted, self.fallbackConnected {
+                    self.announceLocalLANEndpointsToServer()
+                }
                 if self.activeMode != .lanWithSelfHosted || !self.fallbackConnected {
                     self.state = .error("本机局域网服务恢复失败：\(error.localizedDescription)")
                 } else {
@@ -2136,6 +2394,7 @@ public final class ShelfSyncService {
                 self.reconnectAttempt = 0
                 // 休眠唤醒后先自检/自愈局域网监听器并重发 Bonjour 广播，避免手机切回 Wi-Fi 后搜不到沉寂的 Mac
                 self.ensureLANRelayHealthyAndRefreshAdvertisement(forceRefresh: true)
+                self.lanPeerMesh?.refreshAfterNetworkChange()
                 self.openWebSocketIfRunning()
                 if self.activeMode == .lanWithSelfHosted {
                     self.fallbackReconnectAttempt = 0
@@ -2274,13 +2533,23 @@ public final class ShelfSyncService {
         teardownFallbackWebSocket(closeCode: .abnormalClosure, reclaimMemory: true)
         fallbackConnected = false
 
-        fallbackReconnectAttempt += 1
-        let delaySec = min(30, Int(pow(2.0, Double(min(fallbackReconnectAttempt - 1, 5)))))
+        // 服务器暂不可达时，自动激活去中心化局域网兜底网格（无需用户手动切换模式），同 Wi-Fi 设备继续无缝同步。
         let rawReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let compactReason = rawReason.localizedCaseInsensitiveContains("bad response")
+        let isAuthRejected = rawReason.localizedCaseInsensitiveContains("bad response")
+        if !isAuthRejected {
+            activateLANFailoverMeshIfNeeded()
+        }
+
+        fallbackReconnectAttempt += 1
+        let delaySec = min(20, Int(pow(2.0, Double(min(fallbackReconnectAttempt - 1, 5)))))
+        let compactReason = isAuthRejected
             ? "服务器拒绝连接，请检查访问密钥或同步口令"
             : rawReason
-        fallbackStatusMessage = compactReason.isEmpty ? "自部署 \(delaySec)s 后重连" : "自部署异常：\(compactReason)"
+        if isLANFailoverActive {
+            fallbackStatusMessage = "已自动切局域网兜底（\(delaySec)s 后探测服务器）"
+        } else {
+            fallbackStatusMessage = compactReason.isEmpty ? "服务器 \(delaySec)s 后重连" : "服务器异常：\(compactReason)"
+        }
         refreshAggregatedState(fallbackReconnectReason: "\(compactReason)（\(delaySec)s 后重试）")
 
         fallbackReconnectTask?.cancel()
@@ -2291,29 +2560,73 @@ public final class ShelfSyncService {
         }
     }
 
+    private func activateLANFailoverMeshIfNeeded() {
+        guard isRunning,
+              activeMode == .lanWithSelfHosted,
+              !fallbackConnected,
+              activeLANPort > 0,
+              let keys = activeKeys
+        else { return }
+        if !isLANFailoverActive {
+            isLANFailoverActive = true
+        }
+        if lanPeerMesh == nil {
+            startLANPeerMesh(localPort: activeLANPort, keys: keys)
+        }
+    }
+
+    private func deactivateLANFailoverMeshIfActive() {
+        guard isLANFailoverActive || (activeMode == .lanWithSelfHosted && lanPeerMesh != nil) else { return }
+        isLANFailoverActive = false
+        lanPeerMesh?.stop()
+        lanPeerMesh = nil
+    }
+
     private func refreshAggregatedState(primaryReconnectReason: String? = nil, fallbackReconnectReason: String? = nil) {
         guard isRunning else { return }
         if activeMode != .lanWithSelfHosted {
             if primaryConnected {
-                state = .connected(peers: currentPeers, rttMs: currentRTTMs)
+                let totalPeers: Int
+                let effectiveRTT: Int?
+                if activeMode == .lan || activeMode == .lanWithTailscale {
+                    var peerIDs = lanRelayServer?.connectedPeerDeviceIDs ?? []
+                    peerIDs.remove(preferences.deviceID)
+                    if let meshIDs = lanPeerMesh?.connectedOutboundDeviceIDs {
+                        peerIDs.formUnion(meshIDs)
+                    }
+                    totalPeers = max(currentPeers, 1 + peerIDs.count)
+                    effectiveRTT = lanPeerMesh?.connectedOutboundRTTMs ?? currentRTTMs
+                } else {
+                    totalPeers = currentPeers
+                    effectiveRTT = currentRTTMs
+                }
+                let nextState: ShelfSyncConnectionState = .connected(peers: totalPeers, rttMs: effectiveRTT)
+                if state == nextState {
+                    onStateChange?(nextState)
+                } else {
+                    state = nextState
+                }
             } else if let reason = primaryReconnectReason {
                 state = .reconnecting(attempt: max(1, reconnectAttempt), reason: reason)
             }
             return
         }
 
-        // 双活模式状态汇总：任意一条通道在线即视为已连接，确保切网零中断感知。
+        // 服务器中心 + 自动局域网加速与断网兜底状态汇总：任意通道在线即视为已连接，零中断感知。
         if primaryConnected || fallbackConnected {
-            let lanExternal = primaryConnected ? max(0, currentPeers - 1) : 0
+            var lanExternalIDs = lanRelayServer?.connectedPeerDeviceIDs ?? []
+            lanExternalIDs.remove(preferences.deviceID)
+            if isLANFailoverActive, let meshIDs = lanPeerMesh?.connectedOutboundDeviceIDs {
+                lanExternalIDs.formUnion(meshIDs)
+            }
+            let lanExternal = primaryConnected ? max(max(0, currentPeers - 1), lanExternalIDs.count) : lanExternalIDs.count
             let fbExternal = fallbackConnected ? max(0, fallbackPeers - 1) : 0
-            let totalPeers = 1 + lanExternal + fbExternal
+            let totalPeers = 1 + (fallbackConnected ? max(fbExternal, lanExternal) : lanExternal)
             let displayRTT: Int?
-            if lanExternal > 0 {
-                displayRTT = currentRTTMs
-            } else if fbExternal > 0 {
-                displayRTT = fallbackRTTMs
-            } else {
+            if fallbackConnected {
                 displayRTT = fallbackRTTMs ?? currentRTTMs
+            } else {
+                displayRTT = lanPeerMesh?.connectedOutboundRTTMs ?? currentRTTMs
             }
             let nextState: ShelfSyncConnectionState = .connected(peers: totalPeers, rttMs: displayRTT)
             if state == nextState {
@@ -2398,15 +2711,24 @@ public final class ShelfSyncService {
             case .fallback: fallbackPeers = max(1, peers)
             }
         }
+        let isCentralServerChannel = (channel == .fallback) || (channel == .primary && activeMode == .selfHosted)
+        if isCentralServerChannel, (msg.type == "hello" || msg.type == "presence") {
+            // 服务器下发 hello/presence 时无论字段是否为空均全量刷新（避免已断线节点的旧 LAN IP 永久残留）
+            updatePeerLANEndpoints(from: msg.peerLanEndpoints ?? [])
+        }
         switch msg.type {
         case "hello", "snapshot":
+            let willSeedFreshLocalRelay = (channel == .primary && activeMode?.usesLANRelay == true && !didSeedLANHistory)
             switch channel {
             case .primary:
                 reconnectAttempt = 0
                 primaryConnected = true
                 if msg.type == "hello" {
-                    // 握手已就绪：立即发送一次纯长连接 ping 测算真实 RTT，不掺杂 TCP/TLS 冷握手时间。
+                    // 握手已就绪：立即发送一次纯长连接 ping 测算真实 RTT；若非刚冷启动的本机空中继则立刻执行无游标 Manifest 对账。
                     sendControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+                    if !willSeedFreshLocalRelay {
+                        sendManifestMessage(channel: .primary)
+                    }
                 }
                 if let seq = msg.seq, seq > preferences.lastSyncedSeq {
                     preferences.lastSyncedSeq = seq
@@ -2416,7 +2738,10 @@ public final class ShelfSyncService {
                 fallbackConnected = true
                 fallbackStatusMessage = nil
                 if msg.type == "hello" {
+                    deactivateLANFailoverMeshIfActive()
                     sendFallbackControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
+                    sendManifestMessage(channel: .fallback)
+                    announceLocalLANEndpointsToServer()
                 }
                 if let seq = msg.seq, seq > preferences.fallbackLastSyncedSeq {
                     preferences.fallbackLastSyncedSeq = seq
@@ -2430,10 +2755,37 @@ public final class ShelfSyncService {
                 }
             }
             // 局域网中继首次建连：把 Mac 暂存坞最近 15 条文本/链接/色值/便签及最近 3 张图预热到本机房间，
-            // 让手机一扫码连接立即看到历史内容。
-            if channel == .primary, let mode = activeMode, mode.usesLANRelay, !didSeedLANHistory {
+            // 让手机一扫码连接立即看到历史内容（严格保留原始时间戳且不广播给对等网，绝不复活已删墓碑）。
+            if willSeedFreshLocalRelay {
                 didSeedLANHistory = true
                 seedRecentItemsToLANRoom()
+            }
+            lastSyncDate = Date()
+
+        case "reconcile":
+            switch channel {
+            case .primary:
+                reconnectAttempt = 0
+                primaryConnected = true
+                if let seq = msg.seq, seq > preferences.lastSyncedSeq {
+                    preferences.lastSyncedSeq = seq
+                }
+            case .fallback:
+                fallbackReconnectAttempt = 0
+                fallbackConnected = true
+                fallbackStatusMessage = nil
+                if let seq = msg.seq, seq > preferences.fallbackLastSyncedSeq {
+                    preferences.fallbackLastSyncedSeq = seq
+                }
+            }
+            refreshAggregatedState()
+            if let items = msg.items {
+                for env in items {
+                    handleRemoteEnvelope(env, allowAutoCopy: false, channel: channel)
+                }
+            }
+            if let missing = msg.missingIds, !missing.isEmpty {
+                handleReconcileMissingIDs(missing, target: channel == .fallback ? .fallback : .primary)
             }
             lastSyncDate = Date()
 
@@ -2496,8 +2848,53 @@ public final class ShelfSyncService {
         }
     }
 
-    private func handleRemoteEnvelope(_ env: SyncEnvelopeDTO, allowAutoCopy: Bool, channel: TransportChannel) {
-        if let seq = env.seq {
+    private func startLANPeerMesh(localPort: UInt16, keys: ShelfSyncCrypto.DerivedKeys) {
+        let mesh = ShelfLANPeerMesh()
+        mesh.inboundPeerDeviceIDsProvider = { [weak self] in
+            var ids = self?.lanRelayServer?.connectedPeerDeviceIDs ?? []
+            if let selfID = self?.preferences.deviceID {
+                ids.remove(selfID)
+            }
+            return ids
+        }
+        mesh.manifestProvider = { [weak self] in
+            self?.buildLocalManifest() ?? []
+        }
+        mesh.onMissingIDsRequested = { [weak self] ids, peerBaseURL in
+            self?.handleReconcileMissingIDs(ids, target: .lanMeshPeer(peerBaseURL))
+        }
+        mesh.onEnvelopeReceived = { [weak self] env, peerBaseURL, allowAutoCopy in
+            guard let self else { return }
+            self.handleRemoteEnvelope(
+                env,
+                allowAutoCopy: allowAutoCopy && self.preferences.autoCopyRemoteToPasteboard,
+                channel: .primary,
+                sourceServerURLOverride: peerBaseURL,
+                fromLANMeshPeer: true
+            )
+        }
+        mesh.onPeersChanged = { [weak self] in
+            self?.refreshAggregatedState()
+        }
+        lanPeerMesh = mesh
+        mesh.start(
+            selfDeviceID: preferences.deviceID,
+            selfDeviceName: preferences.deviceName,
+            keys: keys,
+            localPort: localPort,
+            bonjourEnabled: bonjourEnabledForLAN,
+            seedPeerURLs: pendingSeedPeerURLs
+        )
+    }
+
+    private func handleRemoteEnvelope(
+        _ env: SyncEnvelopeDTO,
+        allowAutoCopy: Bool,
+        channel: TransportChannel,
+        sourceServerURLOverride: URL? = nil,
+        fromLANMeshPeer: Bool = false
+    ) {
+        if !fromLANMeshPeer, let seq = env.seq {
             switch channel {
             case .primary:
                 if seq > preferences.lastSyncedSeq { preferences.lastSyncedSeq = seq }
@@ -2510,14 +2907,29 @@ public final class ShelfSyncService {
             return
         }
 
-        let sourceServerURL: URL? = (channel == .fallback) ? fallbackServerURL : activeServerURL
-        let sourceAccessKey: String = (channel == .fallback || activeMode == .selfHosted) ? preferences.serverAccessKey : ""
+        let sourceServerURL: URL? = sourceServerURLOverride ?? ((channel == .fallback) ? fallbackServerURL : activeServerURL)
+        let sourceAccessKey: String = (sourceServerURLOverride != nil)
+            ? ""
+            : ((channel == .fallback || activeMode == .selfHosted) ? preferences.serverAccessKey : "")
 
         if env.op == "delete" {
             let deleteKey = "\(env.id)#delete"
             guard insertSeenKey(deleteKey) else { return }
-            store?.applyRemoteDeletedItem(id: Self.stableUUID(for: env.id))
+            let delUUID = Self.stableUUID(for: env.id)
+            recordRemoteItemMetadata(uuid: delUUID, rawID: env.id, timestampMs: env.createdAt ?? Self.epochMsNow())
+            recordDeletedTombstone(id: delUUID, timestampMs: env.createdAt ?? Self.epochMsNow())
+            store?.applyRemoteDeletedItem(id: delUUID)
             bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
+            if fromLANMeshPeer {
+                if let localURL = activeServerURL, let keys = activeKeys {
+                    var forwarded = env
+                    forwarded.seq = nil
+                    transmitEnvelopeToPrimary(forwarded, serverURL: localURL, keys: keys, accessKey: "")
+                }
+                lanPeerMesh?.broadcastEnvelope(env, excludePeerBaseURL: sourceServerURLOverride)
+            } else if lanPeerMesh != nil {
+                lanPeerMesh?.broadcastEnvelope(env)
+            }
             return
         }
 
@@ -2553,6 +2965,12 @@ public final class ShelfSyncService {
         }
 
         let itemUUID = Self.stableUUID(for: env.id)
+        let envTs = max(env.createdAt ?? 0, payload.lastUsedAtMs ?? payload.createdAtMs ?? Self.epochMsNow())
+        // 粘性墓碑防复活：重连 hello/snapshot 若携带本地已删除条目的旧 upsert，严格拦截并保留墓碑待 reconcile 回补
+        if recentDeletedItemTimestamps[itemUUID] != nil {
+            return
+        }
+        recordRemoteItemMetadata(uuid: itemUUID, rawID: env.id, timestampMs: envTs)
         let createdAt = Date(timeIntervalSince1970: Double(payload.createdAtMs ?? env.createdAt ?? Self.epochMsNow()) / 1000.0)
         let lastUsedAt = payload.lastUsedAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
         let sourceName = payload.sourceAppName ?? env.originDeviceName ?? "远端设备"
@@ -2594,16 +3012,33 @@ public final class ShelfSyncService {
                     isFavorite: isFavorite
                 )
                 store?.applyRemoteSyncedItem(mergedItem, copyToPasteboard: allowAutoCopy)
-                if let existingPath = existing.imagePath,
-                   let plainData = try? Data(contentsOf: URL(fileURLWithPath: existingPath))
-                {
-                    bridgeImageEnvelopeToOtherChannelIfHybrid(
-                        env,
-                        plainImageData: plainData,
-                        blobID: blobID,
-                        from: channel,
-                        keys: keys
-                    )
+                // 仅元数据变化（如置顶/收藏）：异步透传给另一通道或局域网网格，避免主线程同步读盘
+                if let existingPath = existing.imagePath {
+                    let pathURL = URL(fileURLWithPath: existingPath)
+                    let gen = sessionGeneration
+                    Task.detached(priority: .utility) { [weak self] in
+                        guard let plainData = try? Data(contentsOf: pathURL) else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self, self.isRunning, self.sessionGeneration == gen else { return }
+                            self.bridgeImageEnvelopeToOtherChannelIfHybrid(
+                                env,
+                                plainImageData: plainData,
+                                blobID: blobID,
+                                from: channel,
+                                keys: keys
+                            )
+                        }
+                    }
+                }
+                if fromLANMeshPeer {
+                    if let localURL = activeServerURL {
+                        var forwarded = env
+                        forwarded.seq = nil
+                        transmitEnvelopeToPrimary(forwarded, serverURL: localURL, keys: keys, accessKey: "")
+                    }
+                    lanPeerMesh?.broadcastEnvelope(env, excludePeerBaseURL: sourceServerURLOverride)
+                } else if lanPeerMesh != nil {
+                    lanPeerMesh?.broadcastEnvelope(env)
                 }
                 return
             }
@@ -2613,6 +3048,11 @@ public final class ShelfSyncService {
             let encrypted = env.encrypted
             let mime = payload.imageMime ?? env.contentType ?? "image/jpeg"
             let ext = mime.contains("png") ? "png" : "jpg"
+            let originID = env.originDeviceId ?? ""
+            let lanRaceURLs: [URL] = (sourceServerURLOverride == nil && !originID.isEmpty)
+                ? Array((peerLanEndpointsByDeviceID[originID] ?? []).prefix(2))
+                : []
+            let gen = sessionGeneration
 
             Task { [weak self] in
                 defer {
@@ -2620,16 +3060,40 @@ public final class ShelfSyncService {
                         self?.downloadingBlobIDs.remove(blobID)
                     }
                 }
-                let sharedSession = await MainActor.run { self?.urlSession }
-                let downloaded = await Self.downloadAndDecryptBlob(
-                    blobID: blobID,
-                    encrypted: encrypted,
-                    serverURL: serverURL,
-                    keys: keys,
-                    accessKey: sourceAccessKey,
-                    session: sharedSession
-                )
-                guard let self, let imageData = downloaded, let store = self.store else { return }
+                let (sharedSession, localRelay) = await MainActor.run {
+                    (self?.urlSession, self?.lanRelayServer)
+                }
+                // Tier 0: 后台读取本机局域网中继缓存（0ms，不阻塞 MainActor）
+                var downloaded: Data? = await Task.detached(priority: .utility) {
+                    guard let cached = localRelay?.readLocalEncryptedBlob(roomID: keys.roomID, blobID: blobID) else {
+                        return nil
+                    }
+                    return encrypted ? (try? ShelfSyncCrypto.decrypt(cached, using: keys.aesKey)) : cached
+                }.value
+
+                // Tier 1: 同 Wi-Fi 大图直拉竞速（必须先过 /healthz HMAC roomProof 验签，严防向陌生同网段泄露 authToken）
+                if downloaded == nil, !lanRaceURLs.isEmpty {
+                    downloaded = await self?.raceVerifiedLANBlobDownload(
+                        candidateURLs: lanRaceURLs,
+                        expectedDeviceID: originID,
+                        blobID: blobID,
+                        encrypted: encrypted,
+                        keys: keys
+                    )
+                }
+                // Tier 2: 中心服务器/来源节点兜底下载
+                if downloaded == nil {
+                    downloaded = await Self.downloadAndDecryptBlob(
+                        blobID: blobID,
+                        encrypted: encrypted,
+                        serverURL: serverURL,
+                        keys: keys,
+                        accessKey: sourceAccessKey,
+                        timeout: 30,
+                        session: sharedSession
+                    )
+                }
+                guard let self, self.isRunning, self.sessionGeneration == gen, let imageData = downloaded, let store = self.store else { return }
                 let fp = ClipboardHistoryStore.computeImageFingerprint(data: imageData)
                 let pixelW = (payload.pixelWidth ?? 0) > 0 ? payload.pixelWidth! : fp.pixelWidth
                 let pixelH = (payload.pixelHeight ?? 0) > 0 ? payload.pixelHeight! : fp.pixelHeight
@@ -2714,6 +3178,22 @@ public final class ShelfSyncService {
                 }
                 // 双活桥接：把手机通过单通道发来的图片同步镜像到另一通道，确保切网后历史记录完整。
                 self.bridgeImageEnvelopeToOtherChannelIfHybrid(env, plainImageData: imageData, blobID: blobID, from: channel, keys: keys)
+                if fromLANMeshPeer {
+                    if let localURL = self.activeServerURL {
+                        self.mirrorImageToLocalRelayIfFromMesh(env, plainImageData: imageData, blobID: blobID, localURL: localURL, keys: keys)
+                    }
+                    if let mesh = self.lanPeerMesh,
+                       !mesh.connectedOutboundDeviceIDs.isEmpty,
+                       let enc = try? ShelfSyncCrypto.encrypt(imageData, using: keys.aesKey)
+                    {
+                        mesh.broadcastImageEnvelope(env, encryptedBlobData: enc, blobID: blobID, excludePeerBaseURL: sourceServerURLOverride)
+                    }
+                } else if let mesh = self.lanPeerMesh,
+                          !mesh.connectedOutboundDeviceIDs.isEmpty,
+                          let enc = try? ShelfSyncCrypto.encrypt(imageData, using: keys.aesKey)
+                {
+                    mesh.broadcastImageEnvelope(env, encryptedBlobData: enc, blobID: blobID)
+                }
             }
             return
         }
@@ -2768,6 +3248,16 @@ public final class ShelfSyncService {
         )
         store?.applyRemoteSyncedItem(item, copyToPasteboard: allowAutoCopy)
         bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
+        if fromLANMeshPeer {
+            if let localURL = activeServerURL {
+                var forwarded = env
+                forwarded.seq = nil
+                transmitEnvelopeToPrimary(forwarded, serverURL: localURL, keys: keys, accessKey: "")
+            }
+            lanPeerMesh?.broadcastEnvelope(env, excludePeerBaseURL: sourceServerURLOverride)
+        } else if lanPeerMesh != nil {
+            lanPeerMesh?.broadcastEnvelope(env)
+        }
 
         let isFromShortcut = (env.originDeviceId ?? "").hasPrefix("shortcut-")
         if preferences.allowPlaintextShortcuts, let srvURL = selfHostedShortcutTargetURL() ?? activeServerURL {
@@ -2801,14 +3291,14 @@ public final class ShelfSyncService {
         }
     }
 
-    /// 双活模式跨通道透传文本/删除信封（保留原始 originDeviceId 防回环）。
+    /// 双活模式跨通道透传文本/删除信封（保留原始 originDeviceId 防回环；断网兜底期间跳过死服务器避免积压超时请求）。
     private func bridgeEnvelopeToOtherChannelIfHybrid(_ env: SyncEnvelopeDTO, from source: TransportChannel) {
         guard activeMode == .lanWithSelfHosted, let keys = activeKeys else { return }
         var forwarded = env
         forwarded.seq = nil
         switch source {
         case .primary:
-            if let fbURL = fallbackServerURL {
+            if fallbackConnected, let fbURL = fallbackServerURL {
                 transmitEnvelopeToFallback(forwarded, serverURL: fbURL, keys: keys, accessKey: preferences.serverAccessKey)
             }
         case .fallback:
@@ -2818,7 +3308,7 @@ public final class ShelfSyncService {
         }
     }
 
-    /// 双活模式跨通道镜像图片 Blob + 信封（确保手机从 Wi-Fi 切 5G 或反之历史图均可见）。
+    /// 双活模式跨通道镜像图片 Blob + 信封（确保手机从 Wi-Fi 切 5G 或反之历史图均可见；断网兜底期间跳过死服务器）。
     private func bridgeImageEnvelopeToOtherChannelIfHybrid(
         _ env: SyncEnvelopeDTO,
         plainImageData: Data,
@@ -2831,6 +3321,7 @@ public final class ShelfSyncService {
         let targetAccessKey: String
         switch source {
         case .primary:
+            guard fallbackConnected else { return }
             targetURL = fallbackServerURL
             targetAccessKey = preferences.serverAccessKey
         case .fallback:
@@ -2925,6 +3416,7 @@ public final class ShelfSyncService {
         accessKey: String
     ) {
         guard activeMode?.usesSelfHostedServer == true, !data.isEmpty else { return }
+        if activeMode == .lanWithSelfHosted, !fallbackConnected { return }
         let endpoint = serverURL.appendingPathComponent("api/v1/shortcuts/latest")
         let sharedSession = urlSession
         Task.detached(priority: .utility) {
@@ -2953,11 +3445,14 @@ public final class ShelfSyncService {
         contentType: String?,
         keys: ShelfSyncCrypto.DerivedKeys,
         deviceID: String,
-        deviceName: String
+        deviceName: String,
+        createdAtMs: Int64? = nil
     ) -> SyncEnvelopeDTO? {
         guard let plain = try? JSONEncoder().encode(payload),
               let combined = try? ShelfSyncCrypto.encrypt(plain, using: keys.aesKey)
         else { return nil }
+        let stamp = createdAtMs ?? max(payload.lastUsedAtMs ?? 0, Self.epochMsNow())
+        recordRemoteItemMetadata(uuid: Self.stableUUID(for: itemID), rawID: itemID, timestampMs: stamp)
         return SyncEnvelopeDTO(
             seq: nil,
             id: itemID,
@@ -2971,8 +3466,42 @@ public final class ShelfSyncService {
             blobId: blobID,
             blobSize: blobSize,
             contentType: contentType,
-            createdAt: Self.epochMsNow()
+            createdAt: stamp
         )
+    }
+
+    private func mirrorImageToLocalRelayIfFromMesh(
+        _ env: SyncEnvelopeDTO,
+        plainImageData: Data,
+        blobID: String,
+        localURL: URL,
+        keys: ShelfSyncCrypto.DerivedKeys
+    ) {
+        var forwarded = env
+        forwarded.seq = nil
+        let sharedSession = urlSession
+        Task.detached(priority: .utility) { [weak self] in
+            let uploadBytes: Data
+            if forwarded.encrypted {
+                guard let enc = try? ShelfSyncCrypto.encrypt(plainImageData, using: keys.aesKey) else { return }
+                uploadBytes = enc
+            } else {
+                uploadBytes = plainImageData
+            }
+            let ok = await Self.uploadEncryptedBlobBytes(
+                uploadBytes,
+                blobID: blobID,
+                serverURL: localURL,
+                keys: keys,
+                accessKey: "",
+                session: sharedSession
+            )
+            guard ok else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.transmitEnvelopeToPrimary(forwarded, serverURL: localURL, keys: keys, accessKey: "")
+            }
+        }
     }
 
     private func encryptAndTransmit(
@@ -2986,7 +3515,9 @@ public final class ShelfSyncService {
         deviceName: String,
         serverURL: URL,
         accessKey: String,
-        mirrorToFallback: Bool = true
+        mirrorToFallback: Bool = true,
+        mirrorToLANMesh: Bool = true,
+        createdAtMs: Int64? = nil
     ) {
         guard let env = makeEncryptedEnvelope(
             itemID: itemID,
@@ -2996,14 +3527,16 @@ public final class ShelfSyncService {
             contentType: contentType,
             keys: keys,
             deviceID: deviceID,
-            deviceName: deviceName
+            deviceName: deviceName,
+            createdAtMs: createdAtMs
         ) else { return }
         transmitEnvelope(
             env,
             serverURL: serverURL,
             keys: keys,
             accessKey: accessKey,
-            mirrorToFallback: mirrorToFallback
+            mirrorToFallback: mirrorToFallback,
+            mirrorToLANMesh: mirrorToLANMesh
         )
     }
 
@@ -3012,14 +3545,18 @@ public final class ShelfSyncService {
         serverURL: URL,
         keys: ShelfSyncCrypto.DerivedKeys,
         accessKey: String,
-        mirrorToFallback: Bool = true
+        mirrorToFallback: Bool = true,
+        mirrorToLANMesh: Bool = true
     ) {
         let primaryKey = (activeMode == .selfHosted) ? accessKey : ""
         if activeServerURL != nil {
             transmitEnvelopeToPrimary(env, serverURL: serverURL, keys: keys, accessKey: primaryKey)
         }
-        if mirrorToFallback, activeMode == .lanWithSelfHosted, let fbURL = fallbackServerURL {
+        if mirrorToFallback, activeMode == .lanWithSelfHosted, fallbackConnected, let fbURL = fallbackServerURL {
             transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
+        }
+        if mirrorToLANMesh, lanPeerMesh != nil {
+            lanPeerMesh?.broadcastEnvelope(env)
         }
     }
 
@@ -3109,6 +3646,472 @@ public final class ShelfSyncService {
         ws.send(.string(text)) { _ in }
     }
 
+    // MARK: 无游标 Manifest 差集对账 & 局域网端点通告（跨切网/断网恢复零丢失 + 同 Wi-Fi 大图直拉）
+
+    private enum ReconcileTarget {
+        case primary
+        case fallback
+        case lanMeshPeer(URL)
+    }
+
+    private func recordDeletedTombstone(id: UUID, timestampMs: Int64) {
+        recentDeletedItemTimestamps[id] = max(recentDeletedItemTimestamps[id] ?? 0, timestampMs)
+        syncedTimestampByUUID[id] = max(syncedTimestampByUUID[id] ?? 0, timestampMs)
+        if recentDeletedItemTimestamps.count > 128 {
+            let sorted = recentDeletedItemTimestamps.sorted { $0.value < $1.value }
+            for (oldKey, _) in sorted.prefix(recentDeletedItemTimestamps.count - 96) {
+                recentDeletedItemTimestamps.removeValue(forKey: oldKey)
+            }
+        }
+    }
+
+    private func recordRemoteItemMetadata(uuid: UUID, rawID: String, timestampMs: Int64) {
+        let protectedIDs: Set<UUID> = {
+            var set = Set<UUID>((store?.items ?? []).map(\.id))
+            set.formUnion(recentDeletedItemTimestamps.keys)
+            set.insert(uuid)
+            return set
+        }()
+        if !rawID.isEmpty {
+            rawRemoteIDByUUID[uuid] = rawID
+            if rawRemoteIDByUUID.count > 256 {
+                let removable = rawRemoteIDByUUID.keys.filter { !protectedIDs.contains($0) }
+                for k in removable.prefix(max(0, rawRemoteIDByUUID.count - 192)) {
+                    rawRemoteIDByUUID.removeValue(forKey: k)
+                }
+            }
+        }
+        if timestampMs > 0 {
+            syncedTimestampByUUID[uuid] = max(syncedTimestampByUUID[uuid] ?? 0, timestampMs)
+            if syncedTimestampByUUID.count > 256 {
+                let removable = syncedTimestampByUUID
+                    .filter { !protectedIDs.contains($0.key) }
+                    .sorted { $0.value < $1.value }
+                for (k, _) in removable.prefix(max(0, syncedTimestampByUUID.count - 192)) {
+                    syncedTimestampByUUID.removeValue(forKey: k)
+                }
+            }
+        }
+    }
+
+    private func buildLocalManifest() -> [WSManifestEntryDTO] {
+        var entries: [WSManifestEntryDTO] = []
+        var activeUUIDs = Set<UUID>()
+        if let items = store?.items {
+            for item in items.prefix(64) {
+                if item.kind == .file { continue }
+                if item.kind == .image, !preferences.syncImages { continue }
+                activeUUIDs.insert(item.id)
+                let wireID = rawRemoteIDByUUID[item.id] ?? item.id.uuidString
+                let localTs = Int64(item.lastActivityAt.timeIntervalSince1970 * 1000)
+                let ts = max(localTs, syncedTimestampByUUID[item.id] ?? 0)
+                entries.append(WSManifestEntryDTO(id: wireID, updatedAt: ts, op: "upsert"))
+            }
+        }
+        // 删除墓碑按时间倒序且放在清单前部（最多 32 条最近删除），防止被活跃条目挤出 64 条回补上限
+        let sortedTombstones = recentDeletedItemTimestamps
+            .filter { !activeUUIDs.contains($0.key) }
+            .sorted { $0.value > $1.value }
+            .prefix(32)
+        var tombstoneEntries: [WSManifestEntryDTO] = []
+        for (delUUID, delTs) in sortedTombstones {
+            let wireID = rawRemoteIDByUUID[delUUID] ?? delUUID.uuidString
+            tombstoneEntries.append(WSManifestEntryDTO(id: wireID, updatedAt: delTs, op: "delete"))
+        }
+        return tombstoneEntries + entries
+    }
+
+    private func sendManifestMessage(channel: TransportChannel) {
+        let entries = buildLocalManifest()
+        let msg = WSManifestMessageDTO(type: "manifest", manifest: entries)
+        guard let data = try? JSONEncoder().encode(msg),
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        switch channel {
+        case .primary:
+            guard let ws = webSocketTask, ws.state == .running else { return }
+            ws.send(.string(text)) { _ in }
+        case .fallback:
+            guard let ws = fallbackWebSocketTask, ws.state == .running else { return }
+            ws.send(.string(text)) { _ in }
+        }
+    }
+
+    private func collectAnnounceableLANEndpoints() -> [String] {
+        guard activeLANPort > 0, lanRelayServer?.isRunning == true else { return [] }
+        let ifaces = ShelfLANNetworkInspector.detectLocalIPv4Interfaces()
+        var urls: [String] = []
+        for iface in ifaces {
+            let ip = iface.ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ip.isEmpty else { continue }
+            let urlStr = "http://\(ip):\(activeLANPort)"
+            if !urls.contains(urlStr) {
+                urls.append(urlStr)
+            }
+            if urls.count >= 4 { break }
+        }
+        return urls
+    }
+
+    private func announceLocalLANEndpointsToServer() {
+        guard isRunning, activeMode == .lanWithSelfHosted,
+              let ws = fallbackWebSocketTask, ws.state == .running
+        else { return }
+        let endpoints = collectAnnounceableLANEndpoints()
+        let msg = WSAnnounceMessageDTO(type: "announce", lanEndpoints: endpoints)
+        guard let data = try? JSONEncoder().encode(msg),
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        ws.send(.string(text)) { _ in }
+    }
+
+    private func updatePeerLANEndpoints(from infos: [WSPeerLanInfoDTO]) {
+        var next: [String: [URL]] = [:]
+        for info in infos {
+            guard let devID = info.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !devID.isEmpty,
+                  devID != preferences.deviceID,
+                  let rawEndpoints = info.endpoints
+            else { continue }
+            var urls: [URL] = []
+            for raw in rawEndpoints.prefix(6) {
+                let norm = ShelfSyncCrypto.normalizeServerURLString(raw)
+                guard let comps = URLComponents(string: norm),
+                      comps.scheme?.lowercased() == "http",
+                      comps.user == nil,
+                      (comps.path.isEmpty || comps.path == "/"),
+                      comps.query == nil,
+                      comps.fragment == nil,
+                      let port = comps.port, (1...65535).contains(port),
+                      let host = comps.host,
+                      ShelfLANNetworkInspector.isPrivateLANIPv4(host),
+                      let url = comps.url
+                else { continue }
+                if !urls.contains(url) {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                next[devID] = urls
+            }
+        }
+        peerLanEndpointsByDeviceID = next
+    }
+
+    /// 零泄露同 Wi-Fi 大图竞速：先并发完成 `/healthz?room=...&nonce=...` HMAC `roomProof` + `deviceId` 验签，
+    /// 验签通过后才发带 `Authorization` 的直拉请求，杜绝跨同名私网段向陌生主机泄露房间密钥。
+    private func raceVerifiedLANBlobDownload(
+        candidateURLs: [URL],
+        expectedDeviceID: String,
+        blobID: String,
+        encrypted: Bool,
+        keys: ShelfSyncCrypto.DerivedKeys
+    ) async -> Data? {
+        guard !candidateURLs.isEmpty else { return nil }
+        let now = Date()
+        let cacheTTL: TimeInterval = 90
+        var cachedResults: [URL: Bool] = [:]
+        for url in candidateURLs {
+            let cacheKey = "\(expectedDeviceID)|\(url.absoluteString)"
+            if let entry = verifiedPeerLANBlobCache[cacheKey], now.timeIntervalSince(entry.verifiedAt) < cacheTTL {
+                cachedResults[url] = entry.ok
+            }
+        }
+        let immutableCached = cachedResults
+        let result: (data: Data?, probed: [(URL, Bool)]) = await Task.detached(priority: .utility) {
+            await withTaskGroup(of: (URL, Bool, Data?).self) { group in
+                for url in candidateURLs {
+                    group.addTask {
+                        let verified: Bool
+                        if let cached = immutableCached[url] {
+                            verified = cached
+                        } else {
+                            verified = await Self.verifyPeerLANRoomProof(
+                                baseURL: url,
+                                expectedDeviceID: expectedDeviceID,
+                                keys: keys,
+                                timeout: 0.35
+                            )
+                        }
+                        guard verified else {
+                            return (url, false, nil)
+                        }
+                        let data = await Self.downloadAndDecryptBlob(
+                            blobID: blobID,
+                            encrypted: encrypted,
+                            serverURL: url,
+                            keys: keys,
+                            accessKey: "",
+                            timeout: 1.5,
+                            session: nil
+                        )
+                        return (url, true, data)
+                    }
+                }
+                var probedList: [(URL, Bool)] = []
+                for await (url, verified, data) in group {
+                    if immutableCached[url] == nil {
+                        probedList.append((url, verified))
+                    }
+                    if let data {
+                        group.cancelAll()
+                        return (data, probedList)
+                    }
+                }
+                return (nil, probedList)
+            }
+        }.value
+        let stampedAt = Date()
+        for (url, ok) in result.probed {
+            verifiedPeerLANBlobCache["\(expectedDeviceID)|\(url.absoluteString)"] = (stampedAt, ok)
+        }
+        if verifiedPeerLANBlobCache.count > 64 {
+            verifiedPeerLANBlobCache.removeAll(keepingCapacity: false)
+        }
+        return result.data
+    }
+
+    private nonisolated static func verifyPeerLANRoomProof(
+        baseURL: URL,
+        expectedDeviceID: String,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        guard var comps = URLComponents(url: baseURL.appendingPathComponent("healthz"), resolvingAgainstBaseURL: false) else {
+            return false
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "room", value: keys.roomID),
+            URLQueryItem(name: "nonce", value: nonce),
+        ]
+        guard let url = comps.url else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        let tempSession = makeEphemeralSession(timeout: timeout)
+        defer { tempSession.invalidateAndCancel() }
+        guard let (data, resp) = try? await tempSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let proof = obj["roomProof"] as? String,
+              !proof.isEmpty
+        else {
+            return false
+        }
+        let remoteDevID = (obj["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !expectedDeviceID.isEmpty && !remoteDevID.isEmpty && remoteDevID != expectedDeviceID {
+            return false
+        }
+        let expected = ShelfLANRelayServer.computeDiscoveryProof(
+            roomID: keys.roomID,
+            authToken: keys.authToken,
+            nonce: nonce
+        )
+        return proof.lowercased() == expected.lowercased()
+    }
+
+    private func handleReconcileMissingIDs(_ missingIDs: [String], target: ReconcileTarget) {
+        guard isRunning, let keys = activeKeys else { return }
+        let deviceID = preferences.deviceID
+        let deviceName = preferences.deviceName
+        let syncPinFav = preferences.syncPinnedAndFavorites
+        let maxImageBytes = preferences.maxSyncImageMB * 1024 * 1024
+        let accessKey = preferences.serverAccessKey
+
+        var imagesToUpload: [(item: ShelfClipboardItem, wireID: String, updatedAtMs: Int64)] = []
+        let itemsByUUID: [UUID: ShelfClipboardItem] = Dictionary(
+            (store?.items ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        for rawID in missingIDs.prefix(64) {
+            let uuid = Self.stableUUID(for: rawID)
+            if let item = itemsByUUID[uuid] {
+                if item.kind == .file { continue }
+                let wireID = rawRemoteIDByUUID[uuid] ?? rawID
+                let updatedAtMs = max(
+                    Int64(item.lastActivityAt.timeIntervalSince1970 * 1000),
+                    syncedTimestampByUUID[uuid] ?? 0
+                )
+                if item.kind == .image {
+                    guard preferences.syncImages, imagesToUpload.count < 6 else { continue }
+                    imagesToUpload.append((item, wireID, updatedAtMs))
+                    continue
+                }
+                let textValue = ShelfClipboardItem.normalizedText(item.textContent ?? item.title)
+                guard !textValue.isEmpty else { continue }
+                let textHash = SHA256.hash(data: Data(("text:" + textValue).utf8))
+                    .map { String(format: "%02x", $0) }
+                    .joined()
+                let payload = SyncedItemPayload(
+                    v: 1,
+                    id: wireID,
+                    kind: item.kind.rawValue,
+                    title: item.displayTitle,
+                    textContent: textValue,
+                    sourceAppName: item.sourceAppName ?? deviceName,
+                    colorHex: item.colorHex,
+                    imageMime: nil,
+                    pixelWidth: nil,
+                    pixelHeight: nil,
+                    blobId: nil,
+                    contentHash: textHash,
+                    isPinned: syncPinFav ? item.isPinned : false,
+                    isFavorite: syncPinFav ? item.isFavorite : false,
+                    createdAtMs: Int64(item.createdAt.timeIntervalSince1970 * 1000),
+                    lastUsedAtMs: updatedAtMs
+                )
+                guard let env = makeEncryptedEnvelope(
+                    itemID: wireID,
+                    payload: payload,
+                    blobID: nil,
+                    blobSize: nil,
+                    contentType: nil,
+                    keys: keys,
+                    deviceID: deviceID,
+                    deviceName: deviceName,
+                    createdAtMs: updatedAtMs
+                ) else { continue }
+                sendReconcileEnvelope(env, to: target, keys: keys, accessKey: accessKey)
+            } else if let delTs = recentDeletedItemTimestamps[uuid] {
+                let wireID = rawRemoteIDByUUID[uuid] ?? rawID
+                let env = SyncEnvelopeDTO(
+                    seq: nil,
+                    id: wireID,
+                    room: keys.roomID,
+                    originDeviceId: deviceID,
+                    originDeviceName: deviceName,
+                    platform: "macos",
+                    op: "delete",
+                    encrypted: true,
+                    payload: nil,
+                    blobId: nil,
+                    blobSize: nil,
+                    contentType: nil,
+                    createdAt: delTs
+                )
+                sendReconcileEnvelope(env, to: target, keys: keys, accessKey: accessKey)
+            }
+        }
+
+        guard !imagesToUpload.isEmpty else { return }
+        let gen = sessionGeneration
+        let previousTask = activeReconcileTasks.last
+        let task = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard let self, !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { return }
+            let sharedSession = self.urlSession
+            for entry in imagesToUpload {
+                guard !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { return }
+                let item = entry.item
+                guard let path = item.imagePath, !path.isEmpty else { continue }
+                let fileURL = URL(fileURLWithPath: path)
+                let prepared: (data: Data, mime: String, width: Int, height: Int, encrypted: Data, blobID: String)? = await Task.detached(priority: .utility) {
+                    guard let compact = Self.prepareCompactImageData(at: fileURL, maxBytes: maxImageBytes),
+                          let encrypted = try? ShelfSyncCrypto.encrypt(compact.data, using: keys.aesKey)
+                    else { return nil }
+                    let blobID = "mac-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(20)
+                    return (compact.data, compact.mime, compact.width, compact.height, encrypted, String(blobID))
+                }.value
+                guard let prepared, !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { continue }
+                let payload = SyncedItemPayload(
+                    v: 1,
+                    id: entry.wireID,
+                    kind: item.kind.rawValue,
+                    title: item.displayTitle,
+                    textContent: nil,
+                    sourceAppName: item.sourceAppName ?? deviceName,
+                    colorHex: nil,
+                    imageMime: prepared.mime,
+                    pixelWidth: prepared.width > 0 ? prepared.width : item.imagePixelWidth,
+                    pixelHeight: prepared.height > 0 ? prepared.height : item.imagePixelHeight,
+                    blobId: prepared.blobID,
+                    contentHash: item.imageContentHash,
+                    isPinned: syncPinFav ? item.isPinned : false,
+                    isFavorite: syncPinFav ? item.isFavorite : false,
+                    createdAtMs: Int64(item.createdAt.timeIntervalSince1970 * 1000),
+                    lastUsedAtMs: entry.updatedAtMs
+                )
+                guard let env = self.makeEncryptedEnvelope(
+                    itemID: entry.wireID,
+                    payload: payload,
+                    blobID: prepared.blobID,
+                    blobSize: Int64(prepared.encrypted.count),
+                    contentType: prepared.mime,
+                    keys: keys,
+                    deviceID: deviceID,
+                    deviceName: deviceName,
+                    createdAtMs: entry.updatedAtMs
+                ) else { continue }
+
+                switch target {
+                case .primary:
+                    guard let dstURL = self.activeServerURL else { continue }
+                    let dstKey = (self.activeMode == .selfHosted) ? accessKey : ""
+                    let ok = await Self.uploadEncryptedBlobBytes(
+                        prepared.encrypted,
+                        blobID: prepared.blobID,
+                        serverURL: dstURL,
+                        keys: keys,
+                        accessKey: dstKey,
+                        session: sharedSession
+                    )
+                    guard !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { return }
+                    if ok {
+                        self.transmitEnvelopeToPrimary(env, serverURL: dstURL, keys: keys, accessKey: dstKey)
+                    }
+                case .fallback:
+                    guard let fbURL = self.fallbackServerURL else { continue }
+                    let ok = await Self.uploadEncryptedBlobBytes(
+                        prepared.encrypted,
+                        blobID: prepared.blobID,
+                        serverURL: fbURL,
+                        keys: keys,
+                        accessKey: accessKey,
+                        session: sharedSession
+                    )
+                    guard !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { return }
+                    if ok {
+                        self.uploadedFallbackBlobByItemID[item.id] = (prepared.blobID, Int64(prepared.encrypted.count), prepared.mime)
+                        self.transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
+                    }
+                case .lanMeshPeer(let peerURL):
+                    self.lanPeerMesh?.sendImageEnvelope(
+                        env,
+                        encryptedBlobData: prepared.encrypted,
+                        blobID: prepared.blobID,
+                        toPeerBaseURL: peerURL
+                    )
+                }
+            }
+        }
+        activeReconcileTasks.append(task)
+        if activeReconcileTasks.count > 8 {
+            activeReconcileTasks.removeFirst()
+        }
+    }
+
+    private func sendReconcileEnvelope(
+        _ env: SyncEnvelopeDTO,
+        to target: ReconcileTarget,
+        keys: ShelfSyncCrypto.DerivedKeys,
+        accessKey: String
+    ) {
+        switch target {
+        case .primary:
+            guard let dstURL = activeServerURL else { return }
+            let dstKey = (activeMode == .selfHosted) ? accessKey : ""
+            transmitEnvelopeToPrimary(env, serverURL: dstURL, keys: keys, accessKey: dstKey)
+        case .fallback:
+            guard let fbURL = fallbackServerURL else { return }
+            transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
+        case .lanMeshPeer(let peerURL):
+            lanPeerMesh?.sendEnvelope(env, toPeerBaseURL: peerURL)
+        }
+    }
+
     private func buildWebSocketURL(
         baseURL: URL,
         keys: ShelfSyncCrypto.DerivedKeys,
@@ -3161,9 +4164,10 @@ public final class ShelfSyncService {
             }
         }
 
-        // 文本轻量条目即时同步（仅预热本机新启动的局域网房间，避免双活模式下每次重启向公网自部署重复刷屏）
+        // 文本轻量条目即时同步（仅预热本机新启动的局域网房间，保留条目原始活动时间戳，绝不伪造 NOW 复活远端删除墓碑）
         for item in textItems {
-            pushLocalItemInternal(item, mirrorToFallback: false)
+            let itemTs = max(Int64(item.lastActivityAt.timeIntervalSince1970 * 1000), syncedTimestampByUUID[item.id] ?? 0)
+            pushLocalItemInternal(item, mirrorToFallback: false, mirrorToLANMesh: false, createdAtMsOverride: itemTs)
         }
 
         // 图片条目改为严格串行逐张推送（彻底消除冷启动 3 张大图并发解码叠加内存尖峰），
@@ -3181,6 +4185,7 @@ public final class ShelfSyncService {
             for item in imageItems {
                 guard !Task.isCancelled, self.isRunning else { return }
                 guard let path = item.imagePath, !path.isEmpty else { continue }
+                let itemTs = max(Int64(item.lastActivityAt.timeIntervalSince1970 * 1000), self.syncedTimestampByUUID[item.id] ?? 0)
                 await self.pushLocalImageItem(
                     item,
                     imageURL: URL(fileURLWithPath: path),
@@ -3192,7 +4197,9 @@ public final class ShelfSyncService {
                     keys: keys,
                     accessKey: accessKey,
                     syncPinFav: syncPinFav,
-                    mirrorToFallback: false
+                    mirrorToFallback: false,
+                    mirrorToLANMesh: false,
+                    createdAtMsOverride: itemTs
                 )
             }
             guard !Task.isCancelled else { return }
@@ -3445,18 +4452,19 @@ public final class ShelfSyncService {
         serverURL: URL,
         keys: ShelfSyncCrypto.DerivedKeys,
         accessKey: String,
+        timeout: TimeInterval = 30,
         session sharedSession: URLSession? = nil
     ) async -> Data? {
         await Task.detached(priority: .utility) {
             let url = serverURL.appendingPathComponent("api/v1/blobs/\(blobID)")
             var req = URLRequest(url: url)
-            req.timeoutInterval = 30
+            req.timeoutInterval = timeout
             req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
             req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
             if !accessKey.isEmpty {
                 req.setValue(accessKey, forHTTPHeaderField: "X-Access-Key")
             }
-            let tempSession = sharedSession == nil ? makeEphemeralSession(timeout: 30) : nil
+            let tempSession = sharedSession == nil ? makeEphemeralSession(timeout: timeout) : nil
             let session = sharedSession ?? tempSession!
             defer { tempSession?.invalidateAndCancel() }
             guard let (data, resp) = try? await session.data(for: req),

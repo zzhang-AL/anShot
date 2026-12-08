@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 多端客户端官方分发地址（Mac 应用包内绝不内嵌 Android APK，统一指向 GitHub Releases）。
@@ -81,11 +82,30 @@ public enum IOSShortcutGenerator {
         let config: IOSShortcutConfig
     }
 
+    private static let templateVersion = "v2"
+    private static let diskCacheMaxAgeSeconds: TimeInterval = 180 * 24 * 3600
+    private static let diskCacheMaxFiles = 16
+    public static let defaultSignTimeoutSeconds: TimeInterval = 20
+
     private final class CacheBox: @unchecked Sendable {
         private let lock = NSLock()
         private var entries: [CacheKey: Data] = [:]
         private var order: [CacheKey] = []
+        private var inFlight: [CacheKey: DispatchGroup] = [:]
         private let maxEntries = 12
+        private var cacheDirectoryOverride: URL?
+
+        func setCacheDirectoryOverride(_ url: URL?) {
+            lock.lock()
+            cacheDirectoryOverride = url
+            lock.unlock()
+        }
+
+        func existingInFlightGroup(_ key: CacheKey) -> DispatchGroup? {
+            lock.lock()
+            defer { lock.unlock() }
+            return inFlight[key]
+        }
 
         func get(_ key: CacheKey) -> Data? {
             lock.lock()
@@ -105,10 +125,173 @@ public enum IOSShortcutGenerator {
                 entries.removeValue(forKey: oldest)
             }
         }
+
+        func clearMemory() {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeAll(keepingCapacity: false)
+            order.removeAll(keepingCapacity: false)
+        }
+
+        /// 返回 `(existingGroup, ownedGroup)`：若已有同 Key 正在签名则返回 existingGroup 供等待复用，否则新建 ownedGroup 占有签名权。
+        func beginSigning(_ key: CacheKey) -> (existing: DispatchGroup?, owned: DispatchGroup?) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = inFlight[key] {
+                return (existing, nil)
+            }
+            let group = DispatchGroup()
+            group.enter()
+            inFlight[key] = group
+            return (nil, group)
+        }
+
+        func endSigning(_ key: CacheKey, owned: DispatchGroup) {
+            lock.lock()
+            if inFlight[key] === owned {
+                inFlight.removeValue(forKey: key)
+            }
+            lock.unlock()
+            owned.leave()
+        }
+
+        func resolveDiskCacheDirectory() -> URL {
+            lock.lock()
+            let override = cacheDirectoryOverride
+            lock.unlock()
+            if let override { return override }
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            return base
+                .appendingPathComponent("anShot", isDirectory: true)
+                .appendingPathComponent("signed-shortcuts", isDirectory: true)
+        }
     }
 
     private static let cache = CacheBox()
+    private static let prewarmQueue = DispatchQueue(label: "com.anshot.shortcut-prewarm", qos: .utility, attributes: .concurrent)
     private static let shortcutsExecutablePath = "/usr/bin/shortcuts"
+
+    /// 供单元测试注入独立磁盘缓存目录并重置内存缓存。
+    internal static func setCacheDirectoryOverrideForTesting(_ url: URL?) {
+        cache.setCacheDirectoryOverride(url)
+        cache.clearMemory()
+    }
+
+    /// 仅用于测试预置缓存条目。
+    internal static func seedCachedShortcutForTesting(kind: IOSShortcutKind, config: IOSShortcutConfig, data: Data) {
+        let key = CacheKey(kind: kind, config: config)
+        cache.set(key, data: data)
+        writeDiskCache(key: key, data: data)
+    }
+
+    private static func diskCacheFileURL(for key: CacheKey) -> URL {
+        let raw = "\(templateVersion)|\(key.kind.rawValue)|\(key.config.serverURL)|\(key.config.roomID)|\(key.config.authToken)|\(key.config.accessKey)"
+        let digest = SHA256.hash(data: Data(raw.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        return cache.resolveDiskCacheDirectory().appendingPathComponent("\(templateVersion)-\(key.kind.rawValue)-\(digest).shortcut")
+    }
+
+    private static func readDiskCache(for key: CacheKey) -> Data? {
+        let url = diskCacheFileURL(for: key)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let mdate = attrs[.modificationDate] as? Date,
+           Date().timeIntervalSince(mdate) > diskCacheMaxAgeSeconds
+        {
+            try? fm.removeItem(at: url)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url),
+              data.count >= 16,
+              data.starts(with: Data("AEA1".utf8))
+        else {
+            try? fm.removeItem(at: url)
+            return nil
+        }
+        return data
+    }
+
+    private static func writeDiskCache(key: CacheKey, data: Data) {
+        guard data.count >= 16, data.starts(with: Data("AEA1".utf8)) else { return }
+        let dir = cache.resolveDiskCacheDirectory()
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = diskCacheFileURL(for: key)
+            try data.write(to: url, options: .atomic)
+            pruneDiskCache(in: dir)
+        } catch {
+            // 磁盘缓存写入失败不影响内存返回
+        }
+    }
+
+    private static func pruneDiskCache(in dir: URL) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), urls.count > diskCacheMaxFiles else { return }
+        let sorted = urls.sorted { lhs, rhs in
+            let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return d1 < d2
+        }
+        for stale in sorted.prefix(urls.count - diskCacheMaxFiles) {
+            try? fm.removeItem(at: stale)
+        }
+    }
+
+    /// 0ms 查询已签名的快捷指令缓存（依次命中内存与磁盘缓存，绝不阻塞或拉起子进程）。
+    public static func cachedSignedShortcut(
+        kind: IOSShortcutKind,
+        config: IOSShortcutConfig
+    ) -> Data? {
+        guard config.isValid else { return nil }
+        let key = CacheKey(kind: kind, config: config)
+        if let mem = cache.get(key) {
+            return mem
+        }
+        if let disk = readDiskCache(for: key) {
+            cache.set(key, data: disk)
+            return disk
+        }
+        return nil
+    }
+
+    /// 在后台静默预热签名并落盘缓存（命中缓存时 0ms 回调，避免手机打开扫码页才苦等 Apple 在线公证）。
+    public static func prewarmSignedShortcut(
+        kind: IOSShortcutKind,
+        config: IOSShortcutConfig,
+        completion: (@Sendable (Data?) -> Void)? = nil
+    ) {
+        guard config.isValid else {
+            completion?(nil)
+            return
+        }
+        if let cached = cachedSignedShortcut(kind: kind, config: config) {
+            completion?(cached)
+            return
+        }
+        guard isSystemSignerAvailable else {
+            completion?(nil)
+            return
+        }
+        let cacheKey = CacheKey(kind: kind, config: config)
+        if let existing = cache.existingInFlightGroup(cacheKey) {
+            if let completion {
+                existing.notify(queue: prewarmQueue) {
+                    completion(cachedSignedShortcut(kind: kind, config: config))
+                }
+            }
+            return
+        }
+        prewarmQueue.async {
+            let signed = try? generateSignedShortcut(kind: kind, config: config)
+            completion?(signed)
+        }
+    }
 
     /// 检测本机 `/usr/bin/shortcuts` 工具是否可用。
     public static var isSystemSignerAvailable: Bool {
@@ -167,22 +350,41 @@ public enum IOSShortcutGenerator {
         return try PropertyListSerialization.data(fromPropertyList: workflow, format: .binary, options: 0)
     }
 
-    /// 生成并签名（带内存缓存）可直接安装到 iPhone 的 AEA1 `.shortcut` 字节数据。
+    /// 生成并签名（带内存 + 磁盘缓存、并发去重与 20s 硬超时）可直接安装到 iPhone 的 AEA1 `.shortcut` 字节数据。
     ///
-    /// 注意：首次签名会调用外部 `/usr/bin/shortcuts sign`，请在后台线程调用以免阻塞主线程。
+    /// 注意：首次签名会调用外部 `/usr/bin/shortcuts sign --mode anyone`，请在后台线程调用以免阻塞主线程。
     public static func generateSignedShortcut(
         kind: IOSShortcutKind,
-        config: IOSShortcutConfig
+        config: IOSShortcutConfig,
+        timeoutSeconds: TimeInterval = defaultSignTimeoutSeconds
     ) throws -> Data {
         guard config.isValid else {
             throw IOSShortcutGeneratorError.invalidConfiguration
         }
-        let cacheKey = CacheKey(kind: kind, config: config)
-        if let cached = cache.get(cacheKey) {
+        if let cached = cachedSignedShortcut(kind: kind, config: config) {
             return cached
         }
         guard isSystemSignerAvailable else {
             throw IOSShortcutGeneratorError.signerUnavailable
+        }
+
+        let cacheKey = CacheKey(kind: kind, config: config)
+        let effectiveTimeout = max(3, timeoutSeconds)
+
+        // 并发请求同一配置时合并为单次签名进程，防止多个 17s 请求串行排队叠加
+        let claim = cache.beginSigning(cacheKey)
+        if let existing = claim.existing {
+            _ = existing.wait(timeout: .now() + effectiveTimeout)
+            if let cached = cachedSignedShortcut(kind: kind, config: config) {
+                return cached
+            }
+            throw IOSShortcutGeneratorError.signingFailed("等待并发签名完成超时")
+        }
+        let ownedGroup = claim.owned!
+        defer { cache.endSigning(cacheKey, owned: ownedGroup) }
+
+        if let cached = cachedSignedShortcut(kind: kind, config: config) {
+            return cached
         }
 
         let rawData = try buildUnsignedWorkflowData(kind: kind, config: config)
@@ -207,8 +409,20 @@ public enum IOSShortcutGenerator {
         process.standardError = stderrPipe
         process.standardOutput = Pipe()
 
+        let exitSema = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSema.signal()
+        }
+
         try process.run()
-        process.waitUntilExit()
+        if exitSema.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+            process.terminate()
+            if exitSema.wait(timeout: .now() + 1.5) == .timedOut, process.isRunning {
+                Darwin.kill(process.processIdentifier, SIGKILL)
+                _ = exitSema.wait(timeout: .now() + 0.5)
+            }
+            throw IOSShortcutGeneratorError.signingFailed("Apple 签名服务响应超时，请稍后重试或使用预签名通用模板")
+        }
 
         guard process.terminationStatus == 0,
               let signedData = try? Data(contentsOf: outputURL),
@@ -220,6 +434,7 @@ public enum IOSShortcutGenerator {
         }
 
         cache.set(cacheKey, data: signedData)
+        writeDiskCache(key: cacheKey, data: signedData)
         return signedData
     }
 
