@@ -38,10 +38,10 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    # 版本号：1.1.7 为 OCR 页面全面重构、整段连贯翻译/2D 多行划词、极速离线翻译、局域网中继自愈及 Android 界面与平板多窗重构版。
+    # 版本号：1.1.8 为暂存坞五种停靠形态/纯键盘秒贴流/空格快速预览/可视化设置/120Hz 硬件动效升级，以及全端统一房间自动兜底、局域网多节点网格与清单对账同步版。
     # MARKETING_VERSION 进 CFBundleShortVersionString（用户看到的版本），
     # CURRENT_PROJECT_VERSION 进 CFBundleVersion（构建号，同一版本内递增）。
-    MARKETING_VERSION: "1.1.7"
+    MARKETING_VERSION: "1.1.8"
     # 构建号：build 1 的成包有「开始录制被面板下缘裁掉」的缺陷（验收时发现），
     # 故修复后递增为 2——版本号不变，构建号用于区分同一版本的不同构件。
     # build 3：新增自动化接口（MCP stdio 服务端 + 命令行截图，见 docs/automation/）。
@@ -112,7 +112,8 @@ settings:
     # build 74 (1.1.6)：升级 OCR 翻译质量与原位段落排版：1) 新增代码标识符原样吐回自动拆词补翻（TextTranslator & AppleTranslationBridge 共用当前会话对原样未译出的驼峰/蛇形/短横线标识符拆词补翻，不影响正常句与 URL/路径，并汉化缺少语言包报错）；2) 新增几何感知自然段聚类器 OCRParagraphGrouper 与整段原位块构建（InPlaceOCRLayoutEngine.buildParagraphBlocks），将软换行多行自然段整段送翻彻底消除跨行丢词与尾行错译，原文模式保持逐行精确划词，译文模式整段无缝铺底、统一单行字号与舒展行距排版，悬停对照浮标同步支持整段双语对照（2026-12-07）。
     # build 75 (1.1.6)：补齐整段翻译与代码标识符全量边界调优：1) 原位浮窗译文模式多行整段块升级为基于 NSLayoutManager 的 2D 精准划词与逐行选区高亮，支持多行译文溢出时优先平滑收紧行距防截断，并在画布右键菜单补齐「指定源语言重译」子菜单；2) OCRParagraphGrouper 补齐英文行尾连字符断词、多行列表项悬挂缩进续行、居中弹窗折行与句末闭合引号/括号准确切分；3) SourceLanguageDetector 补齐全大写蛇形常量转小写拆词、反引号包裹剥离及半残译文（残留下划线或长驼峰片段）自动补翻（2026-12-07）。
     # build 76 (1.1.7)：对外正式聚合发行版 v1.1.7（含 macOS OCR 全链路重构与离线翻译加速、局域网中继自愈，以及 Android 客户端重构与平板/折叠屏多窗适配）（2026-12-07）。
-    CURRENT_PROJECT_VERSION: "76"
+    # build 77 (1.1.8)：暂存坞多形态体验全面重构与全端多节点同步升级：1) macOS 暂存坞新增底部托盘、居中浮窗（支持拖拽微调与双击回中）、左/右侧边双列抽屉共五种停靠形态（仅顶部刘海保留边缘悬停，其余形态默认 ⌥V 快捷键/菜单栏呼出零误触），升级灵动图标分类栏、分组条溢出渐隐、设置页可视化位置/主题联动预览与非刘海折叠减噪；2) 补齐纯键盘秒贴流（无文本键盘宿主保障 ↑↓←→/Enter/⌘1~9/⌘F/Tab/直接打字与搜索框边界无缝切卡）及 Space 空格高清快速预览浮层（后台 ImageIO 异步下采样解码 + 点击外部即关），并将卡片悬停/按压全面重构为 Render Server 120Hz 硬件 CoreAnimation 与 GPU shadowPath；3) 全端（macOS / Android / Sync Server）落地清单对账、粘性墓碑、统一房间自动兜底、局域网对等网格、快捷指令缓存预热及新版二维码页与并发加固（2026-12-08）。
+    CURRENT_PROJECT_VERSION: "77"
 
     # 签名：本地自签名证书（详见 plan.md §3.5）
     # 不使用 Apple ID；证书位于 login 钥匙串，名为 "anShot Dev"。
