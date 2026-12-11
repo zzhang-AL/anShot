@@ -233,65 +233,26 @@ public struct BaiduPPOCRProvider: OCRProvider {
     /// 编码图片并返回相对于原图的实际缩放比（优先高质量 JPEG q=0.88 缩减 4–8× 上传体积，失败回退 PNG）。
     static func encodeWithScale(image: CGImage) throws -> (base64: String, scaleX: Double, scaleY: Double) {
         let resized = resizeWithScaleIfNeeded(image, maxSide: maxSide)
-        if let jpeg = OCRImageEncoder.jpegData(from: resized.image, maxSide: maxSide, quality: 0.88) {
+        if let jpeg = ImageCodec.encodeJPEG(resized.image, quality: 0.88, flattenAlphaToWhite: true) {
             return (jpeg.base64EncodedString(), resized.scaleX, resized.scaleY)
         }
-        let buffer = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            buffer as CFMutableData,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
+        guard let png = ImageCodec.encodePNG(resized.image) else {
             throw OCRProviderFailure.unsupportedImage
         }
-        CGImageDestinationAddImage(destination, resized.image, nil)
-        guard CGImageDestinationFinalize(destination) else {
-            throw OCRProviderFailure.unsupportedImage
-        }
-        return ((buffer as Data).base64EncodedString(), resized.scaleX, resized.scaleY)
+        return (png.base64EncodedString(), resized.scaleX, resized.scaleY)
     }
 
-    /// 抽出来单独放，是因为诊断要验证「超限才缩、不超限原样传」。
+    /// 抽出来单独放，是因为单测要验证「超限才缩、不超限原样传」。
     public static func resizeIfNeeded(_ image: CGImage, maxSide: Double) -> CGImage {
-        resizeWithScaleIfNeeded(image, maxSide: maxSide).image
+        ImageCodec.downsample(image, maxLongEdge: maxSide).image
     }
 
-    /// 超出最长边时使用 sRGB 画布降采样，并返回实际缩放比。
+    /// 超出最长边时使用 sRGB 画布降采样，并返回实际缩放比（委托 `AnShotCore.ImageCodec.downsample` 单源实现）。
     static func resizeWithScaleIfNeeded(
         _ image: CGImage,
         maxSide: Double
     ) -> (image: CGImage, scaleX: Double, scaleY: Double) {
-        let longest = Double(max(image.width, image.height))
-        guard longest > maxSide, image.width > 0, image.height > 0 else {
-            return (image, 1.0, 1.0)
-        }
-
-        let ratio = maxSide / longest
-        let width = max(Int((Double(image.width) * ratio).rounded()), 1)
-        let height = max(Int((Double(image.height) * ratio).rounded()), 1)
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: srgb,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return (image, 1.0, 1.0)
-        }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let scaled = context.makeImage() else {
-            return (image, 1.0, 1.0)
-        }
-        return (
-            scaled,
-            Double(scaled.width) / Double(image.width),
-            Double(scaled.height) / Double(image.height)
-        )
+        ImageCodec.downsample(image, maxLongEdge: maxSide)
     }
 
     /// 组装识别请求（不含 token 换取）。公开理由同 `encode`。

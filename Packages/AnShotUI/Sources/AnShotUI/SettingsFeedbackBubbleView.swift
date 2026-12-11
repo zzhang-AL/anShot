@@ -74,10 +74,11 @@ final class SettingsFeedbackBubbleView: NSView {
     private var currentStyle: Style = .info
     private var hoverTrackingArea: NSTrackingArea?
 
-    /// 供测试读取当前气泡是否处于展示态及文案/样式。
+    #if DEBUG
+    /// 供测试读取当前气泡是否处于展示态及文案。
     var isPresentedForTesting: Bool { !isHidden }
     var displayedMessageForTesting: String { messageLabel.stringValue }
-    var displayedStyleForTesting: Style { currentStyle }
+    #endif
 
     override init(frame frameRect: NSRect = .zero) {
         surface = AnShotGlassSurfaceView(

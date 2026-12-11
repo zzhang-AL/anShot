@@ -442,8 +442,8 @@ struct ToolbarCustomizerToolsAndDefaultsTests {
 @Suite("工具栏定制窗口 · 场景隔离与恢复默认")
 struct ToolbarCustomizerScenesAndResetTests {
 
-    @Test("截图 / 录屏 / 贴图三套配置互相隔离")
-    func scenesAreIsolated() throws {
+    @Test("截图工具栏配置改动可完整持久化并按同场景切换无副作用")
+    func screenshotScenePersistsAndSwitchIsIdempotent() throws {
         let fixture = ToolbarCustomizerFixture()
         defer { fixture.cleanup() }
 
@@ -453,48 +453,24 @@ struct ToolbarCustomizerScenesAndResetTests {
         #expect(fixture.controller.moveDisplaySlot(from: 0, toInsertionIndex: 3))
         let screenshotSlots = fixture.controller.displayEntries.map(\.slot)
 
-        // 切到录屏：必须是完整默认配置，不受截图影响。
-        fixture.controller.switchScene(.recording)
-        #expect(fixture.controller.scene == .recording)
-        #expect(fixture.controller.selectedDisplayIndex == nil)
-        #expect(fixture.controller.displayEntries.map(\.slot) == toolbarCustomizerDefaultSlots)
-        #expect(fixture.controller.hiddenToolIdentifiers.isEmpty)
-        #expect(fixture.store.toolDefaults(for: "rectangle", scene: .recording) == nil)
-
-        // 录屏场景独立改动：插一条分割线后，索引 2 仍是矩形。
-        #expect(fixture.controller.insertSeparator(atDisplayIndex: 1))
-        fixture.controller.selectDisplaySlot(at: 2)
-        #expect(fixture.controller.selectedTool == .rectangle)
-        #expect(fixture.controller.setSelectedToolOpacity(0.4))
-        #expect(fixture.store.toolDefaults(for: "rectangle", scene: .recording)?.opacity == 0.4)
-
-        // 贴图场景仍然全新。
-        fixture.controller.switchScene(.pin)
-        #expect(fixture.controller.displayEntries.map(\.slot) == toolbarCustomizerDefaultSlots)
-        #expect(fixture.store.toolDefaults(for: "rectangle", scene: .pin) == nil)
-
-        // 切回截图：原有的顺序与默认属性都还在。
         fixture.controller.switchScene(.screenshot)
+        #expect(fixture.controller.scene == .screenshot)
         #expect(fixture.controller.displayEntries.map(\.slot) == screenshotSlots)
         #expect(fixture.store.toolDefaults(for: "rectangle", scene: .screenshot)?.lineWidth == 9)
 
-        // 三套配置分别持久化。
         let reloaded = fixture.reloadedStore()
         #expect(reloaded.profile(for: .screenshot).slots.first == screenshotSlots.first)
-        #expect(reloaded.profile(for: .recording).slots.contains(.separator))
-        #expect(reloaded.profile(for: .pin) == ToolbarCustomizationProfile.defaultProfile(
-            for: toolbarCustomizerDefaultTools
-        ))
+        #expect(reloaded.toolDefaults(for: "rectangle", scene: .screenshot)?.lineWidth == 9)
     }
 
     @Test("初始场景由构造参数决定")
     func initialSceneIsHonored() {
-        let fixture = ToolbarCustomizerFixture(scene: .pin)
+        let fixture = ToolbarCustomizerFixture(scene: .screenshot)
         defer { fixture.cleanup() }
-        #expect(fixture.controller.scene == .pin)
+        #expect(fixture.controller.scene == .screenshot)
 
-        fixture.controller.switchScene(.pin)
-        #expect(fixture.controller.scene == .pin, "切换同一场景不应产生任何副作用")
+        fixture.controller.switchScene(.screenshot)
+        #expect(fixture.controller.scene == .screenshot, "切换同一场景不应产生任何副作用")
     }
 
     @Test("一键恢复默认清空顺序 / 分割线 / 隐藏 / 默认属性，并只通知一次")

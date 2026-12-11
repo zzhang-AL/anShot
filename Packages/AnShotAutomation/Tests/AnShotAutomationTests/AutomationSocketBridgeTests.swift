@@ -111,7 +111,6 @@ struct AutomationSocketBridgeTests {
             savedURL: nil,
             sourcePixelSize: CGSize(width: 2940, height: 1912)
         )
-        #expect(outcome.image == nil)
         #expect(outcome.pixelSize == CGSize(width: 1568, height: 1020))
 
         let output = CaptureOutput(outcome: outcome)

@@ -1407,13 +1407,9 @@ public final class RecordingSetupPanel: NSObject {
         ))
     }
 
-    // MARK: - 诊断与单测兼容契约
+    // MARK: - 单测兼容契约
 
     #if DEBUG
-    public func confirmForDiagnostics() {
-        activateStart()
-    }
-
     public func cancelForDiagnostics() {
         close()
         onCancel?()
@@ -1423,22 +1419,12 @@ public final class RecordingSetupPanel: NSObject {
         AudioSettings(systemAudio: currentSystemAudio, microphone: currentMicrophone)
     }
 
-    public func setSystemAudioForDiagnostics(_ on: Bool) {
-        currentSystemAudio = on
-        RecordingPreferencesStore.shared.systemAudio = on
-        refreshAllUI()
-    }
-
     public func selectScopeForDiagnostics(index: Int) {
         selectScope(at: index)
     }
 
-    public var scopeOptionCountForDiagnostics: Int { options.count }
-    public var scopeOptionKindsForDiagnostics: [RecordingScopeKind] { options.map(\.kind) }
     public var startEnabledForDiagnostics: Bool { recordVideoRow.isEnabled }
-    public var isPickingForDiagnostics: Bool { isPicking }
     public var statusTextForDiagnostics: String { statusLabel.stringValue }
-    public var candidateTitleForDiagnostics: String? { candidateTitle }
 
     public func selectOutputForDiagnostics(_ isGIF: Bool) {
         currentMode = .quick
@@ -1454,22 +1440,6 @@ public final class RecordingSetupPanel: NSObject {
         if mode == .studio { currentOutputIsGIF = false }
         RecordingPreferencesStore.shared.recordingMode = mode
         refreshAllUI()
-    }
-
-    public var currentOutputForDiagnostics: RecordingOutputChoice { selectedOutput }
-
-    public func setGIFSettingsForDiagnostics(_ settings: GIFSettings) {
-        currentGIFSettings = settings
-        UserDefaults.standard.set(settings.maximumDuration, forKey: Self.lastGIFDurationKey)
-        UserDefaults.standard.set(settings.maximumPixelDimension, forKey: Self.lastGIFDimensionKey)
-        if currentOutputIsGIF {
-            RecordingPreferencesStore.shared.output = .gif(settings)
-        }
-        refreshAllUI()
-    }
-
-    public var audioControlsEnabledForDiagnostics: Bool {
-        micTile.isEnabled && systemAudioTile.isEnabled
     }
 
     public func setMicrophoneStatusForDiagnostics(_ status: MicrophonePermission.Status) {
@@ -1503,13 +1473,10 @@ public final class RecordingSetupPanel: NSObject {
         }
     }
 
-    public var gifNoSoundNoticeVisibleForDiagnostics: Bool { currentMode == .quick && currentOutputIsGIF }
     public var gifParameterRowVisibleForDiagnostics: Bool { currentMode == .quick && currentOutputIsGIF }
-    public var panelHeightForDiagnostics: CGFloat { panel.frame.height }
-    public var contentFittingHeightForDiagnostics: CGFloat { rootStack.fittingSize.height }
 
     public var contentClearanceForDiagnostics: CGFloat {
-        panel.frame.height - (Self.outerPadding * 2 + contentFittingHeightForDiagnostics)
+        panel.frame.height - (Self.outerPadding * 2 + rootStack.fittingSize.height)
     }
 
     public var startButtonRectForDiagnostics: CGRect {

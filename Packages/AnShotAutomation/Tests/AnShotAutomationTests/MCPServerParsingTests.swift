@@ -195,7 +195,7 @@ struct MCPServerParsingTests {
 
         // 验证 metadataText 清晰注明实际编码格式与降级原因。
         let outcome = CaptureOutcome(
-            image: noisyImage,
+            pixelSize: CGSize(width: noisyImage.width, height: noisyImage.height),
             imageData: autoEncoded.data,
             imageFormat: autoEncoded.format,
             jpegQuality: autoEncoded.jpegQuality,

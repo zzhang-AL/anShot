@@ -119,8 +119,10 @@ final class SettingsCardView: NSView {
 
     private let surface = SettingsCardSurfaceView()
 
-    /// 内容视图（诊断与测试可读）。
+    #if DEBUG
+    /// 内容视图（测试可读）。
     var contentViewForTesting: NSView { content }
+    #endif
 
     private func buildLayout() {
         surface.translatesAutoresizingMaskIntoConstraints = false
@@ -235,10 +237,12 @@ final class SettingsTwoColumnGrid: NSView {
     private var columnConstraints: [NSLayoutConstraint] = []
     private(set) var currentColumnCount: Int = 0
 
+    #if DEBUG
     /// 网格项数量（测试辅助）。
     var itemCountForTesting: Int { capsules.count }
     /// 当前实际应用的列数（测试辅助）。
     var currentColumnCountForTesting: Int { currentColumnCount }
+    #endif
 
     /// 给定宽度应使用的列数。
     static func columnCount(forWidth width: CGFloat) -> Int {
@@ -266,10 +270,12 @@ final class SettingsTwoColumnGrid: NSView {
         updateColumnsIfNeeded(for: bounds.width)
     }
 
+    #if DEBUG
     /// 测试辅助：按指定宽度重新计算列数，避免依赖真实窗口布局时机。
     func updateLayoutWidthForTesting(_ width: CGFloat) {
         updateColumnsIfNeeded(for: width)
     }
+    #endif
 
     private func updateColumnsIfNeeded(for width: CGFloat) {
         guard width > 0 else { return }

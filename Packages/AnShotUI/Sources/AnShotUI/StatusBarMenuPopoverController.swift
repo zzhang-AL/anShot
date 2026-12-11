@@ -325,6 +325,7 @@ final class StatusBarMenuPopoverController {
         onDismiss?()
     }
 
+    #if DEBUG
     /// 供离线渲染审计与单元测试直接构建面板视图。
     func makeAuditViewForTesting(
         snapshot: StatusBarMenuSnapshot,
@@ -347,6 +348,7 @@ final class StatusBarMenuPopoverController {
     var hasActiveMonitorsForTesting: Bool {
         globalDismissMonitor != nil || localKeyMonitor != nil || appResignObserver != nil
     }
+    #endif
 
     private func tearDownImmediately() {
         removeDismissMonitors()

@@ -1257,16 +1257,6 @@ public final class SCStreamRecorder: NSObject, ScreenRecording, @unchecked Senda
 
     // MARK: - 辅助
 
-    #if DEBUG
-    /// 诊断专用：流引用是否仍被持有。
-    ///
-    /// 用于验证「停止后资源已释放」——仅凭 `state == .finished` 无法区分
-    /// 「状态已推进」与「流确实被放手」。
-    public var hasActiveStreamForDiagnostics: Bool {
-        lock.withLock { stream != nil }
-    }
-    #endif
-
     private static func recordingError(from error: Error) -> RecordingError {
         if let recordingError = error as? RecordingError {
             return recordingError

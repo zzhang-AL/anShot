@@ -844,7 +844,7 @@ final class ScrollshotResultController: NSObject, NSWindowDelegate {
 
     // MARK: - 测试探针
 
-    var windowFrameForTesting: CGRect { panel?.frame ?? .zero }
+    #if DEBUG
     var previewModeForTesting: PreviewMode { previewMode }
     var scrollOrientationForTesting: ScrollOrientation { scrollOrientation }
     var summarizedWarningsForTesting: [String] { summarizedWarnings }
@@ -864,10 +864,6 @@ final class ScrollshotResultController: NSObject, NSWindowDelegate {
     }
     /// 顶栏左边界相对窗口内容区的偏移（应与主预览卡片外边距对齐）。
     var headerLeadingInsetForTesting: CGFloat { headerBarView?.frame.minX ?? 0 }
-    #if DEBUG
-    var contentViewForDiagnostics: NSView? { panel?.contentView }
-    var panelForDiagnostics: NSPanel? { panel }
-    #endif
     /// 结果窗必须能成为 key window，快捷键才不会漏给前台应用。
     var canBecomeKeyForTesting: Bool { panel?.canBecomeKey ?? false }
     /// 为 false 才表示「弹出即取 key」，而不是等用户点到需要键盘的控件。
@@ -900,6 +896,7 @@ final class ScrollshotResultController: NSObject, NSWindowDelegate {
         previewModeControl?.selectedIndex = mode.rawValue
         applyPreviewLayout(for: image, preserveScrollFraction: false)
     }
+    #endif
 }
 
 // MARK: - 面板快捷键子类

@@ -24,8 +24,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     /// 紧贴状态栏底沿的现代原生液态玻璃快捷面板（按需创建，关闭即释放，严守空闲零窗口）。
     private var statusPopoverController: StatusBarMenuPopoverController?
-    /// 最近一次写入状态栏菜单的轻量状态指纹（兼容测试菜单构建路径）。
-    private var lastStatusMenuSignature: String?
 
     /// 历史记录（M3-6）：本机索引 + 缩略图，只记路径不存位图。
     private let historyStore = HistoryStore(directory: HistoryStore.defaultDirectory())
@@ -220,16 +218,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 因在设置里录制新组合而临时让出的直达热键。
     private var suspendedIntentShortcuts: [GlobalShortcutAction: Shortcut] = [:]
 
-    /// 固定截图的非模态提示门面。它本身不持有窗口（真正展示由 `ToastPresenter` 负责），
-    /// 仍然按需创建、展示后立即释放引用，保持「空闲期不残留任何界面对象」的纪律。
-    private var pinNoticeStorage: PinNotice?
-
     private func showPinNotice(_ text: String) {
-        let notice = pinNoticeStorage ?? PinNotice()
-        pinNoticeStorage = notice
-        notice.show(text)
-        // 门面无状态，提示已经交给 ToastPresenter；这里立刻切断引用。
-        pinNoticeStorage = nil
+        ToastPresenter.show(text, duration: 2.6)
     }
 
     /// 划词翻译（`⌥D`）与可选悬浮「译」小按钮控制器。
@@ -697,18 +687,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         SettingsMainMenu.install()
 
         // 覆盖层的录制请求经由通知送达（见 observeRecordingRequests）
-        #if DEBUG
-        // 流程诊断只验证「通知被正确发出并携带了正确的 scope/矩形/音频」。
-        // 若这里照常去录，它会写文件、开麦克风、还与诊断抢捕获资源，
-        // 而诊断本身并不验证成片质量（那是 `-diagnoseRecording` 的事）。
-        if CaptureDiagnostics.shouldSkipRecordingRequests() {
-            logger.notice("recording requests ignored: diagnoseRecordFlow 模式")
-        } else {
-            observeRecordingRequests()
-        }
-        #else
         observeRecordingRequests()
-        #endif
         permissionAtLaunch = permissionService.current()
         logger.notice("launched; screenCapturePermission=\(String(describing: self.permissionAtLaunch), privacy: .public)")
         installStatusItem()
@@ -752,8 +731,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if let imagePath = Self.editImageArgument(),
                   let image = ImageSourceLauncher.loadImage(at: URL(fileURLWithPath: imagePath)) {
             overlayController.present(image: image, sourceURL: URL(fileURLWithPath: imagePath))
-        } else {
-            CaptureDiagnostics.handleCommandLineArguments()
         }
         #endif
     }
@@ -1119,141 +1096,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return sub
     }
 
-    /// 计算状态栏菜单的轻量指纹：任何影响菜单项文案、数量或勾选态的状态变更都会触发刷新。
-    private func statusMenuSignature() -> String {
-        let permission = permissionService.current()
-        let clickThroughCount = overlayController.pinManager.clickThroughCount
-        let pinCount = overlayController.pinManager.pins.count
-        let recActive = recordingController.isActive
-        let recState = String(describing: recordingController.state)
-        let recElapsed = recActive ? RecordingControlBar.format(recordingController.elapsed) : ""
-        let exportPct = exportProgress.map { Int(($0 * 100).rounded()) } ?? -1
-        let shortcutSummary = GlobalShortcutAction.allCases
-            .map { settings.optionalShortcut(for: $0)?.displayName ?? "-" }
-            .joined(separator: ",")
-        let errorSummary = (globalHotKeyError ?? "") + "|" + intentHotKeyErrors.keys.map(\.rawValue).sorted().joined(separator: ",")
-        let scrollProblems = ScrollshotLogStore.shared.entries.filter(\.isProblem).count
-        let hasAccessibility = SystemElementDetector().hasAccessibilityPermission
-        return [
-            String(describing: permission),
-            "\(clickThroughCount):\(pinCount):\(historyStore.entries.count)",
-            "\(recActive):\(recState):\(recElapsed):\(exportPct)",
-            "\(topDockShelfPreferences.isEnabled):\(topDockShelfPreferences.placement.rawValue):\(settings.selectionTranslateFloatingButton):\(hasAccessibility)",
-            "\(scrollProblems)",
-            shortcutSummary,
-            errorSummary,
-        ].joined(separator: "#")
+    #if DEBUG
+    /// 暴露给单元测试核对快捷面板「更多」菜单结构、SF Symbol 与子菜单分组。
+    func makePopoverMoreMenuForTesting() -> NSMenu {
+        makePopoverMoreMenu()
     }
-
-    /// 重建菜单内容。菜单在打开前由 `menuNeedsUpdate` 同步，保证状态实时且定位精准。
-    /// 暴露给单元测试核对菜单栏瘦身结构、SF Symbol 与隐藏规则。
-    func buildStatusMenuForTesting() -> NSMenu {
-        let menu = NSMenu()
-        rebuildMenu(menu)
-        return menu
-    }
-
-    private func rebuildMenu(_ menu: NSMenu) {
-        menu.removeAllItems()
-
-        // 1. 存在任意点击穿透贴图时，在菜单栏最顶部动态置顶一键恢复入口（契约 §5.2）。
-        if overlayController.pinManager.hasClickThroughPins {
-            let count = overlayController.pinManager.clickThroughCount
-            let restoreItem = makeAction(
-                "\(L("menu.disableClickThrough", fallback: "取消贴图穿透"))（\(count)）",
-                #selector(disableAllPinClickThrough),
-                symbol: "cursorarrow.click.badge.clock"
-            )
-            append([restoreItem, .separator()], to: menu)
-        }
-
-        let permission = permissionService.current()
-
-        // 2. 权限状态：已授权时隐藏多余状态行；未授权时突出展示引导。
-        if permission != .granted {
-            append(makeStatusSection(permission), to: menu)
-            append(makePermissionGuideSection(permission), to: menu)
-        } else {
-            // 3. 极简高频捕获区（5 项核心入口 + 原生右对齐快捷键）
-            append(makeCaptureSection(), to: menu)
-            append([.separator()], to: menu)
-        }
-
-        // 4. 录制中直接展开顶层控制，未录时已在高频区的「录制屏幕」子菜单合并
-        if recordingController.isActive {
-            append(makeRecordingSection() + [.separator()], to: menu)
-        }
-
-        // 5. 精简工作台区：历史记录 + 灵动暂存坞（清晰子菜单区分展开与开关）+ 动态固定截图 + 更多工具
-        let shelfRoot = NSMenuItem(
-            title: L("menu.topDockShelf", fallback: "灵动暂存坞"),
-            action: #selector(toggleTopDockShelfFromMenu),
-            keyEquivalent: ""
-        )
-        shelfRoot.target = self
-        shelfRoot.image = menuSymbol(topDockShelfPreferences.placement.symbolName)
-        let shelfSub = NSMenu()
-        let shelfOpenTitle = topDockShelfPreferences.isEnabled ? "展开 / 收起暂存坞" : "开启并展开暂存坞"
-        shelfSub.addItem(makeAction(
-            shelfOpenTitle,
-            #selector(toggleTopDockShelfFromMenu),
-            symbol: topDockShelfPreferences.placement.symbolName,
-            shortcutAction: .toggleShelf
-        ))
-        let placementMenuRoot = NSMenuItem(
-            title: "显示位置（\(topDockShelfPreferences.placement.displayName)）",
-            action: nil,
-            keyEquivalent: ""
-        )
-        placementMenuRoot.image = menuSymbol(topDockShelfPreferences.placement.symbolName)
-        let placementSub = NSMenu()
-        for option in TopDockShelfPlacement.allCases {
-            let item = makeAction(
-                option.displayName,
-                #selector(selectTopDockShelfPlacementFromMenu(_:)),
-                symbol: option.symbolName
-            )
-            item.representedObject = option.rawValue
-            item.state = (option == topDockShelfPreferences.placement) ? .on : .off
-            placementSub.addItem(item)
-        }
-        placementMenuRoot.submenu = placementSub
-        shelfSub.addItem(placementMenuRoot)
-        let shelfToggleTitle = topDockShelfPreferences.isEnabled ? "停用灵动暂存坞" : "启用灵动暂存坞"
-        shelfSub.addItem(makeAction(
-            shelfToggleTitle,
-            #selector(toggleTopDockShelfEnabledFromMenu),
-            symbol: topDockShelfPreferences.isEnabled ? "eye.slash" : "checkmark.circle"
-        ))
-        shelfSub.addItem(.separator())
-        shelfSub.addItem(makeAction("暂存坞设置…", #selector(openShelfSettingsFromMenu), symbol: "slider.horizontal.3"))
-        shelfRoot.submenu = shelfSub
-
-        var utilityItems: [NSMenuItem] = [
-            makeHistoryMenuItem(),
-            shelfRoot,
-        ]
-        if !overlayController.pinManager.pins.isEmpty {
-            utilityItems.append(makePinMenuItem())
-        }
-        utilityItems.append(makeMoreAndDiagnosticsSubmenu())
-        append(utilityItems + [.separator()], to: menu)
-
-        // 6. 设置与退出（标准 HIG 尾部）
-        let settingsItem = makeAction(
-            L("menu.settings", fallback: "设置…"),
-            #selector(openSettings),
-            key: ",",
-            symbol: "gearshape"
-        )
-        let quitItem = NSMenuItem(
-            title: L("menu.quit", fallback: "退出 anShot"),
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        quitItem.image = menuSymbol("power")
-        append([settingsItem, quitItem], to: menu)
-    }
+    #endif
 
     @objc private func checkForUpdates() {
         Task { await UpdateCoordinator.shared.check(manual: true) }
@@ -1268,13 +1116,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(url)
     }
 
-    // MARK: - 菜单区块
-
-    private func append(_ items: [NSMenuItem], to menu: NSMenu) {
-        for item in items {
-            menu.addItem(item)
-        }
-    }
+    // MARK: - 菜单辅助
 
     private func menuSymbol(_ name: String) -> NSImage? {
         let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
@@ -1306,249 +1148,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return item
     }
-
-    private func makeStatus(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        return item
-    }
-
-    private func makeStatusSection(_ permission: ScreenCapturePermission) -> [NSMenuItem] {
-        let title: String
-        switch permission {
-        case .granted:
-            title = "屏幕录制权限：已授权"
-        case .notRequested:
-            title = "屏幕录制权限：尚未授权"
-        case .notGranted:
-            title = "屏幕录制权限：尚未授权（此前请求过）"
-        }
-        return [makeStatus(title)]
-    }
-
-    private func makeHistoryMenuItem() -> NSMenuItem {
-        let baseTitle = L("menu.history", fallback: "历史记录")
-            .replacingOccurrences(of: "…", with: "")
-        let title = historyStore.entries.isEmpty
-            ? baseTitle
-            : "\(baseTitle)（\(historyStore.entries.count)）"
-        return makeAction(title, #selector(openHistory), symbol: "clock.arrow.circlepath")
-    }
-
-    /// 二级「更多工具」子菜单：收纳中低频创作工具、剪贴板快捷动作与排障诊断，保持顶层极致精简。
-    private func makeMoreAndDiagnosticsSubmenu() -> NSMenuItem {
-        let container = NSMenuItem(
-            title: L("menu.moreTools", fallback: "更多工具"),
-            action: nil,
-            keyEquivalent: ""
-        )
-        container.image = menuSymbol("ellipsis.circle")
-
-        let sub = NSMenu()
-        // 创意与进阶工具（与快捷面板术语统一；演播室已收归顶层「录制屏幕」子菜单）
-        sub.addItem(makeAction(
-            L("menu.windowCapture", fallback: "窗体截图"),
-            #selector(startWindowCaptureFlow),
-            symbol: "macwindow",
-            shortcutAction: .windowCapture
-        ))
-        sub.addItem(makeAction(
-            L("menu.chooseWindow", fallback: "从窗口列表截图…"),
-            #selector(chooseWindow),
-            symbol: "macwindow.on.rectangle"
-        ))
-        sub.addItem(.separator())
-
-        sub.addItem(makeAction(
-            L("menu.demoWhiteboard", fallback: "演示白板"),
-            #selector(startDemoWhiteboardFlow),
-            symbol: "pencil.tip.crop.circle"
-        ))
-        sub.addItem(makeAction(
-            L("menu.imageStudio", fallback: "图片工作室…"),
-            #selector(openImageStudio),
-            symbol: "square.grid.2x2"
-        ))
-        sub.addItem(.separator())
-
-        // 文件与剪贴板快捷动作
-        sub.addItem(makeAction(L("menu.openImage", fallback: "打开图片编辑…"), #selector(openImageFile), symbol: "photo.on.rectangle"))
-        sub.addItem(makeAction(L("menu.pinFromClipboard", fallback: "从剪贴板固定截图"), #selector(pinFromPasteboard), symbol: "pin.circle"))
-        sub.addItem(makeAction(L("menu.ocrFromClipboard", fallback: "识别剪贴板文字"), #selector(ocrFromPasteboard), symbol: "doc.on.clipboard"))
-        sub.addItem(makeAction(L("menu.ocrFromFile", fallback: "识别图片文件文字…"), #selector(ocrFromImageFile), symbol: "doc.text.viewfinder"))
-        sub.addItem(.separator())
-
-        // 诊断与日志（仅保留真实排障与日志工具）
-        let diagRoot = NSMenuItem(title: "诊断与日志", action: nil, keyEquivalent: "")
-        diagRoot.image = menuSymbol("wrench.and.screwdriver")
-        let diagMenu = NSMenu()
-        let problems = ScrollshotLogStore.shared.entries.filter(\.isProblem).count
-        let scrollLogTitle = problems > 0
-            ? "长截图日志（\(problems) 条异常）…"
-            : L("menu.scrollshotLog", fallback: "长截图日志…")
-        diagMenu.addItem(makeAction(scrollLogTitle, #selector(openScrollshotLog), symbol: "doc.plaintext"))
-        diagMenu.addItem(makeAction(L("menu.crashLog", fallback: "崩溃日志…"), #selector(openCrashLogs), symbol: "exclamationmark.triangle"))
-        #if DEBUG
-        diagMenu.addItem(.separator())
-        diagMenu.addItem(makeAction("诊断：抓取全屏为 PNG", #selector(diagnoseCapture), symbol: "stethoscope"))
-        #endif
-        diagRoot.submenu = diagMenu
-        sub.addItem(diagRoot)
-
-        // 引导、权限与维护（提升出三级菜单，更易发现）
-        sub.addItem(makeAction(L("menu.welcome", fallback: "欢迎与权限引导…"), #selector(openWelcome), symbol: "hand.wave"))
-        if !SystemElementDetector().hasAccessibilityPermission {
-            sub.addItem(makeAction("授权辅助功能…", #selector(openAccessibilitySettings), symbol: "accessibility"))
-        }
-        sub.addItem(makeAction(L("menu.github", fallback: "项目主页（GitHub）"), #selector(openProjectPage), symbol: "safari"))
-        sub.addItem(.separator())
-        sub.addItem(makeAction(L("menu.checkUpdate", fallback: "检查更新…"), #selector(checkForUpdates), symbol: "arrow.triangle.2.circlepath"))
-        sub.addItem(makeAction(L("menu.relaunch", fallback: "重启 anShot"), #selector(relaunch), symbol: "arrow.clockwise"))
-
-        container.submenu = sub
-        return container
-    }
-
-    private func makePermissionGuideSection(
-        _ permission: ScreenCapturePermission
-    ) -> [NSMenuItem] {
-        switch permission {
-        case .notRequested:
-            return [makeAction("请求屏幕录制权限…", #selector(requestPermission), symbol: "checkmark.shield"), .separator()]
-        case .notGranted:
-            return [makeAction("打开系统设置检查权限…", #selector(openScreenRecordingSettings), symbol: "lock.shield"), .separator()]
-        case .granted:
-            return makeCaptureSection()
-        }
-    }
-
-    /// 极简高频核心捕获区（仅保留最高频 5 项：截图 / 滚动长截图 / 识别文字 / 翻译 / 录制屏幕）。
-    private func makeCaptureSection() -> [NSMenuItem] {
-        // 「识图翻译」二级子菜单收敛框选翻译与划词翻译（与快捷面板名称统一）
-        let translateRoot = NSMenuItem(title: "识图翻译", action: nil, keyEquivalent: "")
-        translateRoot.image = menuSymbol("translate")
-        let translateMenu = NSMenu()
-        translateMenu.addItem(makeAction(
-            L("menu.ocrTranslate", fallback: "框选翻译"),
-            #selector(startOCRAutoTranslateFlow),
-            symbol: "rectangle.and.text.magnifyingglass",
-            shortcutAction: .ocrAutoTranslate
-        ))
-        translateMenu.addItem(makeAction(
-            L("menu.selectionTranslate", fallback: "划词翻译"),
-            #selector(triggerSelectionTranslateFromMenu),
-            symbol: "character.book.closed",
-            shortcutAction: .selectionTranslate
-        ))
-        translateMenu.addItem(.separator())
-        let floatingItem = makeAction(
-            L("menu.selectionTranslateFloating", fallback: "划词悬浮按钮"),
-            #selector(toggleSelectionTranslateFloatingButton),
-            symbol: "sparkles.rectangle.stack"
-        )
-        floatingItem.state = settings.selectionTranslateFloatingButton ? .on : .off
-        translateMenu.addItem(floatingItem)
-        translateRoot.submenu = translateMenu
-
-        // 「录制屏幕」统一收纳区域/全屏录制与演播室入口（与快捷面板结构一致）
-        let recordRoot = NSMenuItem(
-            title: L("menu.recording", fallback: "录制屏幕"),
-            action: #selector(startRecordingFlow),
-            keyEquivalent: ""
-        )
-        recordRoot.target = self
-        recordRoot.image = menuSymbol("record.circle")
-        if let recShortcut = settings.optionalShortcut(for: .recording) {
-            let eq = recShortcut.menuKeyEquivalent
-            if !eq.key.isEmpty {
-                recordRoot.keyEquivalent = eq.key
-                recordRoot.keyEquivalentModifierMask = eq.modifiers
-            }
-        }
-        let recordSub = NSMenu()
-        recordSub.addItem(makeAction(
-            "区域 / 窗口 / GIF 录制…",
-            #selector(startRecordingFlow),
-            symbol: "rectangle.dashed.badge.record",
-            shortcutAction: .recording
-        ))
-        recordSub.addItem(makeAction(
-            L("menu.recordingFullScreen", fallback: "立即全屏录制（MP4）"),
-            #selector(startFullScreenRecording),
-            symbol: "display"
-        ))
-        recordSub.addItem(.separator())
-        let reopenStudioItem = makeAction("继续上次演播室编辑", #selector(reopenLatestStudioProject), symbol: "film.stack")
-        reopenStudioItem.isEnabled = StudioProjectLibrary.latestProject() != nil
-        recordSub.addItem(reopenStudioItem)
-        recordSub.addItem(makeAction("导入视频进入演播室…", #selector(importVideoIntoRecordingStudio), symbol: "plus.rectangle.on.folder"))
-        let recentStudioRoot = NSMenuItem(title: "最近演播室工程", action: nil, keyEquivalent: "")
-        recentStudioRoot.image = menuSymbol("clock.arrow.circlepath")
-        recentStudioRoot.submenu = makeStudioRecentProjectsMenu()
-        recordSub.addItem(recentStudioRoot)
-        recordRoot.submenu = recordSub
-
-        var items: [NSMenuItem] = [
-            makeAction(L("menu.capture", fallback: "区域截图"), #selector(startCapture), symbol: "viewfinder", shortcutAction: .capture),
-            makeAction(L("menu.longScreenshot", fallback: "滚动长截图"), #selector(startLongScreenshotFlow), symbol: "arrow.up.and.down.text.horizontal", shortcutAction: .longScreenshot),
-            makeAction(L("menu.ocr", fallback: "识别文字"), #selector(startOCRCaptureFlow), symbol: "text.viewfinder", shortcutAction: .ocr),
-            translateRoot,
-            recordRoot,
-        ]
-
-        if let globalHotKeyError {
-            items.append(makeStatus("截图快捷键不可用：\(globalHotKeyError)"))
-        }
-        for action in [
-            GlobalShortcutAction.windowCapture,
-            .recording,
-            .longScreenshot,
-            .ocr,
-            .ocrAutoTranslate,
-            .selectionTranslate,
-            .toggleShelf,
-        ] {
-            if let error = intentHotKeyErrors[action] {
-                items.append(makeStatus("\(action.displayName)快捷键不可用：\(error)"))
-            }
-        }
-        return items
-    }
-
-    /// 录制区块：录制中给「停止 / 暂停」，否则给「开始（全屏）」。
-    ///
-    /// 录制期间菜单项切换为「停止录制」并显示计时：控制条可能被用户移到
-    /// 看不见的位置，菜单必须始终是一个可用的入口。
-    private func makeRecordingSection() -> [NSMenuItem] {
-        guard recordingController.isActive else {
-            // 主入口是上面的「开始录制…」：它经过覆盖层与准备面板，
-            // 能选区域/窗口/应用。这里只保留全屏快捷入口，
-            // 方便「马上录整个屏幕」的场景少两步。
-            return [makeAction("开始录制（全屏）", #selector(startFullScreenRecording))]
-        }
-
-        // 导出期间不可能停、不可能暂停：流已停、转码不可中断。
-        // 留着可点的「停止录制」会与控制条（那两个按钮已置灰）自相矛盾。
-        if let progress = exportProgress {
-            let percent = Int((progress * 100).rounded())
-            return [makeStatus("正在生成 GIF…（\(percent)%）")]
-        }
-
-        let elapsed = RecordingControlBar.format(recordingController.elapsed)
-        let pauseTitle = recordingController.state == .paused ? "继续录制" : "暂停录制"
-        return [
-            makeAction("停止录制（\(elapsed)）", #selector(stopRecording)),
-            makeAction(pauseTitle, #selector(toggleRecordingPause)),
-            makeAction("取消并丢弃录制", #selector(cancelRecording)),
-        ]
-    }
-
-    #if DEBUG
-    private func makeDiagnosticSection() -> [NSMenuItem] {
-        [makeAction("诊断：抓取全屏为 PNG", #selector(diagnoseCapture), symbol: "stethoscope"), .separator()]
-    }
-    #endif
-
 
     // MARK: - 权限动作
 
@@ -1722,41 +1321,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public static func isDiagnosticLaunch(arguments: [String] = CommandLine.arguments) -> Bool {
         #if DEBUG
         let diagnosticArguments: Set<String> = [
-            "-diagnoseCapture",
-            "-diagnoseRegion",
-            "-diagnoseBoth",
-            "-diagnoseBenchmark",
-            "-diagnoseOverlay",
-            "-diagnoseSelection",
-            "-diagnoseSelectionPhase",
-            "-diagnoseAnnotation",
-            "-diagnoseAnnotationInput",
-            "-diagnoseColorPanel",
-            "-diagnoseExport",
-            "-diagnoseMemory",
-            "-diagnoseWindows",
-            "-diagnoseDetection",
-            "-diagnoseSettings",
-            "-diagnoseSettingsWindow",
-            "-diagnoseRecording",
-            "-diagnoseGIF",
-            "-requestMicrophoneAccess",
-            "-diagnoseRecordingUI",
-            "-diagnoseRecordingFrame",
-            "-diagnoseRecordFlow",
-            "-diagnoseWindowFollow",
-            "-diagnoseScrollshot",
-            "-diagnoseScrollshotLive",
-            "-diagnoseScrollshotEntry",
-            "-diagnoseScrollshotOverlay",
-            "-diagnoseScrollshotPanel",
-            "-diagnoseOCR",
-            "-diagnoseOCRProvider",
-            "-diagnoseM3Annotation",
-            "-diagnosePin",
-            "-diagnoseHistory",
-            "-diagnoseTranslation",
-            "-diagnoseLaunchAtLogin",
             "-showSettings",
             "-showWelcome",
             "-editImage",
@@ -1765,10 +1329,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             "-checkUpdates",
             "-showAbout",
         ]
-        if arguments.contains(where: { diagnosticArguments.contains($0) }) {
-            return true
-        }
-        return arguments == CommandLine.arguments && CaptureDiagnostics.hasDiagnosticRequest()
+        return arguments.contains(where: { diagnosticArguments.contains($0) })
         #else
         return false
         #endif
@@ -2313,21 +1874,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             topDockShelfPreferences.placement = placement
             NotificationCenter.default.post(name: Self.topDockShelfDidChangeNotification, object: nil)
         }
-    }
-
-    @objc private func selectTopDockShelfPlacementFromMenu(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let placement = TopDockShelfPlacement(rawValue: raw)
-        else { return }
-        selectTopDockShelfPlacement(placement)
-    }
-
-    @objc private func toggleTopDockShelfEnabledFromMenu() {
-        setTopDockShelfEnabledFromMenu(!topDockShelfPreferences.isEnabled)
-    }
-
-    @objc private func openShelfSettingsFromMenu() {
-        openSettings(initialPage: .shelf)
     }
 
     /// 菜单入口：启动全屏演示白板 / 实时桌面标注模式。
@@ -3042,31 +2588,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private static func shellQuoted(_ path: String) -> String {
         "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
-
-    // MARK: - 诊断（仅 Debug 构建）
-
-    #if DEBUG
-    /// 从菜单触发的诊断入口（命令行入口见 CaptureDiagnostics）。
-    @objc private func diagnoseCapture() {
-        CaptureDiagnostics.runFromMenu()
-    }
-    #endif
 }
-
-#if DEBUG
-/// 诊断入口：验证接线存在（单测看不到这层）。
-///
-/// 整个扩展必须在 `#if DEBUG` 内：它引用的访问器只存在于 DEBUG 里，
-/// 放出去会让 Release 构建直接失败（实测）。
-extension AppDelegate {
-
-    var overlayControllerForDiagnosticsHasSavedHandler: Bool {
-        overlayController.debugHasSavedHandlerForDiagnostics
-    }
-
-    var historyStoreForDiagnostics: HistoryStore { historyStore }
-}
-#endif
 
 /// 打开历史记录面板。
 extension AppDelegate {
@@ -3081,23 +2603,6 @@ extension AppDelegate {
     /// 打开长截图日志。`show()` 自己会先 `refresh()`，所以这里不预读。
     @objc func openScrollshotLog() {
         scrollshotLogWindow.show()
-    }
-}
-
-// MARK: - NSMenuDelegate
-
-extension AppDelegate: NSMenuDelegate {
-    /// 在系统计算下拉菜单弹出坐标与尺寸**之前**同步菜单内容。
-    ///
-    /// 绝不在 `menuWillOpen` 里清空重建：macOS 14/15 在 `menuWillOpen` 之前就已经算好了弹窗锚点，
-    /// 事后增删菜单项会导致状态栏下拉菜单明显偏离图标。这里配合指纹比对：状态不变时零改动、状态变化时提前更新并测量。
-    public func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === statusItem?.menu else { return }
-        let signature = statusMenuSignature()
-        if menu.items.isEmpty || signature != lastStatusMenuSignature {
-            rebuildMenu(menu)
-            lastStatusMenuSignature = signature
-        }
     }
 }
 

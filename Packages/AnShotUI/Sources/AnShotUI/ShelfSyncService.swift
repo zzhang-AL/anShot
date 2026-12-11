@@ -1143,13 +1143,12 @@ public final class ShelfSyncService {
     private var fallbackReconnectTask: Task<Void, Never>?
     private var fallbackReconnectAttempt = 0
 
+    #if DEBUG
     // 仅供单元测试观测 WebSocket 专属会话的创建与回收计数，确保每次重连 100% 释放旧会话。
     internal private(set) var primaryWebSocketSessionCreateCountForTesting = 0
     internal private(set) var primaryWebSocketSessionInvalidateCountForTesting = 0
-    internal private(set) var fallbackWebSocketSessionCreateCountForTesting = 0
-    internal private(set) var fallbackWebSocketSessionInvalidateCountForTesting = 0
     internal var hasActivePrimaryWebSocketSessionForTesting: Bool { primaryWebSocketSession != nil }
-    internal var hasActiveFallbackWebSocketSessionForTesting: Bool { fallbackWebSocketSession != nil }
+    #endif
 
     private var isRunning = false
     private var activeMode: ShelfSyncMode?
@@ -1194,12 +1193,22 @@ public final class ShelfSyncService {
     /// 局域网模式是否启用 Bonjour 广播（单元测试可关闭避免局域网噪声）。
     public var bonjourEnabledForLAN: Bool = true
 
+    #if DEBUG
     /// 可选覆盖局域网监听端口（测试传入 `0` 由系统分配空闲端口；生产留 `nil` 读取 `preferences.lanPort`）。
     public var lanPortOverrideForTesting: UInt16?
 
     /// 去中心化局域网模式下供单测观测已接入的出站对等节点。
     internal var connectedLANMeshPeersForTesting: [ShelfLANPeerMesh.PeerLinkSummary] {
         lanPeerMesh?.activeLinkSummariesForTesting ?? []
+    }
+    #endif
+
+    private var desiredLANPort: UInt16 {
+        #if DEBUG
+        return lanPortOverrideForTesting ?? UInt16(preferences.lanPort)
+        #else
+        return UInt16(preferences.lanPort)
+        #endif
     }
 
     /// 显式登记已知局域网对等节点地址（如导入 Android 局域网配对码时直接接入去中心化对等网，无需等待 Bonjour）。
@@ -1356,7 +1365,7 @@ public final class ShelfSyncService {
 
         switch preferences.mode {
         case .lan, .lanWithTailscale:
-            let desiredPort = lanPortOverrideForTesting ?? UInt16(preferences.lanPort)
+            let desiredPort = desiredLANPort
             if isRunning,
                activeMode == preferences.mode,
                activeKeys?.roomID == keys.roomID,
@@ -1374,7 +1383,7 @@ public final class ShelfSyncService {
                 state = .unconfigured("请填写兜底自部署同步服务器地址")
                 return
             }
-            let desiredPort = lanPortOverrideForTesting ?? UInt16(preferences.lanPort)
+            let desiredPort = desiredLANPort
             if isRunning,
                activeMode == .lanWithSelfHosted,
                fallbackServerURL == fallbackURL,
@@ -2300,7 +2309,7 @@ public final class ShelfSyncService {
                   self.lanRelayServer?.isRunning != true
             else { return }
 
-            let desiredPort = self.lanPortOverrideForTesting ?? UInt16(self.preferences.lanPort)
+            let desiredPort = self.desiredLANPort
             let oldRelay = self.lanRelayServer
             oldRelay?.onListenerFailed = nil
             oldRelay?.stop()
@@ -2392,7 +2401,9 @@ public final class ShelfSyncService {
         if let oldSession = primaryWebSocketSession {
             primaryWebSocketSession = nil
             oldSession.invalidateAndCancel()
+            #if DEBUG
             primaryWebSocketSessionInvalidateCountForTesting += 1
+            #endif
             if reclaimMemory {
                 IdleMemoryReclaimer.shared.schedule()
             }
@@ -2420,7 +2431,6 @@ public final class ShelfSyncService {
         if let oldSession = fallbackWebSocketSession {
             fallbackWebSocketSession = nil
             oldSession.invalidateAndCancel()
-            fallbackWebSocketSessionInvalidateCountForTesting += 1
             if reclaimMemory {
                 IdleMemoryReclaimer.shared.schedule()
             }
@@ -2496,7 +2506,9 @@ public final class ShelfSyncService {
 
         let wsSession = Self.makeWebSocketSession()
         self.primaryWebSocketSession = wsSession
+        #if DEBUG
         self.primaryWebSocketSessionCreateCountForTesting += 1
+        #endif
         let wsTask = wsSession.webSocketTask(with: request)
         wsTask.maximumMessageSize = 2 * 1024 * 1024
         self.webSocketTask = wsTask
@@ -2540,7 +2552,6 @@ public final class ShelfSyncService {
 
         let wsSession = Self.makeWebSocketSession()
         self.fallbackWebSocketSession = wsSession
-        self.fallbackWebSocketSessionCreateCountForTesting += 1
         let wsTask = wsSession.webSocketTask(with: request)
         wsTask.maximumMessageSize = 2 * 1024 * 1024
         self.fallbackWebSocketTask = wsTask

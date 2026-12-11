@@ -422,10 +422,12 @@ enum ForegroundPolicyCoordinator {
         }
     }
 
+    #if DEBUG
     static func resetForTesting() {
         activeTokens.removeAll()
         if NSApp.activationPolicy() == .regular {
             NSApp.setActivationPolicy(.accessory)
         }
     }
+    #endif
 }

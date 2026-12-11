@@ -579,14 +579,50 @@ enum AutomationDaemonClient {
 /// 统一的自动化动作执行器：供常驻 Socket 服务端与 `--ipc-request` 兜底子进程共用同一套实现。
 enum IPCActionExecutor {
 
-    /// 供常驻 Unix Domain Socket 服务端执行：强制执行总开关 + Token 鉴权、路径沙箱校验与隐私窗口屏蔽。
+    /// 供常驻 Unix Domain Socket 服务端执行：截图载荷随二进制帧直接透传，不额外落盘。
     static func executeForDaemon(
         _ request: DaemonSocketRequest,
         securitySettings: AutomationSecuritySettings = .shared
     ) async -> (report: CommandReport, binaryData: Data?) {
+        let result = await execute(
+            action: request.action,
+            accessToken: request.accessToken,
+            timeoutSeconds: request.timeoutSeconds,
+            outputPath: request.outputPath,
+            writeCaptureToOutputPath: false,
+            securitySettings: securitySettings
+        )
+        return (result.report, result.binaryData)
+    }
+
+    /// 供 `--ipc-request` 兜底子实例执行：截图二进制写入沙箱中转文件，返回报告与退出码。
+    static func executeForIPCRequest(
+        _ request: IPCRequest,
+        securitySettings: AutomationSecuritySettings = .shared
+    ) async -> (report: CommandReport, exitCode: Int32) {
+        let result = await execute(
+            action: request.action,
+            accessToken: request.accessToken,
+            timeoutSeconds: request.watchdogTimeoutSeconds,
+            outputPath: request.outputPath,
+            writeCaptureToOutputPath: true,
+            securitySettings: securitySettings
+        )
+        return (result.report, result.report.ok ? 0 : 1)
+    }
+
+    /// 唯一执行核心：统一鉴权、路径沙箱校验、动作分发与错误归一化。
+    private static func execute(
+        action: IPCRequest.Action,
+        accessToken: String?,
+        timeoutSeconds: Double,
+        outputPath: String?,
+        writeCaptureToOutputPath: Bool,
+        securitySettings: AutomationSecuritySettings
+    ) async -> (report: CommandReport, binaryData: Data?) {
         do {
             try AutomationSecurityGate.authorize(
-                providedToken: request.accessToken,
+                providedToken: accessToken,
                 settings: securitySettings
             )
         } catch let error as AutomationError {
@@ -595,19 +631,36 @@ enum IPCActionExecutor {
             return (CommandReport.failure("自动化鉴权失败：\(error.localizedDescription)"), nil)
         }
 
-        switch request.action {
+        switch action {
         case .listWindows:
             return (CommandReport(ok: true, windows: WindowCatalog.all()), nil)
 
         case .capture(var params):
             params.savePath = nil
             do {
-                let timeout = max(10, request.timeoutSeconds)
+                let safeOutputURL: URL?
+                if writeCaptureToOutputPath {
+                    guard let outputPath else {
+                        throw AutomationError.outputFailed("IPC 请求缺少中转输出路径。")
+                    }
+                    safeOutputURL = try AutomationPathSandbox.validateTransferOutputPath(outputPath)
+                } else {
+                    safeOutputURL = nil
+                }
+                let timeout = max(10, timeoutSeconds)
                 let outcome = try await CaptureService.capture(
                     params,
                     lockTimeout: timeout,
                     authorizedByDaemon: true
                 )
+                if let safeOutputURL {
+                    try IPCRequest.writePrivateFile(outcome.imageData, to: safeOutputURL)
+                    let report = CommandReport(
+                        ok: true,
+                        capture: CaptureOutput(outcome: outcome, overrideSavedPath: safeOutputURL.path)
+                    )
+                    return (report, nil)
+                }
                 let report = CommandReport(
                     ok: true,
                     capture: CaptureOutput(outcome: outcome, overrideSavedPath: nil)
@@ -649,8 +702,8 @@ enum IPCActionExecutor {
 
         case .record(let params):
             do {
-                guard let outputPath = request.outputPath else {
-                    throw AutomationError.outputFailed("常驻录制请求缺少中转输出路径。")
+                guard let outputPath else {
+                    throw AutomationError.outputFailed("IPC 录制请求缺少中转输出路径。")
                 }
                 let safeOutputURL = try AutomationPathSandbox.validateTransferOutputPath(outputPath)
                 let artifact = try await RecordingService.recordLocallyToTemporaryFile(

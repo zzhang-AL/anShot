@@ -107,12 +107,7 @@ public struct OCRLineOutput: Codable, Sendable, Equatable {
     public let boundingBox: RectOutput
     public let candidates: [String]
 
-    public struct RectOutput: Codable, Sendable, Equatable {
-        public let x: Double
-        public let y: Double
-        public let width: Double
-        public let height: Double
-    }
+    public typealias RectOutput = AutomationRect
 }
 
 /// OCR 识别结构化响应。

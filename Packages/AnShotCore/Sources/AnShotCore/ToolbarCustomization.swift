@@ -351,18 +351,11 @@ public struct ToolbarCustomizationProfile: Codable, Equatable, Sendable {
 public enum ToolbarSceneKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     /// 截图编辑。
     case screenshot
-
-    /// 录屏。
-    case recording
-
-    /// 贴图 / 悬浮窗。
-    case pin
 }
 
-/// 多场景工具栏配置集合。
+/// 工具栏配置集合。
 ///
-/// 每个场景一份独立的 `ToolbarCustomizationProfile`，整体作为一个 JSON 对象持久化：
-/// `{"screenshot": {...}, "recording": {...}, "pin": {...}}`。
+/// 按场景键持久化为 JSON 对象：`{"screenshot": {...}}`；解码时自动忽略历史遗留或未知场景键。
 public struct ToolbarCustomizationSuite: Codable, Equatable, Sendable {
 
     /// 场景 → 配置。

@@ -232,12 +232,14 @@ final class OverlayLoupeView: NSView {
     private let backdropBlurView = GlassBackdropEffectView(frame: .zero)
     private let foregroundCanvas = LoupeForegroundCanvasView(frame: .zero)
 
+    #if DEBUG
     /// 供测试确认像素放大镜真实挂载了 `.withinWindow` 激活态毛玻璃。
     var hasRealBackdropBlurForTesting: Bool {
         backdropBlurView.superview === self
             && backdropBlurView.state == .active
             && backdropBlurView.blendingMode == .withinWindow
     }
+    #endif
 
     override var isFlipped: Bool { true }
 

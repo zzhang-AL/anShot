@@ -15,6 +15,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "AnShotUI", dependencies: ["AnShotCapture", "AnShotCore"]),
+        .executableTarget(
+            name: "anShotShortcutGenerator",
+            dependencies: ["AnShotUI"]
+        ),
         // 本 target 覆盖 AnShotUI 中不依赖屏幕捕获权限的核心逻辑与视图状态机测试
         // （如标注编辑器撤销/重做、选区手势与几何、贴图边界、设置窗口、历史缩略图、自动更新安全校验等）。
         .testTarget(

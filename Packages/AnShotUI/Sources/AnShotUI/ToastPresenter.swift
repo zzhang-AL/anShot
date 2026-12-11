@@ -3,13 +3,7 @@
 //  AnShotUI
 //
 //  轻提示：屏幕底部居中的深色胶囊，一行文案 + 可选的右侧小按钮。
-//
-//  ── 与 `PinNotice` 的分工 ────────────────────────────────────
-//
-//  `PinNotice` 是「钉住流程内的纯文字公告」，文案与停留时长都固定；
-//  本类型是**全局操作反馈**（已复制 / 已保存 / 已加入历史），
-//  需要动作按钮、可由调用方指定屏幕与时长、可被显式关闭。两者窗口纪律
-//  相同（非激活、不抢焦点、不可被捕获），但状态模型不同，故不合并。
+//  承担全应用统一的全局操作反馈与非模态提示（非激活、不抢焦点、不可被捕获）。
 //
 //  ── 为什么按钮要单独待在一个窗口里 ───────────────────────────
 //
@@ -743,19 +737,16 @@ public final class ToastPresenter {
         )
     }
 
-    /// 供测试校验当前活跃轻提示是否可见及窗口坐标。
+    #if DEBUG
+    /// 供测试校验当前活跃轻提示是否可见及是否使用原生真毛玻璃容器。
     internal static var isVisibleForTesting: Bool {
         panel != nil
     }
 
-    internal static var activePanelFrameForTesting: NSRect? {
-        panel?.frame
-    }
-
-    /// 供测试校验当前活跃轻提示是否使用原生真毛玻璃容器。
     internal static var usesGlassSurfaceForTesting: Bool {
         (panel?.contentView as? AnShotGlassSurfaceView)?.hasRealBackdropBlurForTesting == true
     }
+    #endif
 
     private static func makeMessageLabel(message: String, font: NSFont, isMultiline: Bool) -> NSTextField {
         let label: NSTextField

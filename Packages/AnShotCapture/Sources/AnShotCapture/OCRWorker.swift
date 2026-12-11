@@ -643,7 +643,6 @@ final class IsolatedOCRWorkerClient: @unchecked Sendable {
         var executableURL: URL?
         var idleTimeout: TimeInterval = OCRWorkerProtocol.defaultIdleTimeout
         var worker: ActiveWorker?
-        var launchCount: Int = 0
     }
 
     static let shared = IsolatedOCRWorkerClient()
@@ -699,19 +698,6 @@ final class IsolatedOCRWorkerClient: @unchecked Sendable {
     /// 当前是否已配置工作子进程隔离模式。
     var isEnabled: Bool {
         state.withLock { $0.executableURL != nil }
-    }
-
-    /// 当前是否有正在存活的工作子进程（仅供诊断与单测观测）。
-    var activeWorkerPIDForTesting: Int32? {
-        state.withLock { current in
-            guard let worker = current.worker, worker.process.isRunning else { return nil }
-            return worker.process.processIdentifier
-        }
-    }
-
-    /// 累计拉起子进程次数（仅供单测断言复用与重拉行为）。
-    var launchCountForTesting: Int {
-        state.withLock { $0.launchCount }
     }
 
     /// 在独立工作子进程中执行本地 Vision 文字识别（含可选二维码检测）。
@@ -945,7 +931,6 @@ final class IsolatedOCRWorkerClient: @unchecked Sendable {
         let replaced = state.withLock { current -> ActiveWorker? in
             let prev = current.worker
             current.worker = active
-            current.launchCount += 1
             return prev
         }
         if let replaced {

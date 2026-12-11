@@ -296,10 +296,12 @@ final class SettingsHelpHintButton: NSButton {
         return container
     }
 
+    #if DEBUG
     /// 测试辅助：气泡内容的建议尺寸（避免在单测里真正弹窗）。
     var helpContentSizeForTesting: NSSize {
         makeHelpContentView().fittingSize
     }
+    #endif
 }
 
 // MARK: - 文本与密钥输入行
@@ -594,6 +596,4 @@ final class SettingsToggleRow: NSView {
         noticeLabel.stringValue = text ?? ""
         noticeLabel.isHidden = text == nil
     }
-
-    var noticeTextForDiagnostics: String { noticeLabel.stringValue }
 }

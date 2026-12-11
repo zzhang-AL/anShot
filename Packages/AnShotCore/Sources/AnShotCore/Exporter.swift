@@ -65,42 +65,12 @@ public enum Exporter {
     /// 缺失该元数据时，macOS 预览、备忘录、浏览器等会回落为 72 DPI，
     /// 将 2x Retina 截图按 200% 线性插值放大显示导致发虚。
     public static func pngProperties(backingScale: CGFloat) -> CFDictionary {
-        let scale = max(1.0, backingScale)
-        let dpi = 72.0 * scale
-        let ppm = Int((dpi / 0.0254).rounded())
-        return [
-            kCGImagePropertyDPIWidth: dpi,
-            kCGImagePropertyDPIHeight: dpi,
-            kCGImagePropertyTIFFDictionary: [
-                kCGImagePropertyTIFFXResolution: dpi,
-                kCGImagePropertyTIFFYResolution: dpi,
-                kCGImagePropertyTIFFResolutionUnit: 2,
-            ],
-            kCGImagePropertyPNGDictionary: [
-                kCGImagePropertyPNGXPixelsPerMeter: ppm,
-                kCGImagePropertyPNGYPixelsPerMeter: ppm,
-            ],
-        ] as CFDictionary
+        ImageCodec.resolutionProperties(backingScale: backingScale, includePNG: true)
     }
 
     /// 编码为 PNG 数据（供剪贴板使用）。
     public static func pngData(from image: CGImage, backingScale: CGFloat = 1.0) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            data,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-
-        CGImageDestinationAddImage(destination, image, pngProperties(backingScale: backingScale))
-        guard CGImageDestinationFinalize(destination) else {
-            return nil
-        }
-
-        return data as Data
+        ImageCodec.encodePNG(image, backingScale: backingScale)
     }
 
     /// 直接写 PNG 文件。
@@ -108,17 +78,12 @@ public enum Exporter {
     /// 用 `CGImageDestinationCreateWithURL` 而不是先编码成 `Data` 再写：
     /// 后者会同时持有一份完整的 PNG 字节流，在 6K 图上是不必要的一笔内存。
     public static func writePNG(_ image: CGImage, to url: URL, backingScale: CGFloat = 1.0) throws {
-        guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL,
-            UTType.png.identifier as CFString,
-            1,
-            nil
+        guard ImageCodec.write(
+            image,
+            to: url,
+            utType: .png,
+            properties: pngProperties(backingScale: backingScale)
         ) else {
-            throw ExportError.encodingFailed
-        }
-
-        CGImageDestinationAddImage(destination, image, pngProperties(backingScale: backingScale))
-        guard CGImageDestinationFinalize(destination) else {
             throw ExportError.writeFailed(url.path)
         }
     }

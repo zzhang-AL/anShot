@@ -80,8 +80,10 @@ final class ShelfQuickPreviewController {
         return previewWindow.frame
     }
 
+    #if DEBUG
     /// 供测试观测：当前预览窗口实例。
     var windowForTesting: NSWindow? { previewWindow }
+    #endif
 
     /// 切换预览：若正在预览同一条则关闭；否则就近弹出或切换到目标条目。
     func toggle(

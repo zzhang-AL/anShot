@@ -104,6 +104,7 @@ final class WelcomeWindowController: NSObject {
         window?.isVisible ?? false
     }
 
+    #if DEBUG
     /// 供 UI 门禁离线截图审计构造已刷新的欢迎窗口（不抢应用焦点）。
     func makeAuditWindowForTesting() -> NSWindow {
         let win = self.window ?? makeWindow()
@@ -112,6 +113,7 @@ final class WelcomeWindowController: NSObject {
         win.layoutIfNeeded()
         return win
     }
+    #endif
 
     // MARK: - 显示
 

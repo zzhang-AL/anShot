@@ -298,30 +298,6 @@ class SyncEngine(private val appContext: Context) {
         return if (useFallbackOverride && hasFallbackConfigured()) prefs.fallbackAccessKey else prefs.accessKey
     }
 
-    private fun activeRouteLabel(useFallbackOverride: Boolean = usingFallback): String {
-        if (isServerCentricMode()) {
-            return if (useFallbackOverride && hasFallbackConfigured()) {
-                if (LanDiscoveryHelper.isPrivateLanUrl(prefs.fallbackServerUrl)) "局域网备用" else "备用通道"
-            } else {
-                if (hasFallbackConfigured()) "服务器中心" else ""
-            }
-        }
-        if (isDecentralizedLanMode()) {
-            if (useFallbackOverride && hasFallbackConfigured()) {
-                return if (LanDiscoveryHelper.isTailscaleUrl(prefs.fallbackServerUrl)) "Tailscale" else "备用通道"
-            }
-            return "局域网对等"
-        }
-        if (!hasFallbackConfigured()) {
-            return if (LanDiscoveryHelper.isTailscaleUrl(prefs.serverUrl)) "Tailscale" else ""
-        }
-        return if (useFallbackOverride) {
-            if (LanDiscoveryHelper.isTailscaleUrl(prefs.fallbackServerUrl)) "Tailscale兜底" else "自部署兜底"
-        } else {
-            "局域网"
-        }
-    }
-
     /** 当前实际通道的结构化表达（UI 层据此取词，不解析 label）。 */
     private fun activeChannel(useFallbackOverride: Boolean = usingFallback): SyncChannel {
         if (isServerCentricMode()) {
@@ -418,16 +394,9 @@ class SyncEngine(private val appContext: Context) {
         if (serverLanFailoverActive) {
             val total = currentPeers
             val extraRtt = extraLanPeers.values.mapNotNull { if (it.opened) it.rttMs else null }.minOrNull()
-            val rttSuffix = extraRtt?.let { " · ${it}ms" } ?: ""
-            val label = if (total <= 1) {
-                "服务器暂不可达 · 已自动切局域网兜底"
-            } else {
-                "局域网自动兜底 · ${total}台在线$rttSuffix"
-            }
             SyncRepository.updateStatus(
                 SyncStatus(
                     connected = true,
-                    label = label,
                     peers = total,
                     rttMs = extraRtt,
                     state = SyncState.CONNECTED,
@@ -439,16 +408,9 @@ class SyncEngine(private val appContext: Context) {
         if (hasLocalRelayRunning()) {
             val total = currentPeers
             val extraRtt = extraLanPeers.values.mapNotNull { if (it.opened) it.rttMs else null }.minOrNull()
-            val rttSuffix = extraRtt?.let { " · ${it}ms" } ?: ""
-            val label = if (total <= 1) {
-                "局域网对等节点就绪 · 等待其他设备加入"
-            } else {
-                "局域网对等 · ${total}台在线$rttSuffix"
-            }
             SyncRepository.updateStatus(
                 SyncStatus(
                     connected = true,
-                    label = label,
                     peers = total,
                     rttMs = extraRtt,
                     state = SyncState.CONNECTED,
@@ -538,7 +500,7 @@ class SyncEngine(private val appContext: Context) {
         if (!prefs.isEnabled || !prefs.isConfigured) {
             stop()
             SyncRepository.updateStatus(
-                SyncStatus(false, "未配置或未开启", state = SyncState.IDLE)
+                SyncStatus(connected = false, state = SyncState.IDLE)
             )
             return
         }
@@ -593,7 +555,6 @@ class SyncEngine(private val appContext: Context) {
                     if (shouldRunLanAutoDiscovery()) {
                         triggerLanAutoDiscoveryAsync(
                             fallbackDelaySec = 20L,
-                            reason = "等待同网段节点",
                             fallbackOnMiss = hasFallbackConfigured(),
                             errorCode = SyncErrorCode.NONE,
                             keepLocalReadyOnMiss = hasLocalRelayRunning()
@@ -604,7 +565,6 @@ class SyncEngine(private val appContext: Context) {
                             if (running && !wsOpened && LanDiscoveryHelper.isWifiTransportActive(appContext)) {
                                 triggerLanAutoDiscoveryAsync(
                                     fallbackDelaySec = 20L,
-                                    reason = "静默搜索同网段节点",
                                     fallbackOnMiss = hasFallbackConfigured(),
                                     errorCode = SyncErrorCode.NONE,
                                     keepLocalReadyOnMiss = hasLocalRelayRunning()
@@ -697,7 +657,6 @@ class SyncEngine(private val appContext: Context) {
                     usingFallback = false
                     triggerLanAutoDiscoveryAsync(
                         fallbackDelaySec = 2L,
-                        reason = "正在搜索局域网对等节点",
                         fallbackOnMiss = hasFallbackConfigured(),
                         errorCode = SyncErrorCode.NETWORK,
                         keepLocalReadyOnMiss = hasLocalRelayRunning(),
@@ -774,7 +733,6 @@ class SyncEngine(private val appContext: Context) {
                     usingFallback = false
                     triggerLanAutoDiscoveryAsync(
                         fallbackDelaySec = 2L,
-                        reason = "Wi-Fi 已重连",
                         fallbackOnMiss = hasFallback,
                         errorCode = SyncErrorCode.NETWORK,
                         keepLocalReadyOnMiss = hasLocalRelayRunning(),
@@ -1238,7 +1196,7 @@ class SyncEngine(private val appContext: Context) {
         }
         invalidateLanClientCache()
         if (resetStatus) {
-            SyncRepository.updateStatus(SyncStatus(false, "已停止", state = SyncState.PAUSED))
+            SyncRepository.updateStatus(SyncStatus(connected = false, state = SyncState.PAUSED))
         }
     }
 
@@ -1267,7 +1225,6 @@ class SyncEngine(private val appContext: Context) {
         val key = activeAccessKey(useFb)
         // 若本地历史为空（如从无本地缓存的旧版升级或首次入房），强制 since=0 全量追平避免旧游标吞掉历史
         val sinceSeq = if (SyncRepository.isEmpty()) 0L else prefs.lastSeqFor(useFb)
-        val routeLabel = activeRouteLabel(useFb)
         val wsBase = when {
             base.startsWith("https://", true) -> "wss://" + base.substring(8)
             base.startsWith("http://", true) -> "ws://" + base.substring(7)
@@ -1287,11 +1244,9 @@ class SyncEngine(private val appContext: Context) {
         if (serverLanFailoverActive || (localHasInbound && !useFb)) {
             publishDecentralizedOrConnectedStatus()
         } else {
-            val routeSuffix = if (routeLabel.isNotEmpty()) "（$routeLabel）" else ""
             SyncRepository.updateStatus(
                 SyncStatus(
                     connected = false,
-                    label = "连接中$routeSuffix…",
                     state = SyncState.CONNECTING,
                     channel = activeChannel(useFb)
                 )
@@ -1337,16 +1292,14 @@ class SyncEngine(private val appContext: Context) {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!wsClosedToken.compareAndSet(false, true)) return
-                val code = response?.code
-                val msg = if (code == 403) "访问密钥错误（403）" else (t.message ?: "连接中断")
-                val errorCode = if (code == 403) SyncErrorCode.AUTH_403 else SyncErrorCode.NETWORK
-                scheduleReconnect(msg, failedOnFallback = useFb, errorCode = errorCode)
+                val errorCode = if (response?.code == 403) SyncErrorCode.AUTH_403 else SyncErrorCode.NETWORK
+                scheduleReconnect(failedOnFallback = useFb, errorCode = errorCode)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!wsClosedToken.compareAndSet(false, true)) return
                 if (running) {
-                    scheduleReconnect("连接已关闭", failedOnFallback = useFb, errorCode = SyncErrorCode.CLOSED)
+                    scheduleReconnect(failedOnFallback = useFb, errorCode = SyncErrorCode.CLOSED)
                 }
             }
         })
@@ -1358,7 +1311,6 @@ class SyncEngine(private val appContext: Context) {
     }
 
     private fun scheduleReconnect(
-        reason: String,
         failedOnFallback: Boolean,
         errorCode: SyncErrorCode = SyncErrorCode.NETWORK
     ) {
@@ -1395,7 +1347,6 @@ class SyncEngine(private val appContext: Context) {
                     SyncRepository.updateStatus(
                         SyncStatus(
                             connected = false,
-                            label = "服务器暂不可达，已切至${activeRouteLabel(true)}…",
                             state = SyncState.SWITCHING,
                             errorCode = SyncErrorCode.NONE,
                             channel = activeChannel(true)
@@ -1409,12 +1360,9 @@ class SyncEngine(private val appContext: Context) {
                 usingFallback = false
             }
             val effectiveDelaySec = if (errorCode == SyncErrorCode.AUTH_403) maxOf(8L, delaySec) else delaySec
-            val routeLabel = activeRouteLabel(usingFallback)
-            val prefix = if (routeLabel.isNotEmpty()) "$routeLabel · " else ""
             SyncRepository.updateStatus(
                 SyncStatus(
                     connected = false,
-                    label = "重连中（${effectiveDelaySec}s）· $prefix$reason",
                     state = SyncState.RECONNECTING,
                     errorCode = errorCode,
                     retryInSec = effectiveDelaySec,
@@ -1432,7 +1380,6 @@ class SyncEngine(private val appContext: Context) {
                 if (errorCode != SyncErrorCode.AUTH_403 && hasWifi && shouldRunLanAutoDiscovery()) {
                     triggerLanAutoDiscoveryAsync(
                         fallbackDelaySec = delaySec,
-                        reason = reason,
                         fallbackOnMiss = hasFallback,
                         errorCode = errorCode,
                         keepLocalReadyOnMiss = hasLocalRelayRunning()
@@ -1448,7 +1395,6 @@ class SyncEngine(private val appContext: Context) {
             } else if (hasWifi && shouldRunLanAutoDiscovery()) {
                 triggerLanAutoDiscoveryAsync(
                     fallbackDelaySec = delaySec,
-                    reason = reason,
                     fallbackOnMiss = false,
                     errorCode = errorCode,
                     keepLocalReadyOnMiss = hasLocalRelayRunning()
@@ -1465,7 +1411,6 @@ class SyncEngine(private val appContext: Context) {
                     if (LanDiscoveryHelper.isWifiTransportActive(appContext) && shouldRunLanAutoDiscovery()) {
                         triggerLanAutoDiscoveryAsync(
                             fallbackDelaySec = quietDelay,
-                            reason = "静默搜索同网段节点",
                             fallbackOnMiss = false,
                             errorCode = SyncErrorCode.NONE,
                             keepLocalReadyOnMiss = true
@@ -1481,7 +1426,7 @@ class SyncEngine(private val appContext: Context) {
         val primaryIsLan = LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl)
         if (!failedOnFallback) {
             if (errorCode != SyncErrorCode.AUTH_403 && primaryIsLan && hasWifi && shouldRunLanAutoDiscovery()) {
-                triggerLanAutoDiscoveryAsync(delaySec, reason, fallbackOnMiss = hasFallback, errorCode = errorCode)
+                triggerLanAutoDiscoveryAsync(delaySec, fallbackOnMiss = hasFallback, errorCode = errorCode)
                 return
             }
             if (hasFallback) {
@@ -1490,7 +1435,6 @@ class SyncEngine(private val appContext: Context) {
                 SyncRepository.updateStatus(
                     SyncStatus(
                         connected = false,
-                        label = "正在切换${activeRouteLabel(true)}…",
                         state = SyncState.SWITCHING,
                         errorCode = SyncErrorCode.NONE,
                         channel = activeChannel(true)
@@ -1501,19 +1445,16 @@ class SyncEngine(private val appContext: Context) {
             }
         } else {
             if (primaryIsLan && hasWifi && shouldRunLanAutoDiscovery()) {
-                triggerLanAutoDiscoveryAsync(delaySec, reason, fallbackOnMiss = false, errorCode = errorCode)
+                triggerLanAutoDiscoveryAsync(delaySec, fallbackOnMiss = false, errorCode = errorCode)
                 return
             }
         }
 
         // 403 鉴权失败时拉长最小重连间隔，避免状态胶囊每 1~2 秒频繁闪烁让用户点不到「修改密钥」
         val effectiveDelaySec = if (errorCode == SyncErrorCode.AUTH_403) maxOf(8L, delaySec) else delaySec
-        val routeLabel = activeRouteLabel(usingFallback)
-        val prefix = if (routeLabel.isNotEmpty()) "$routeLabel · " else ""
         SyncRepository.updateStatus(
             SyncStatus(
                 connected = false,
-                label = "重连中（${effectiveDelaySec}s）· $prefix$reason",
                 state = SyncState.RECONNECTING,
                 errorCode = errorCode,
                 retryInSec = effectiveDelaySec,
@@ -1535,7 +1476,6 @@ class SyncEngine(private val appContext: Context) {
 
     private fun triggerLanAutoDiscoveryAsync(
         fallbackDelaySec: Long,
-        reason: String,
         fallbackOnMiss: Boolean,
         errorCode: SyncErrorCode = SyncErrorCode.NETWORK,
         keepLocalReadyOnMiss: Boolean = false,
@@ -1552,7 +1492,6 @@ class SyncEngine(private val appContext: Context) {
             SyncRepository.updateStatus(
                 SyncStatus(
                     connected = false,
-                    label = "正在局域网寻找同房间节点…",
                     state = SyncState.SEARCHING,
                     errorCode = SyncErrorCode.NONE,
                     channel = SyncChannel.LAN
@@ -1591,7 +1530,6 @@ class SyncEngine(private val appContext: Context) {
                     SyncRepository.updateStatus(
                         SyncStatus(
                             connected = false,
-                            label = "已发现同网段节点，正在连接…",
                             state = SyncState.CONNECTING,
                             channel = SyncChannel.LAN
                         )
@@ -1608,7 +1546,6 @@ class SyncEngine(private val appContext: Context) {
                 SyncRepository.updateStatus(
                     SyncStatus(
                         connected = false,
-                        label = "局域网暂不可达，已切至${activeRouteLabel(true)}…",
                         state = SyncState.SWITCHING,
                         errorCode = SyncErrorCode.NONE,
                         channel = activeChannel(true)
@@ -1624,7 +1561,6 @@ class SyncEngine(private val appContext: Context) {
                     if (running && !wsOpened && LanDiscoveryHelper.isWifiTransportActive(appContext)) {
                         triggerLanAutoDiscoveryAsync(
                             fallbackDelaySec = quietDelay,
-                            reason = "静默搜索同网段节点",
                             fallbackOnMiss = false,
                             errorCode = SyncErrorCode.NONE,
                             keepLocalReadyOnMiss = true,
@@ -1637,7 +1573,6 @@ class SyncEngine(private val appContext: Context) {
                 SyncRepository.updateStatus(
                     SyncStatus(
                         connected = false,
-                        label = "重连中（${effectiveDelaySec}s）· $reason",
                         state = SyncState.RECONNECTING,
                         errorCode = errorCode,
                         retryInSec = effectiveDelaySec,
@@ -1882,13 +1817,9 @@ class SyncEngine(private val appContext: Context) {
 
     private fun publishConnectedStatus(fromFallback: Boolean) {
         currentPeers = computeTotalPeers()
-        val rtt = currentRttMs?.let { " · ${it}ms" } ?: ""
-        val route = activeRouteLabel(fromFallback)
-        val routeTag = if (route.isNotEmpty()) "（$route）" else ""
         SyncRepository.updateStatus(
             SyncStatus(
                 connected = true,
-                label = "已连接$routeTag · ${currentPeers}台在线$rtt",
                 peers = currentPeers,
                 rttMs = currentRttMs,
                 state = SyncState.CONNECTED,

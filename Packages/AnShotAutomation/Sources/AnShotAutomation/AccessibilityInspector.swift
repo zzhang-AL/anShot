@@ -100,12 +100,7 @@ public struct UIElementNode: Codable, Sendable, Equatable {
     public let frame: RectOutput
     public let depth: Int
 
-    public struct RectOutput: Codable, Sendable, Equatable {
-        public let x: Double
-        public let y: Double
-        public let width: Double
-        public let height: Double
-    }
+    public typealias RectOutput = AutomationRect
 }
 
 /// 目标窗口/应用信息摘要。

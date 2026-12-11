@@ -88,16 +88,16 @@ struct UXGateSnapshotTests {
             manifest.append(["id": "01-menubar-popover", "name": "菜单栏液态玻璃快捷面板", "width": Int(wrapped.bounds.width), "height": Int(wrapped.bounds.height)])
         }
 
-        // 2. 菜单栏传统下拉菜单 / 更多工具（完整菜单树 JSON + 可视化卡片渲染）
+        // 2. 菜单栏快捷面板「更多」菜单（完整菜单树 JSON + 可视化卡片渲染）
         do {
             let delegate = AppDelegate(settings: settings)
-            let menu = delegate.buildStatusMenuForTesting()
+            let menu = delegate.makePopoverMoreMenuForTesting()
             let menuTree = serializeMenu(menu)
             try writeJSON(["items": menuTree], to: outDir.appendingPathComponent("02-menubar-menu.json"))
             let menuCanvas = makeMenuVisualView(items: menuTree, appearance: darkAppearance)
             let wrapped = wrapOnBackdrop(menuCanvas, padding: 20, appearance: darkAppearance)
             try renderPNG(of: wrapped, to: outDir.appendingPathComponent("02-menubar-menu.png"))
-            manifest.append(["id": "02-menubar-menu", "name": "菜单栏传统下拉菜单与更多工具", "width": Int(wrapped.bounds.width), "height": Int(wrapped.bounds.height)])
+            manifest.append(["id": "02-menubar-menu", "name": "菜单栏快捷面板更多菜单", "width": Int(wrapped.bounds.width), "height": Int(wrapped.bounds.height)])
         }
 
         // 3–13. 设置窗口全部 11 个分页（首屏 860×680 + 若滚动超出则另存完整长图）

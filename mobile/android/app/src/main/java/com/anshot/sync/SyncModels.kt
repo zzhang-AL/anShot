@@ -40,7 +40,7 @@ enum class SyncChannel { UNKNOWN, LAN, FALLBACK_SELF_HOSTED, TAILSCALE, LOCAL_HO
 
 data class SyncStatus(
     val connected: Boolean,
-    val label: String,
+    val label: String = "",
     val peers: Int = 1,
     val rttMs: Long? = null,
     val state: SyncState = SyncState.IDLE,

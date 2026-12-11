@@ -11,26 +11,18 @@ public enum ShelfSyncDistribution {
 
 /// iOS 同步快捷指令类型。
 public enum IOSShortcutKind: String, CaseIterable, Sendable {
-    /// 单一智能双向同步（推荐：自动判断拉取或推送，支持共享菜单直传与自动化静默运行）。
+    /// 单一智能双向同步（自动判断拉取或推送，支持共享菜单直传与自动化静默运行）。
     case sync
-    /// 单向推送：发送 iPhone 剪贴板到 Mac。
-    case push
-    /// 单向拉取：从 Mac 拉取最新剪贴板到 iPhone。
-    case pull
 
     public var filename: String {
         switch self {
         case .sync: return "anShot-Sync.shortcut"
-        case .push: return "anShot-Push.shortcut"
-        case .pull: return "anShot-Pull.shortcut"
         }
     }
 
     public var displayName: String {
         switch self {
         case .sync: return "anShot 同步"
-        case .push: return "anShot 发送到 Mac"
-        case .pull: return "anShot 从 Mac 拉取"
         }
     }
 }
@@ -172,6 +164,7 @@ public enum IOSShortcutGenerator {
     private static let prewarmQueue = DispatchQueue(label: "com.anshot.shortcut-prewarm", qos: .utility, attributes: .concurrent)
     private static let shortcutsExecutablePath = "/usr/bin/shortcuts"
 
+    #if DEBUG
     /// 供单元测试注入独立磁盘缓存目录并重置内存缓存。
     internal static func setCacheDirectoryOverrideForTesting(_ url: URL?) {
         cache.setCacheDirectoryOverride(url)
@@ -184,6 +177,7 @@ public enum IOSShortcutGenerator {
         cache.set(key, data: data)
         writeDiskCache(key: key, data: data)
     }
+    #endif
 
     private static func diskCacheFileURL(for key: CacheKey) -> URL {
         let raw = "\(templateVersion)|\(key.kind.rawValue)|\(key.config.serverURL)|\(key.config.roomID)|\(key.config.authToken)|\(key.config.accessKey)"
@@ -306,21 +300,83 @@ public enum IOSShortcutGenerator {
         guard config.isValid else {
             throw IOSShortcutGeneratorError.invalidConfiguration
         }
-        let actions: [[String: Any]]
+        let encodedRoom = config.roomID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.roomID
+        let smartSyncURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&device=iPhone&platform=ios"
+        let sharePushURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&force=push&device=iPhone&platform=ios"
+
+        var headerItems: [(String, [String: Any])] = [
+            ("Authorization", plainTokenString("Bearer \(config.authToken)")),
+            ("X-Device-Name", plainTokenString("iPhone")),
+            ("X-Platform", plainTokenString("ios")),
+        ]
+        if !config.accessKey.isEmpty {
+            headerItems.append(("X-Access-Key", plainTokenString(config.accessKey)))
+        }
+
+        let actions = buildSmartSyncActions(
+            sharePushURL: sharePushURL,
+            smartSyncURL: smartSyncURL,
+            headerItems: headerItems
+        )
+        return try serializeWorkflow(kind: kind, actions: actions, importQuestions: [])
+    }
+
+    /// 构造通用导入版未签名二进制 plist（首次安装弹窗粘贴 JSON 配对配置，供 Linux 服务端与静态模板复用单一真相源）。
+    public static func buildUnsignedTemplateWorkflowData(
+        kind: IOSShortcutKind = .sync
+    ) throws -> Data {
+        let loader = buildTemplateConfigLoader()
+        let headerItems: [(String, [String: Any])] = [
+            ("Authorization", compositeTokenString([.literal("Bearer "), .actionOutput(uuid: loader.tokenUUID, name: "词典值")])),
+            ("X-Access-Key", compositeTokenString([.actionOutput(uuid: loader.keyUUID, name: "词典值")])),
+            ("X-Device-Name", plainTokenString("iPhone")),
+            ("X-Platform", plainTokenString("ios")),
+        ]
+        let sharePushURL = compositeTokenString([
+            .actionOutput(uuid: loader.urlUUID, name: "词典值"),
+            .literal("/api/v1/shortcuts/sync?room="),
+            .actionOutput(uuid: loader.roomUUID, name: "词典值"),
+            .literal("&force=push&device=iPhone&platform=ios"),
+        ])
+        let smartSyncURL = compositeTokenString([
+            .actionOutput(uuid: loader.urlUUID, name: "词典值"),
+            .literal("/api/v1/shortcuts/sync?room="),
+            .actionOutput(uuid: loader.roomUUID, name: "词典值"),
+            .literal("&device=iPhone&platform=ios"),
+        ])
+        let actions = loader.actions + buildSmartSyncActions(
+            sharePushURL: sharePushURL,
+            smartSyncURL: smartSyncURL,
+            headerItems: headerItems
+        )
+        return try serializeWorkflow(kind: kind, actions: actions, importQuestions: loader.importQuestions)
+    }
+
+    /// 生成并签名通用导入版 `.shortcut`（供 `tools/generate-ios-shortcuts.py` 刷新仓库内置模板）。
+    public static func generateSignedTemplateShortcut(
+        kind: IOSShortcutKind = .sync,
+        timeoutSeconds: TimeInterval = defaultSignTimeoutSeconds
+    ) throws -> Data {
+        guard isSystemSignerAvailable else {
+            throw IOSShortcutGeneratorError.signerUnavailable
+        }
+        let rawData = try buildUnsignedTemplateWorkflowData(kind: kind)
+        return try signUnsignedWorkflowData(
+            rawData,
+            filename: kind.filename,
+            timeoutSeconds: max(3, timeoutSeconds)
+        )
+    }
+
+    private static func serializeWorkflow(
+        kind: IOSShortcutKind,
+        actions: [[String: Any]],
+        importQuestions: [[String: Any]]
+    ) throws -> Data {
         let iconColor: Int
         let iconGlyph: Int
-
         switch kind {
-        case .push:
-            actions = buildPushActions(config: config)
-            iconColor = 4282601983
-            iconGlyph = 59771
-        case .pull:
-            actions = buildPullActions(config: config)
-            iconColor = 4292093695
-            iconGlyph = 59770
         case .sync:
-            actions = buildSmartSyncActions(config: config)
             iconColor = 4282601983
             iconGlyph = 59746
         }
@@ -335,7 +391,7 @@ public enum IOSShortcutGenerator {
                 "WFWorkflowIconStartColor": iconColor,
                 "WFWorkflowIconGlyphNumber": iconGlyph,
             ],
-            "WFWorkflowImportQuestions": [[String: Any]](),
+            "WFWorkflowImportQuestions": importQuestions,
             "WFWorkflowInputContentItemClasses": [
                 "WFStringContentItem",
                 "WFImageContentItem",
@@ -388,13 +444,29 @@ public enum IOSShortcutGenerator {
         }
 
         let rawData = try buildUnsignedWorkflowData(kind: kind, config: config)
+        let signedData = try signUnsignedWorkflowData(
+            rawData,
+            filename: kind.filename,
+            timeoutSeconds: effectiveTimeout
+        )
+
+        cache.set(cacheKey, data: signedData)
+        writeDiskCache(key: cacheKey, data: signedData)
+        return signedData
+    }
+
+    private static func signUnsignedWorkflowData(
+        _ rawData: Data,
+        filename: String,
+        timeoutSeconds: TimeInterval
+    ) throws -> Data {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("anshot-shortcut-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
         let inputURL = tempDir.appendingPathComponent("raw.shortcut")
-        let outputURL = tempDir.appendingPathComponent(kind.filename)
+        let outputURL = tempDir.appendingPathComponent(filename)
         try rawData.write(to: inputURL, options: .atomic)
 
         let process = Process()
@@ -447,7 +519,7 @@ public enum IOSShortcutGenerator {
         }
 
         try process.run()
-        if exitSema.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+        if exitSema.wait(timeout: .now() + timeoutSeconds) == .timedOut {
             process.terminate()
             if exitSema.wait(timeout: .now() + 1.5) == .timedOut, process.isRunning {
                 Darwin.kill(process.processIdentifier, SIGKILL)
@@ -469,8 +541,6 @@ public enum IOSShortcutGenerator {
             throw IOSShortcutGeneratorError.signingFailed(errText.isEmpty ? "未知错误" : errText)
         }
 
-        cache.set(cacheKey, data: signedData)
-        writeDiskCache(key: cacheKey, data: signedData)
         return signedData
     }
 
@@ -489,8 +559,8 @@ public enum IOSShortcutGenerator {
         sourceAttachment: [String: Any],
         sourceTokenValue: [String: Any],
         sourceURLTokenValue: [String: Any],
-        targetURL: String,
-        headerItems: [(String, String)]
+        targetURL: Any,
+        headerItems: [(String, [String: Any])]
     ) -> (actions: [[String: Any]], resultUUID: String) {
         let typeUUID = UUID().uuidString.uppercased()
         let matchImgUUID = UUID().uuidString.uppercased()
@@ -628,28 +698,19 @@ public enum IOSShortcutGenerator {
         return (actions, finalResultUUID)
     }
 
-    /// 单指令智能双向同步动作流：
+    /// 单指令智能双向同步动作流（预填版与通用导入版共用单一实现）：
     /// - 从相册/网页「共享」触发：按类型安全强制推送到 Mac（URL 仅发纯链接，绝不抓 HTML）；
     /// - 常规/自动化/轻点背面触发：读取剪贴板提交 `/api/v1/shortcuts/sync`，由服务端自动判断方向；
     ///   若返回 Mac 新内容则自动写入 iPhone 剪贴板，若返回同步完成哨兵则保持原剪贴板不变，全程静默无菜单。
-    private static func buildSmartSyncActions(config: IOSShortcutConfig) -> [[String: Any]] {
+    private static func buildSmartSyncActions(
+        sharePushURL: Any,
+        smartSyncURL: Any,
+        headerItems: [(String, [String: Any])]
+    ) -> [[String: Any]] {
         let shareGroupID = UUID().uuidString.uppercased()
         let clipUUID = UUID().uuidString.uppercased()
         let sentinelGroupID = UUID().uuidString.uppercased()
         let nonEmptyGroupID = UUID().uuidString.uppercased()
-
-        let encodedRoom = config.roomID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.roomID
-        let smartSyncURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&device=iPhone&platform=ios"
-        let sharePushURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&force=push&device=iPhone&platform=ios"
-
-        var headerItems: [(String, String)] = [
-            ("Authorization", "Bearer \(config.authToken)"),
-            ("X-Device-Name", "iPhone"),
-            ("X-Platform", "ios"),
-        ]
-        if !config.accessKey.isEmpty {
-            headerItems.append(("X-Access-Key", config.accessKey))
-        }
 
         let sharePost = buildTypedPostActions(
             sourceAttachment: extensionInputAttachment(),
@@ -761,86 +822,6 @@ public enum IOSShortcutGenerator {
         return list
     }
 
-    private static func buildPushActions(config: IOSShortcutConfig) -> [[String: Any]] {
-        let clipUUID = UUID().uuidString.uppercased()
-        let encodedRoom = config.roomID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.roomID
-        let targetURL = "\(config.serverURL)/api/v1/shortcuts/push?room=\(encodedRoom)&device=iPhone&platform=ios"
-
-        var headerItems: [(String, String)] = [
-            ("Authorization", "Bearer \(config.authToken)"),
-            ("X-Device-Name", "iPhone"),
-            ("X-Platform", "ios"),
-        ]
-        if !config.accessKey.isEmpty {
-            headerItems.append(("X-Access-Key", config.accessKey))
-        }
-
-        let post = buildTypedPostActions(
-            sourceAttachment: actionOutputAttachment(uuid: clipUUID, name: "剪贴板"),
-            sourceTokenValue: singleActionTokenString(uuid: clipUUID, name: "剪贴板", coerceClass: "WFStringContentItem"),
-            sourceURLTokenValue: singleActionTokenString(uuid: clipUUID, name: "剪贴板", coerceClass: "WFURLContentItem"),
-            targetURL: targetURL,
-            headerItems: headerItems
-        )
-
-        var list: [[String: Any]] = [
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.getclipboard",
-                "WFWorkflowActionParameters": [
-                    "UUID": clipUUID,
-                ],
-            ],
-        ]
-        list.append(contentsOf: post.actions)
-        list.append([
-            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
-            "WFWorkflowActionParameters": [
-                "WFNotificationActionTitle": "anShot 已发送到 Mac",
-                "WFNotificationActionBody": "在 Mac 上直接 ⌘V 粘贴即可",
-            ],
-        ])
-        return list
-    }
-
-    private static func buildPullActions(config: IOSShortcutConfig) -> [[String: Any]] {
-        let reqUUID = UUID().uuidString.uppercased()
-        let encodedRoom = config.roomID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.roomID
-        let targetURL = "\(config.serverURL)/api/v1/shortcuts/latest?room=\(encodedRoom)"
-
-        var headerItems: [(String, String)] = [
-            ("Authorization", "Bearer \(config.authToken)"),
-        ]
-        if !config.accessKey.isEmpty {
-            headerItems.append(("X-Access-Key", config.accessKey))
-        }
-
-        return [
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
-                "WFWorkflowActionParameters": [
-                    "UUID": reqUUID,
-                    "WFURL": targetURL,
-                    "WFHTTPMethod": "GET",
-                    "ShowHeaders": true,
-                    "WFHTTPHeaders": dictionaryFieldValue(headerItems),
-                ] as [String: Any],
-            ],
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.setclipboard",
-                "WFWorkflowActionParameters": [
-                    "WFInput": actionOutputAttachment(uuid: reqUUID, name: "URL 的内容"),
-                ],
-            ],
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
-                "WFWorkflowActionParameters": [
-                    "WFNotificationActionTitle": "anShot 已同步到 iPhone 剪贴板",
-                    "WFNotificationActionBody": "现在可直接粘贴 Mac 最新内容",
-                ],
-            ],
-        ]
-    }
-
     private static func singleActionTokenString(uuid: String, name: String, coerceClass: String? = nil) -> [String: Any] {
         var att: [String: Any] = [
             "OutputName": name,
@@ -946,12 +927,131 @@ public enum IOSShortcutGenerator {
         ]
     }
 
-    private static func dictionaryFieldValue(_ pairs: [(String, String)]) -> [String: Any] {
-        let items: [[String: Any]] = pairs.map { key, value in
+    private enum TokenPart {
+        case literal(String)
+        case actionOutput(uuid: String, name: String)
+    }
+
+    private struct TemplateConfigLoader {
+        let actions: [[String: Any]]
+        let importQuestions: [[String: Any]]
+        let urlUUID: String
+        let roomUUID: String
+        let tokenUUID: String
+        let keyUUID: String
+    }
+
+    private static func buildTemplateConfigLoader() -> TemplateConfigLoader {
+        let cfgUUID = UUID().uuidString.uppercased()
+        let dictUUID = UUID().uuidString.uppercased()
+        let urlUUID = UUID().uuidString.uppercased()
+        let roomUUID = UUID().uuidString.uppercased()
+        let tokenUUID = UUID().uuidString.uppercased()
+        let keyUUID = UUID().uuidString.uppercased()
+
+        let actions: [[String: Any]] = [
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.gettext",
+                "WFWorkflowActionParameters": [
+                    "UUID": cfgUUID,
+                    "WFTextActionText": #"{"url":"","room":"","token":"","key":""}"#,
+                ] as [String: Any],
+            ],
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.detect.dictionary",
+                "WFWorkflowActionParameters": [
+                    "UUID": dictUUID,
+                    "WFInput": actionOutputAttachment(uuid: cfgUUID, name: "文本"),
+                ] as [String: Any],
+            ],
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
+                "WFWorkflowActionParameters": [
+                    "UUID": urlUUID,
+                    "WFDictionaryKey": "url",
+                    "WFInput": actionOutputAttachment(uuid: dictUUID, name: "词典"),
+                ] as [String: Any],
+            ],
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
+                "WFWorkflowActionParameters": [
+                    "UUID": roomUUID,
+                    "WFDictionaryKey": "room",
+                    "WFInput": actionOutputAttachment(uuid: dictUUID, name: "词典"),
+                ] as [String: Any],
+            ],
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
+                "WFWorkflowActionParameters": [
+                    "UUID": tokenUUID,
+                    "WFDictionaryKey": "token",
+                    "WFInput": actionOutputAttachment(uuid: dictUUID, name: "词典"),
+                ] as [String: Any],
+            ],
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
+                "WFWorkflowActionParameters": [
+                    "UUID": keyUUID,
+                    "WFDictionaryKey": "key",
+                    "WFInput": actionOutputAttachment(uuid: dictUUID, name: "词典"),
+                ] as [String: Any],
+            ],
+        ]
+
+        let importQuestions: [[String: Any]] = [
+            [
+                "ActionIndex": 0,
+                "Category": "Parameter",
+                "DefaultValue": "",
+                "ParameterKey": "WFTextActionText",
+                "Text": "请粘贴扫码页上点击「复制配对配置」得到的内容（仅首次填写）",
+            ],
+        ]
+
+        return TemplateConfigLoader(
+            actions: actions,
+            importQuestions: importQuestions,
+            urlUUID: urlUUID,
+            roomUUID: roomUUID,
+            tokenUUID: tokenUUID,
+            keyUUID: keyUUID
+        )
+    }
+
+    private static func compositeTokenString(_ parts: [TokenPart]) -> [String: Any] {
+        var buffer = ""
+        var attachments: [String: Any] = [:]
+        var cursor = 0
+        for part in parts {
+            switch part {
+            case .literal(let text):
+                buffer.append(text)
+                cursor += text.utf16.count
+            case .actionOutput(let uuid, let name):
+                buffer.append("\u{FFFC}")
+                attachments["{\(cursor), 1}"] = [
+                    "OutputName": name,
+                    "OutputUUID": uuid,
+                    "Type": "ActionOutput",
+                ] as [String: Any]
+                cursor += 1
+            }
+        }
+        return [
+            "Value": [
+                "attachmentsByRange": attachments,
+                "string": buffer,
+            ],
+            "WFSerializationType": "WFTextTokenString",
+        ]
+    }
+
+    private static func dictionaryFieldValue(_ pairs: [(String, [String: Any])]) -> [String: Any] {
+        let items: [[String: Any]] = pairs.map { key, valueToken in
             [
                 "WFItemType": 0,
                 "WFKey": plainTokenString(key),
-                "WFValue": plainTokenString(value),
+                "WFValue": valueToken,
             ]
         }
         return [

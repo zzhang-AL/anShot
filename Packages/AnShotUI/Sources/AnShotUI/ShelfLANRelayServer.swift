@@ -621,6 +621,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         }
     }
 
+    #if DEBUG
     /// 供测试临时切换回环地址限流豁免（默认生产环境豁免回环地址以防本机自连误伤）。
     internal func setRateLimitExemptLoopbackForTesting(_ exempt: Bool) {
         queue.sync {
@@ -628,6 +629,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             authRateLimiter.clearAll()
         }
     }
+    #endif
 
     /// 计算 `/healthz` 局域网无泄露发现挑战证明：`HMAC-SHA256(authToken, "anshot-discover:<roomID>:<nonce>")`。
     public static func computeDiscoveryProof(roomID: String, authToken: String, nonce: String) -> String {
@@ -782,10 +784,12 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         atomicStateLock.unlock()
     }
 
+    #if DEBUG
     /// 仅用于测试验证防休眠活动计数是否在传输结束后彻底归零。
     internal var hasActiveSleepAssertionForTesting: Bool {
         queue.sync { sleepAssertionToken != nil }
     }
+    #endif
 
     /// - Parameters:
     ///   - blobDirectory: 局域网图片 Blob 磁盘缓存目录（不常驻内存）。
@@ -874,10 +878,12 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         throw lastError
     }
 
+    #if DEBUG
     /// 仅供单元测试在模拟服务器停机重启时复用同一端口（绕过 kernel TIME_WAIT 端口顺延）。
     internal func startOnExactPortForTesting(_ port: UInt16) async throws -> UInt16 {
         try await startOnPort(port)
     }
+    #endif
 
     /// 精确探测本机 TCP 端口是否已被任何进程（包括仅绑 IPv4/IPv6 loopback 或通配地址的服务）监听占用。
     public static func isPortInUseLocally(_ port: UInt16) -> Bool {
@@ -1320,10 +1326,12 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         return true
     }
 
+    #if DEBUG
     /// 供测试线程安全地校验指定来源 IP 的入站访问控制策略。
     internal func shouldAcceptConnectionForTesting(remoteIP: String) -> Bool {
         queue.sync { shouldAcceptConnection(fromRemoteIP: remoteIP) }
     }
+    #endif
 
     private func acceptConnection(_ nwConn: NWConnection) {
         guard !isStopped else {

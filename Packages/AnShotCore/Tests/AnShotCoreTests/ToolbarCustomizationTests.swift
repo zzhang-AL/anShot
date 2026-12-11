@@ -207,40 +207,35 @@ struct ToolbarCustomizationTests {
         #expect(ToolbarToolDefaults().isEmpty)
     }
 
-    // MARK: - 多场景
+    // MARK: - 场景集合
 
-    @Test("多场景集合 JSON 以场景名作键，往返相等")
+    @Test("场景集合 JSON 以场景名作键，往返相等")
     func suiteJSONRoundTrip() throws {
         let suite = ToolbarCustomizationSuite(profiles: [
             .screenshot: ToolbarCustomizationProfile(
                 slots: [.tool("rectangle"), .separator, .tool("text")],
                 hiddenTools: ["mosaic"]
             ),
-            .recording: .defaultProfile(for: ["cursor", "highlight"]),
         ])
 
         let data = try JSONEncoder().encode(suite)
         let text = try #require(String(data: data, encoding: .utf8))
         #expect(text.contains("\"screenshot\""))
-        #expect(text.contains("\"recording\""))
 
         let decoded = try JSONDecoder().decode(ToolbarCustomizationSuite.self, from: data)
         #expect(decoded == suite)
     }
 
-    @Test("多场景规范化：补齐缺失场景/工具，并保持幂等")
+    @Test("场景规范化：补齐缺失场景/工具，并保持幂等")
     func suiteNormalization() {
         let known: [ToolbarSceneKind: [String]] = [
             .screenshot: ["rectangle", "text"],
-            .recording: ["cursor"],
-            .pin: ["pin"],
         ]
         let suite = ToolbarCustomizationSuite(profiles: [
             .screenshot: ToolbarCustomizationProfile(
                 slots: [.tool("rectangle"), .separator],
                 hiddenTools: ["text"]
             ),
-            .recording: ToolbarCustomizationProfile(slots: [.tool("cursor")]),
         ])
 
         let normalized = suite.normalized(against: known)
@@ -249,18 +244,15 @@ struct ToolbarCustomizationTests {
             .tool("text"),
         ])
         #expect(normalized.profile(for: .screenshot)?.hiddenTools == ["text"])
-        #expect(normalized.profile(for: .recording)?.slots == [.tool("cursor")])
-        #expect(normalized.profile(for: .pin)?.slots == [.tool("pin")])
 
         let twice = normalized.normalized(against: known)
         #expect(twice == normalized)
     }
 
-    @Test("多场景恢复默认与增删查改")
+    @Test("场景恢复默认与增删查改")
     func suiteEditingAndRestore() {
         let known: [ToolbarSceneKind: [String]] = [
             .screenshot: ["rectangle", "text"],
-            .recording: ["cursor"],
         ]
         var suite = ToolbarCustomizationSuite()
         suite.setProfile(
@@ -272,17 +264,15 @@ struct ToolbarCustomizationTests {
 
         suite.restoreDefaults(against: known)
         #expect(suite.profile(for: .screenshot) == .defaultProfile(for: ["rectangle", "text"]))
-        #expect(suite.profile(for: .recording) == .defaultProfile(for: ["cursor"]))
-        #expect(suite.profile(for: .pin) == nil)
 
-        suite.removeProfile(for: .recording)
-        #expect(suite.profile(for: .recording) == nil)
+        suite.removeProfile(for: .screenshot)
+        #expect(suite.profile(for: .screenshot) == nil)
     }
 
-    @Test("多场景解码忽略未知场景键")
+    @Test("解码向后兼容：忽略历史遗留 recording/pin 与未知场景键")
     func suiteIgnoresUnknownScenes() throws {
         let json = Data(#"""
-        {"screenshot":{"slots":["rectangle"]},"futureScene":{"slots":["future"]}}
+        {"screenshot":{"slots":["rectangle"]},"recording":{"slots":["cursor"]},"pin":{"slots":["pin"]},"futureScene":{"slots":["future"]}}
         """#.utf8)
         let suite = try JSONDecoder().decode(ToolbarCustomizationSuite.self, from: json)
         #expect(suite.profile(for: .screenshot)?.slots == [.tool("rectangle")])

@@ -159,8 +159,10 @@ final class OCRPillButton: NSButton {
         }
     }
 
+    #if DEBUG
     /// 供测试断言当前是否处于「✓ 已复制」瞬态反馈窗口期。
     var isShowingSuccessForTesting: Bool { isShowingSuccess }
+    #endif
 
     /// 瞬态成功反馈的动画插值进度（0 = 常态，1 = 绿底成功态）。
     @objc dynamic var feedbackFraction: CGFloat = 0 {
@@ -624,6 +626,7 @@ final class OCRCompareHoldButton: NSButton {
         refreshComparingState(notify: notify)
     }
 
+    #if DEBUG
     /// 测试辅助：同步设置保持态与显示态。
     func setLatchedForTesting(_ latched: Bool) {
         isHolding = false
@@ -631,6 +634,7 @@ final class OCRCompareHoldButton: NSButton {
         isLatched = latched
         refreshComparingState(notify: false)
     }
+    #endif
 
     /// 销毁前静默解绑并归零。
     func resetFeedbackForDiscard() {
@@ -982,11 +986,9 @@ final class OCRSegmentedControl: NSView {
         window?.invalidateCursorRects(for: self)
     }
 
+    #if DEBUG
     var selectedIndexForTesting: Int { selectedIndex }
-
-    func isSegmentEnabledForTesting(at index: Int) -> Bool {
-        segmentEnabled.indices.contains(index) ? segmentEnabled[index] : false
-    }
+    #endif
 
     private func segmentRect(_ index: Int) -> CGRect {
         guard !segments.isEmpty else { return .zero }

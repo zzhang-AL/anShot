@@ -106,6 +106,16 @@ public struct RecordedKeystrokeEvent: Codable, Equatable, Sendable {
         self.isShortcutCombo = isShortcutCombo
     }
 
+    /// 采集期系统单调运行时间别名（与实时字幕采集模型共用同一数据结构）。
+    public var uptime: TimeInterval { time }
+
+    /// 按键采集端构造器（`uptime` 与 `time` 同源存储）。
+    public init(displayText: String, uptime: TimeInterval, isShortcutCombo: Bool = false) {
+        self.time = uptime
+        self.displayText = displayText
+        self.isShortcutCombo = isShortcutCombo
+    }
+
     /// 是否属于面向演示观众的高语义快捷键/功能键（过滤普通打字单字母、数字、拼音敲击与退格刷屏）。
     public var isQualifiedShortcutDisplay: Bool {
         if isShortcutCombo { return true }

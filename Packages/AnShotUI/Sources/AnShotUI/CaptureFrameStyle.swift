@@ -76,8 +76,8 @@ enum CaptureFrameStyle {
     /// 圆角半径上限（逻辑点）：与全软件原生毛玻璃主浮层 `AnShotTheme.toolbarRadius`（12pt）同源。
     static let preferredCornerRadius: CGFloat = 12
 
-    /// Apple 连续曲率超椭圆标准平滑系数（延伸距 = `1.528665 * r`，与 `CALayerCornerCurve.continuous` 一致）。
-    static let continuousCornerSmoothing: CGFloat = 0.528665
+    /// Apple 连续曲率超椭圆标准平滑系数（单一真相源位于 `AnShotCore.ContinuousCornerClip`）。
+    static let continuousCornerSmoothing: CGFloat = CGFloat(ContinuousCornerClip.standardSmoothing)
 
     /// 圆角半径上限＝短边的八分之一（短边 < 96pt 时自动按比例收窄，小选区绝不压成胶囊）。
     private static let cornerRadiusShortSideRatio: CGFloat = 0.125
@@ -99,23 +99,8 @@ enum CaptureFrameStyle {
     /// 在选框的角与屏幕角对齐时，采用**该屏幕角的实际圆角半径**
     /// （见 `DisplayCornerGeometry`）。
 
-    /// 四个角各自的圆角半径。
-    struct CornerRadii: Equatable {
-        var minXMinY: CGFloat
-        var maxXMinY: CGFloat
-        var minXMaxY: CGFloat
-        var maxXMaxY: CGFloat
-
-        /// 四角同值。
-        static func uniform(_ radius: CGFloat) -> CornerRadii {
-            CornerRadii(
-                minXMinY: radius,
-                maxXMinY: radius,
-                minXMaxY: radius,
-                maxXMaxY: radius
-            )
-        }
-    }
+    /// 四个角各自的圆角半径（复用 `AnShotCore.ContinuousCornerClip.CornerRadii` 单一模型）。
+    typealias CornerRadii = ContinuousCornerClip.CornerRadii
 
     /// 基准圆角（四角同值）：只按尺寸收窄，不涉及屏幕。
     static func cornerRadii(for size: CGSize) -> CornerRadii {
@@ -137,19 +122,8 @@ enum CaptureFrameStyle {
         max(0, screenRadius - strokeInset)
     }
 
-    /// 一个角在绘图坐标系里的位置。
-    ///
-    /// **只用绘图坐标系**，不带「上下左右」语义：两个调用方的 y 方向相反
-    /// （截图覆盖层左上原点、录制范围框 AppKit 默认左下原点），
-    /// 一旦让类型同时表达两套语义，就必然出现「按屏幕语义算、按绘图语义画」
-    /// 这类上下颠倒——本功能的第一次实现正是栽在这里。
-    /// 「屏幕的这个角对应绘图的哪个角」由各调用方在映射处写清楚。
-    enum Corner: CaseIterable {
-        case minXMinY
-        case maxXMinY
-        case minXMaxY
-        case maxXMaxY
-    }
+    /// 一个角在绘图坐标系里的位置（复用 `AnShotCore.ContinuousCornerClip.Corner`）。
+    typealias Corner = ContinuousCornerClip.Corner
 
     /// 把某个角设为「贴屏幕角」时的路径半径（含同心换算）。
     ///
@@ -176,13 +150,7 @@ enum CaptureFrameStyle {
 
     /// 夹取到半边长以内：屏幕圆角可能大于很小的框，半径过大会让路径自交。
     static func clamped(_ radii: CornerRadii, to size: CGSize) -> CornerRadii {
-        let limit = min(size.width, size.height) / 2
-        return CornerRadii(
-            minXMinY: min(radii.minXMinY, limit),
-            maxXMinY: min(radii.maxXMinY, limit),
-            minXMaxY: min(radii.minXMaxY, limit),
-            maxXMaxY: min(radii.maxXMaxY, limit)
-        )
+        ContinuousCornerClip.clamped(radii, to: size)
     }
 
     /// 某个角所在两条边是否都贴到屏幕（决定是否采用该屏幕角）。
@@ -209,51 +177,20 @@ enum CaptureFrameStyle {
         }
     }
 
-    // MARK: - 连续曲率路径与几何（G2 Continuous Squircle）
+    // MARK: - 连续曲率路径与几何（统一委托 AnShotCore.ContinuousCornerClip 单源实现）
 
     /// 计算矩形中某个角在给定四角半径下的实际连续曲率平滑系数 `s ∈ [0, continuousCornerSmoothing]`。
-    ///
-    /// 保证同边相邻两角的连续曲率延伸距之和永不超过该边总长（绝不自交），同时单角横纵对称；
-    /// 空间受限时自然柔化退化到纯圆弧（`s = 0`）。
     static func cornerSmoothing(
         for corner: Corner,
         in size: CGSize,
         radii: CornerRadii
     ) -> CGFloat {
-        let clampedRadii = clamped(radii, to: size)
-        let r: CGFloat
-        let hNeighbor: CGFloat
-        let vNeighbor: CGFloat
-        switch corner {
-        case .minXMinY:
-            r = clampedRadii.minXMinY
-            hNeighbor = clampedRadii.maxXMinY
-            vNeighbor = clampedRadii.minXMaxY
-        case .maxXMinY:
-            r = clampedRadii.maxXMinY
-            hNeighbor = clampedRadii.minXMinY
-            vNeighbor = clampedRadii.maxXMaxY
-        case .minXMaxY:
-            r = clampedRadii.minXMaxY
-            hNeighbor = clampedRadii.maxXMaxY
-            vNeighbor = clampedRadii.minXMinY
-        case .maxXMaxY:
-            r = clampedRadii.maxXMaxY
-            hNeighbor = clampedRadii.minXMaxY
-            vNeighbor = clampedRadii.maxXMinY
-        }
-        guard r > 0 else { return 0 }
-        let hSum = r + hNeighbor
-        let vSum = r + vNeighbor
-        let sH = hSum > 0 ? max(0, (size.width - hSum) / hSum) : 0
-        let sV = vSum > 0 ? max(0, (size.height - vSum) / vSum) : 0
-        return min(continuousCornerSmoothing, sH, sV)
+        ContinuousCornerClip.cornerSmoothing(for: corner, in: size, radii: radii)
     }
 
     /// 连续曲率角沿单边距角点的起始延伸距离 `(1 + s) * r`。
     static func continuousCornerSpread(radius: CGFloat, smoothing: CGFloat) -> CGFloat {
-        guard radius > 0 else { return 0 }
-        return radius * (1 + max(0, smoothing))
+        ContinuousCornerClip.cornerSpread(radius: radius, smoothing: smoothing)
     }
 
     /// 估算单个给定圆角半径在标准满平滑下的连续曲率延伸距离。
@@ -261,80 +198,17 @@ enum CaptureFrameStyle {
         continuousCornerSpread(radius: radius, smoothing: continuousCornerSmoothing)
     }
 
-    /// Apple 连续曲率圆角矩形路径，**允许四角半径各不相同**。
-    ///
-    /// 采用严格 G2 二阶曲率连续三段解析公式（缓入三次贝塞尔 → 同心圆弧段 → 缓出三次贝塞尔），
-    /// 彻底消除普通 `addArc` 在切点处的硬折曲率跳变；中段圆弧圆心仍在 `(r, r)`，
-    /// 与物理屏幕圆角及遮罩挖空外扩路径天然共圆心贴合。
+    /// Apple 连续曲率圆角矩形路径，允许四角半径各不相同。
     static func roundedPath(in rect: CGRect, radii: CornerRadii) -> CGPath {
-        let clampedRadii = clamped(radii, to: rect.size)
-        let sTL = cornerSmoothing(for: .minXMinY, in: rect.size, radii: clampedRadii)
-        let sTR = cornerSmoothing(for: .maxXMinY, in: rect.size, radii: clampedRadii)
-        let sBR = cornerSmoothing(for: .maxXMaxY, in: rect.size, radii: clampedRadii)
-        let sBL = cornerSmoothing(for: .minXMaxY, in: rect.size, radii: clampedRadii)
-
-        let pTL = continuousCornerSpread(radius: clampedRadii.minXMinY, smoothing: sTL)
-        let pTR = continuousCornerSpread(radius: clampedRadii.maxXMinY, smoothing: sTR)
-        let pBR = continuousCornerSpread(radius: clampedRadii.maxXMaxY, smoothing: sBR)
-        let pBL = continuousCornerSpread(radius: clampedRadii.minXMaxY, smoothing: sBL)
-
-        let path = CGMutablePath()
-        // 顺时针一圈，起笔在上边（minXMinY 连续曲率角结束点）。
-        path.move(to: CGPoint(x: rect.minX + pTL, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX - pTR, y: rect.minY))
-        appendContinuousCorner(
-            to: path,
-            corner: CGPoint(x: rect.maxX, y: rect.minY),
-            incomingDir: CGVector(dx: -1, dy: 0),
-            outgoingDir: CGVector(dx: 0, dy: 1),
-            radius: clampedRadii.maxXMinY,
-            smoothing: sTR
-        )
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - pBR))
-        appendContinuousCorner(
-            to: path,
-            corner: CGPoint(x: rect.maxX, y: rect.maxY),
-            incomingDir: CGVector(dx: 0, dy: -1),
-            outgoingDir: CGVector(dx: -1, dy: 0),
-            radius: clampedRadii.maxXMaxY,
-            smoothing: sBR
-        )
-        path.addLine(to: CGPoint(x: rect.minX + pBL, y: rect.maxY))
-        appendContinuousCorner(
-            to: path,
-            corner: CGPoint(x: rect.minX, y: rect.maxY),
-            incomingDir: CGVector(dx: 1, dy: 0),
-            outgoingDir: CGVector(dx: 0, dy: -1),
-            radius: clampedRadii.minXMaxY,
-            smoothing: sBL
-        )
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + pTL))
-        appendContinuousCorner(
-            to: path,
-            corner: CGPoint(x: rect.minX, y: rect.minY),
-            incomingDir: CGVector(dx: 0, dy: 1),
-            outgoingDir: CGVector(dx: 1, dy: 0),
-            radius: clampedRadii.minXMinY,
-            smoothing: sTL
-        )
-        path.closeSubpath()
-        return path
+        ContinuousCornerClip.continuousRoundedPath(in: rect, radii: radii)
     }
 
     /// 便捷四角同值 Apple 连续曲率圆角矩形路径（供尺寸胶囊、覆盖层浮标等共用）。
     static func continuousRoundedRect(_ rect: CGRect, radius: CGFloat) -> CGPath {
-        roundedPath(in: rect, radii: .uniform(max(0, radius)))
+        ContinuousCornerClip.continuousRoundedPath(in: rect, radii: .uniform(max(0, radius)))
     }
 
-    /// 向路径追加一个严格 G2 连续曲率超椭圆转角（边框与四角角括号共用同一单源几何）。
-    ///
-    /// - Parameters:
-    ///   - path: 目标可变路径，调用前当前点应位于 `corner + incomingDir * spread`。
-    ///   - corner: 角的直角顶点坐标。
-    ///   - incomingDir: 从角点指向入边起点（来向）的单位正交向量。
-    ///   - outgoingDir: 从角点指向出边终点（去向）的单位正交向量。
-    ///   - radius: 该角圆角半径；为 0 时退化为直角。
-    ///   - smoothing: 平滑系数 `s ∈ [0, continuousCornerSmoothing]`；为 0 时退化为标准圆弧。
+    /// 向路径追加一个严格 G2 连续曲率超椭圆转角（委托 `AnShotCore.ContinuousCornerClip` 单源实现）。
     static func appendContinuousCorner(
         to path: CGMutablePath,
         corner: CGPoint,
@@ -343,59 +217,14 @@ enum CaptureFrameStyle {
         radius r: CGFloat,
         smoothing s: CGFloat
     ) {
-        guard r > 0 else {
-            path.addLine(to: corner)
-            return
-        }
-
-        func pt(_ a: CGFloat, _ b: CGFloat) -> CGPoint {
-            CGPoint(
-                x: corner.x + u.dx * a + v.dx * b,
-                y: corner.y + u.dy * a + v.dy * b
-            )
-        }
-
-        let effectiveS = max(0, min(continuousCornerSmoothing, s))
-        guard effectiveS > 0.001 else {
-            // 空间极小时无缝退化为标准切线圆弧，避免零长度贝塞尔段。
-            path.addArc(tangent1End: corner, tangent2End: pt(0, r), radius: r)
-            return
-        }
-
-        // 三段解析构造：
-        // 1. 缓入段：P0=(p,0), C1=(c1,0), C2=(c2,0), A=(r(1-sinθ), r(1-cosθ))
-        //    起点曲率为 0（P0/C1/C2 共线），终点 A 处切线与曲率严格匹配中段半径 r 圆弧（1/r）。
-        // 2. 中段真圆弧：从 A 扫过 (π/2 - 2θ) 到对称点 B=(r(1-cosθ), r(1-sinθ))，圆心严格在 (r, r)。
-        // 3. 缓出段：B → C2'=(0,c2) → C1'=(0,c1) → P3=(0,p)，关于角平分线完全对称。
-        let theta = (.pi / 4) * effectiveS
-        let halfTheta = theta / 2
-        let sinT = sin(theta)
-        let cosT = cos(theta)
-        let tanHalf = tan(halfTheta)
-        let cosHalf = cos(halfTheta)
-
-        let p = r * (1 + effectiveS)
-        let d2 = r * tanHalf
-        let c2 = r - d2
-        let d1 = (3 * r * tanHalf) / (4 * cosHalf * cosHalf)
-        let c1 = min(p - 0.0001, c2 + d1)
-
-        let arcStart = pt(r * (1 - sinT), r * (1 - cosT))
-        let arcEnd = pt(r * (1 - cosT), r * (1 - sinT))
-
-        // 段 1：G2 缓入三次贝塞尔
-        path.addCurve(to: arcStart, control1: pt(c1, 0), control2: pt(c2, 0))
-
-        // 段 2：中段精确真圆弧（角度 β = π/2 - 2θ，使用标准圆弧三次贝塞尔 κ 逼近误差 < 0.0002r，坐标系无关）
-        let arcAngle = (.pi / 2) - 2 * theta
-        let kappa = (4.0 / 3.0) * tan(arcAngle / 4.0) * r
-        // A 处切线朝向 B 的单位向量：(-cosθ, sinθ)；B 处切线来向单位向量：(sinθ, -cosθ)
-        let arcC1 = pt(r * (1 - sinT) - kappa * cosT, r * (1 - cosT) + kappa * sinT)
-        let arcC2 = pt(r * (1 - cosT) + kappa * sinT, r * (1 - sinT) - kappa * cosT)
-        path.addCurve(to: arcEnd, control1: arcC1, control2: arcC2)
-
-        // 段 3：G2 缓出三次贝塞尔
-        path.addCurve(to: pt(0, p), control1: pt(0, c2), control2: pt(0, c1))
+        ContinuousCornerClip.appendContinuousCorner(
+            to: path,
+            corner: corner,
+            incomingDirection: u,
+            outgoingDirection: v,
+            radius: r,
+            smoothing: Double(s)
+        )
     }
 
     /// 让一条描边**完全落在** `rect` 内所需的内缩量。

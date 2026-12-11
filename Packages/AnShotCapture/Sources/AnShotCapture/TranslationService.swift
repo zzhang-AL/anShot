@@ -95,7 +95,7 @@ public enum AppleTranslationAvailabilityCache {
     /// 清除指定语言对的缓存（例如语言包刚完成下载或执行异常时）。
     public static func invalidate(source: String, target: String) {
         let key = cacheKey(source: source, target: target)
-        lock.withLock { $0.removeValue(forKey: key) }
+        _ = lock.withLock { $0.removeValue(forKey: key) }
     }
 
     /// 清空全部缓存（仅供测试与诊断重置）。

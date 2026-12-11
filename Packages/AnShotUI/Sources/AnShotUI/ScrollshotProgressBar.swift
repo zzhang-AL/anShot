@@ -459,11 +459,6 @@ private final class ScrollshotNavigatorView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    #if DEBUG
-    var thumbnailFrameForDiagnostics: CGRect { imageFrame }
-    var focusFrameForDiagnostics: CGRect? { focusView.isHidden ? nil : focusView.frame }
-    #endif
-
     override func mouseDown(with event: NSEvent) {
         moveFocus(toViewY: convert(event.locationInWindow, from: nil).y)
     }
@@ -635,6 +630,7 @@ final class ScrollshotProgressBar {
 
     var isVisible: Bool { panel.isVisible }
 
+    #if DEBUG
     /// 主控制栏当前高度与原生真毛玻璃表面状态（供测试校验统一视觉契约）。
     var controlBarHeightForTesting: CGFloat { panel.frame.height }
     var usesUnifiedGlassSurfaceForTesting: Bool {
@@ -662,6 +658,7 @@ final class ScrollshotProgressBar {
             && !Self.statusFrame.intersects(Self.collapsePreviewFrame)
             && CGRect(origin: .zero, size: Self.previewCardSize).contains(Self.collapsePreviewFrame)
     }
+    #endif
 
     init() {
         // ── 1. 构建 42pt 轻量自适配主控制栏 ────────────────────
@@ -1330,55 +1327,10 @@ final class ScrollshotProgressBar {
         previewPanel.close()
     }
 
-    // MARK: - 诊断支持
+    // MARK: - 测试支持
 
     #if DEBUG
     var guideTextForDiagnostics: String { guideLabel.stringValue }
-
-    func placeForDiagnostics(at frame: CGRect) {
-        panel.setFrame(CGRect(origin: frame.origin, size: CGSize(width: max(Self.controlBarMinWidth, frame.width), height: Self.controlBarHeight)), display: true)
-        panel.orderFrontRegardless()
-        previewPanel.setFrame(
-            CGRect(origin: CGPoint(x: frame.minX, y: frame.minY + Self.controlBarHeight + 12), size: Self.previewCardSize),
-            display: true
-        )
-        previewPanel.orderFrontRegardless()
-    }
-
-    var frameForDiagnostics: CGRect { panel.frame }
-
-    func focusForDiagnostics(worldRow: Int) {
-        handleFocusChange(worldRow)
-    }
-
-    var focusWindowForDiagnostics: Range<Int>? { focusWindow() }
-    var isPinnedForDiagnostics: Bool { isPinned }
-
-    var layoutFramesForDiagnostics: (
-        navigator: CGRect, detail: CGRect, status: CGRect, guide: CGRect, cancel: CGRect, finish: CGRect
-    ) {
-        (
-            Self.navigatorFrame,
-            Self.detailFrame,
-            Self.statusFrame,
-            guideLabel.frame,
-            cancelButton.frame,
-            finishButton.frame
-        )
-    }
-
-    var navigatorFramesForDiagnostics: (thumbnail: CGRect, focus: CGRect?) {
-        let container = navigatorView.superview
-        let thumbnail = navigatorView.convert(navigatorView.thumbnailFrameForDiagnostics, to: container)
-        let focus = navigatorView.focusFrameForDiagnostics.map {
-            navigatorView.convert($0, to: container)
-        }
-        return (thumbnail, focus)
-    }
-
-    func followCurrentForDiagnostics() { handleFollowCurrent() }
-    var contentViewForDiagnostics: NSView? { panel.contentView }
-    var previewContentViewForDiagnostics: NSView? { previewPanel.contentView }
     #endif
 
     // MARK: - 按钮动作

@@ -126,68 +126,20 @@ private enum ShelfMotion {
     }
 }
 
-/// 单位三次贝塞尔曲线求值（x → y）：Newton 迭代为主、二分兜底，
-/// 与 `CAMediaTimingFunction(controlPoints:)` 的缓动曲线严格同源。
+/// 三次贝塞尔定时曲线控制点（直接透传给 `CAMediaTimingFunction(controlPoints:)`）。
 private struct ShelfCubicBezier {
-    let x1: CGFloat
-    let y1: CGFloat
-    let x2: CGFloat
-    let y2: CGFloat
+    let x1: Float
+    let y1: Float
+    let x2: Float
+    let y2: Float
 
-    private let ax: CGFloat
-    private let bx: CGFloat
-    private let cx: CGFloat
-    private let ay: CGFloat
-    private let by: CGFloat
-    private let cy: CGFloat
-
-    init(_ x1: CGFloat, _ y1: CGFloat, _ x2: CGFloat, _ y2: CGFloat) {
+    init(_ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float) {
         self.x1 = x1
         self.y1 = y1
         self.x2 = x2
         self.y2 = y2
-        cx = 3 * x1
-        bx = 3 * (x2 - x1) - cx
-        ax = 1 - cx - bx
-        cy = 3 * y1
-        by = 3 * (y2 - y1) - cy
-        ay = 1 - cy - by
-    }
-
-    private func sampleX(_ t: CGFloat) -> CGFloat { ((ax * t + bx) * t + cx) * t }
-
-    private func sampleY(_ t: CGFloat) -> CGFloat { ((ay * t + by) * t + cy) * t }
-
-    private func sampleDerivativeX(_ t: CGFloat) -> CGFloat { (3 * ax * t + 2 * bx) * t + cx }
-
-    /// 给定时间进度 x（0...1），返回缓动后的进度 y。
-    func value(atX x: CGFloat) -> CGFloat {
-        if x <= 0 { return 0 }
-        if x >= 1 { return 1 }
-
-        var t = x
-        for _ in 0..<8 {
-            let error = sampleX(t) - x
-            if abs(error) < 0.0001 { return sampleY(t) }
-            let slope = sampleDerivativeX(t)
-            if abs(slope) < 0.0001 { break }
-            t -= error / slope
-        }
-
-        var low: CGFloat = 0
-        var high: CGFloat = 1
-        t = x
-        for _ in 0..<20 {
-            let value = sampleX(t)
-            if abs(value - x) < 0.0001 { break }
-            if value < x { low = t } else { high = t }
-            t = (low + high) / 2
-        }
-        return sampleY(t)
     }
 }
-
-/// 极轻的平滑缓动工具：保留供需要手动插值的静态曲线使用；卡片悬停/按压已全面升级为 Render Server 120Hz 原生 CoreAnimation 硬件合成。
 
 // MARK: - 主题
 
@@ -280,11 +232,6 @@ public enum TopDockShelfPlacement: String, Codable, CaseIterable, Sendable {
         self == .topNotch
     }
 
-    /// 对应悬停触发边（仅 `.topNotch` 返回 `.top`，其余形态不创建边缘触发条）。
-    var triggerEdge: ShelfTriggerEdge? {
-        self == .topNotch ? .top : nil
-    }
-
     /// 面向用户的中文名称。
     @MainActor
     public var displayName: String {
@@ -317,14 +264,6 @@ public enum TopDockShelfPlacement: String, Codable, CaseIterable, Sendable {
     public var antiTouchToggleTitle: String {
         "刘海悬停防误触"
     }
-}
-
-/// 边缘悬停触发条所属物理屏幕边。
-enum ShelfTriggerEdge: Equatable, Sendable {
-    case top
-    case bottom
-    case left
-    case right
 }
 
 /// 面板阴影留白（翻转坐标系下四侧透明投影边距；贴齐物理屏的边保持 0）。
@@ -2521,10 +2460,12 @@ final class ShelfCollectionBarView: NSView {
         CATransaction.commit()
     }
 
+    #if DEBUG
     /// 供测试观测：当前分组条是否已启用边缘渐隐遮罩。
     var hasEdgeFadeMaskForTesting: Bool {
         scrollView.layer?.mask != nil
     }
+    #endif
 
     /// 查找指定分组 ID 对应的芯片视图（供新建后自动弹出内联编辑气泡锚定）。
     func chipView(forCollectionID id: UUID) -> NSView? {
@@ -2745,69 +2686,6 @@ final class ShelfNoteComposerView: NSView, NSTextFieldDelegate {
     }
 }
 
-// MARK: - 收纳统计角标
-
-/// 晾衣绳主题右侧的「收纳 N 件」角标。
-final class ShelfStatsBadgeView: NSView {
-
-    var theme: TopDockShelfTheme = .clothesline {
-        didSet { needsDisplay = true }
-    }
-
-    var count = 0 {
-        didSet {
-            needsDisplay = true
-            invalidateIntrinsicContentSize()
-        }
-    }
-
-    var pinnedCount = 0 {
-        didSet {
-            needsDisplay = true
-            invalidateIntrinsicContentSize()
-        }
-    }
-
-    override var isFlipped: Bool { true }
-
-    private var text: String {
-        pinnedCount > 0 ? "收纳 \(count) 件 · 置顶 \(pinnedCount)" : "收纳 \(count) 件"
-    }
-
-    private var font: NSFont { .systemFont(ofSize: 10, weight: .medium) }
-
-    func preferredSize() -> NSSize {
-        let width = (text as NSString).size(withAttributes: [.font: font]).width + 22
-        return NSSize(width: ceil(width), height: 22)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let dark = AnShotTheme.isDark(for: effectiveAppearance)
-        let palette = ShelfPalette.resolve(theme: theme, isDark: dark)
-        let radius = bounds.height / 2
-        let path = NSBezierPath(
-            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-            xRadius: radius,
-            yRadius: radius
-        )
-        palette.badgeFill.setFill()
-        path.fill()
-        palette.panelBorder.withAlphaComponent(0.5).setStroke()
-        path.lineWidth = 0.8
-        path.stroke()
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: palette.badgeInk,
-        ]
-        let size = (text as NSString).size(withAttributes: attributes)
-        (text as NSString).draw(
-            at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2),
-            withAttributes: attributes
-        )
-    }
-}
-
 // MARK: - 顶边触发条
 
 /// 屏幕顶部 / 物理刘海区域的透明悬停触发条。默认完全不可见，悬停时仅在底缘浮现极克制柔光指示。
@@ -2815,14 +2693,6 @@ final class ShelfTriggerView: NSView {
 
     var onEnter: (() -> Void)?
     var onExit: (() -> Void)?
-
-    /// 当前触发条所属物理边缘（决定悬停柔光指示条的方向与靠边位置）。
-    var edge: ShelfTriggerEdge = .top {
-        didSet {
-            guard oldValue != edge else { return }
-            needsDisplay = true
-        }
-    }
 
     /// 防误触开启且等待按键时，降低指示条透明度为极微弱待命光（不打扰视觉）。
     var isWaitingForModifier = false {
@@ -2873,47 +2743,15 @@ final class ShelfTriggerView: NSView {
         NSColor(white: 0, alpha: 0.002).setFill()
         dirtyRect.fill()
 
-        guard isHovered, bounds.width > 0, bounds.height > 0 else { return }
+        guard isHovered, bounds.width > 24, bounds.height > 0 else { return }
         let barThickness: CGFloat = 2.5
-        let barRect: NSRect
-        switch edge {
-        case .top:
-            guard bounds.width > 24 else { return }
-            let barWidth = min(bounds.width * 0.48, 86)
-            barRect = NSRect(
-                x: (bounds.width - barWidth) / 2,
-                y: max(0, bounds.height - barThickness - 1),
-                width: barWidth,
-                height: barThickness
-            )
-        case .bottom:
-            guard bounds.width > 24 else { return }
-            let barWidth = min(bounds.width * 0.48, 86)
-            barRect = NSRect(
-                x: (bounds.width - barWidth) / 2,
-                y: 1,
-                width: barWidth,
-                height: barThickness
-            )
-        case .left:
-            guard bounds.height > 24 else { return }
-            let barHeight = min(bounds.height * 0.45, 76)
-            barRect = NSRect(
-                x: max(0, bounds.width - barThickness - 1),
-                y: (bounds.height - barHeight) / 2,
-                width: barThickness,
-                height: barHeight
-            )
-        case .right:
-            guard bounds.height > 24 else { return }
-            let barHeight = min(bounds.height * 0.45, 76)
-            barRect = NSRect(
-                x: 1,
-                y: (bounds.height - barHeight) / 2,
-                width: barThickness,
-                height: barHeight
-            )
-        }
+        let barWidth = min(bounds.width * 0.48, 86)
+        let barRect = NSRect(
+            x: (bounds.width - barWidth) / 2,
+            y: max(0, bounds.height - barThickness - 1),
+            width: barWidth,
+            height: barThickness
+        )
         let path = NSBezierPath(
             roundedRect: barRect,
             xRadius: barThickness / 2,
@@ -3429,14 +3267,19 @@ final class ShelfHorizontalScrollView: NSScrollView {
         }
     }
 
-    /// 测试开关：允许在 `window == nil` 的无头单测中强制启用物理惯性引擎进行逐帧断言。
-    var forcePhysicsInHeadlessForTesting = false
-
-    /// 测试观测：当前 120Hz 物理滚动驱动是否处于活跃态。
-    var isPhysicsAnimatingForTesting: Bool {
+    /// 当前 120Hz 物理滚动驱动是否处于活跃态。
+    var isPhysicsAnimating: Bool {
         if case .idle = physicsMode { return false }
         return true
     }
+
+    #if DEBUG
+    /// 测试开关：允许在 `window == nil` 的无头单测中强制启用物理惯性引擎进行逐帧断言。
+    var forcePhysicsInHeadlessForTesting = false
+
+    /// 测试观测别名：当前 120Hz 物理滚动驱动是否处于活跃态。
+    var isPhysicsAnimatingForTesting: Bool { isPhysicsAnimating }
+    #endif
 
     private var lockedGestureAxis: GestureAxis?
     private var gestureAccumulatedX: CGFloat = 0
@@ -3469,7 +3312,11 @@ final class ShelfHorizontalScrollView: NSScrollView {
     private var lastPhysicsTimestamp: CFTimeInterval = 0
 
     private var shouldRunAsyncPhysics: Bool {
-        window != nil || forcePhysicsInHeadlessForTesting
+        #if DEBUG
+        return window != nil || forcePhysicsInHeadlessForTesting
+        #else
+        return window != nil
+        #endif
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -3526,7 +3373,7 @@ final class ShelfHorizontalScrollView: NSScrollView {
                     && self.fallbackMomentumTimer == nil
                     && self.momentumWatchdogTimer == nil
                     && self.preciseWheelCoastTimer == nil
-                    && !self.isPhysicsAnimatingForTesting
+                    && !self.isPhysicsAnimating
                 {
                     self.isActivelyScrolling = false
                 }
@@ -3624,7 +3471,7 @@ final class ShelfHorizontalScrollView: NSScrollView {
         let now = CACurrentMediaTime()
 
         if abs(delta) > 0.001 {
-            if isPhysicsAnimatingForTesting || fallbackMomentumTimer != nil || momentumWatchdogTimer != nil {
+            if isPhysicsAnimating || fallbackMomentumTimer != nil || momentumWatchdogTimer != nil {
                 fallbackMomentumTimer?.invalidate()
                 fallbackMomentumTimer = nil
                 momentumWatchdogTimer?.invalidate()
@@ -3667,11 +3514,17 @@ final class ShelfHorizontalScrollView: NSScrollView {
             markScrollActivityPulse()
             // 若 16ms 内系统下发真实有效位移的 momentumPhase，则先由系统透传并配断流看门狗；
             // 若系统未下发则自动启动 120Hz 苹果同款指数惯性滑行！
+            #if DEBUG
             if window == nil && forcePhysicsInHeadlessForTesting {
                 startMomentumPhysics(initialVelocity: releaseVelocity)
             } else if shouldRunAsyncPhysics {
                 scheduleFallbackMomentum(velocity: releaseVelocity)
             }
+            #else
+            if shouldRunAsyncPhysics {
+                scheduleFallbackMomentum(velocity: releaseVelocity)
+            }
+            #endif
         }
     }
 
@@ -3757,10 +3610,12 @@ final class ShelfHorizontalScrollView: NSScrollView {
         }
     }
 
+    #if DEBUG
     /// 供单元测试确定性推进 120Hz 物理步长。
     func stepScrollPhysicsForTesting(dt: CGFloat) {
         advancePhysics(dt: dt)
     }
+    #endif
 
     /// 将触控板连续像素事件与外接鼠标离散滚轮事件统一解析为横向滚动增量（正值向左回滚，负值向右前进）。
     func resolvedHorizontalDelta(for event: NSEvent) -> CGFloat {
@@ -4408,10 +4263,12 @@ final class ShelfCardsContainerView: NSView {
         cardViews.isEmpty ? virtualItems.count : cardViews.count
     }
 
-    /// 测试/诊断观测：当前内存与视图树中实际存活的卡片视图数量。
+    #if DEBUG
+    /// 测试观测：当前内存与视图树中实际存活的卡片视图数量。
     var liveCardViewCountForTesting: Int {
         cardViews.isEmpty ? mountedVirtualCards.count : cardViews.count
     }
+    #endif
 
     var topInset: CGFloat = 6 {
         didSet {
@@ -4997,8 +4854,10 @@ final class ShelfCardView: NSView, NSDraggingSource {
     private var lastRenderedScale: CGFloat = 0
     private var lastRenderedAppearanceName: NSAppearance.Name?
     private var didRequestAsyncThumbnail = false
-    /// 单元测试与诊断观测：静态卡片 CPU 光栅化累计次数。
+    #if DEBUG
+    /// 单元测试观测：静态卡片 CPU 光栅化累计次数。
     private(set) var cardRasterizeCountForTesting = 0
+    #endif
 
     private var copiedBadge: ShelfCopiedBadgeView?
     private nonisolated(unsafe) var badgeDismissTimer: Timer?
@@ -5279,7 +5138,9 @@ final class ShelfCardView: NSView, NSDraggingSource {
         needsCardRender = false
         lastRenderedScale = scale
         lastRenderedAppearanceName = appearanceName
+        #if DEBUG
         cardRasterizeCountForTesting += 1
+        #endif
 
         let palette = currentPalette()
         CATransaction.begin()
@@ -5300,11 +5161,6 @@ final class ShelfCardView: NSView, NSDraggingSource {
             updateQuickActionOverlayIfNeeded()
         }
         applyInteractiveState(animated: false)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        renderStaticCard(in: context)
     }
 
     private func rasterizeCardImage(scale: CGFloat) -> CGImage? {
@@ -6141,6 +5997,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
         }
     }
 
+    #if DEBUG
     /// 测试辅助：直接推进悬停/按压进度，验证 GPU 拆层下不会触发整卡 CPU 重光栅。
     func simulateHoverAndPressForTesting(hover: CGFloat, press: CGFloat) {
         isHovered = hover > 0.01
@@ -6149,6 +6006,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
         pressProgress = press
         applyInteractiveState(animated: false)
     }
+    #endif
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .pointingHand)
@@ -6159,7 +6017,7 @@ final class ShelfCardView: NSView, NSDraggingSource {
     override func mouseDown(with event: NSEvent) {
         // 若正处于惯性滑行途中用户主动按下卡片，立刻稳住列表避免抬手点偏。
         if let horizontalScroll = enclosingScrollView as? ShelfHorizontalScrollView,
-           horizontalScroll.isPhysicsAnimatingForTesting
+           horizontalScroll.isPhysicsAnimating
         {
             horizontalScroll.stopAllMomentumAndPhysics()
         }
@@ -6658,7 +6516,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
     private let scrollView = ShelfHorizontalScrollView()
     private let cardsContainer = ShelfCardsContainerView()
     private let emptyStateView = ShelfEmptyStateView()
-    private let statsBadge = ShelfStatsBadgeView()
 
     private var placementMenuButton: ShelfPillButton?
     private var themeMenuButton: ShelfPillButton?
@@ -6789,11 +6646,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
 
         emptyStateView.theme = theme
         contentOverlayView.addSubview(emptyStateView)
-
-        // 统计计数已自然融入顶栏左侧标题（如「暂存坞 · 6」），避免右下角悬浮贴纸遮挡卡片。
-        statsBadge.theme = theme
-        statsBadge.isHidden = true
-        contentOverlayView.addSubview(statsBadge)
 
         stageBorderLayer.fillColor = nil
         stageBorderLayer.lineWidth = 0.85
@@ -7065,14 +6917,19 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         stepMorphFrame(timestamp: link.timestamp)
     }
 
-    /// 测试观测：当前 120Hz 实时几何形变驱动器或减弱动态效果淡出收起动画是否活跃。
-    var isMorphAnimatingForTesting: Bool { isMorphAnimating || isFadeCollapsing }
+    /// 当前 120Hz 实时几何形变驱动器或减弱动态效果淡出收起动画是否活跃。
+    var isMorphOrCollapseAnimating: Bool { isMorphAnimating || isFadeCollapsing }
+
+    #if DEBUG
+    /// 测试观测别名：当前 120Hz 实时几何形变驱动器或减弱动态效果淡出收起动画是否活跃。
+    var isMorphAnimatingForTesting: Bool { isMorphOrCollapseAnimating }
 
     /// 供动画单测与抽帧探针直接推进物理步长（与真实 120Hz DisplayLink 100% 同一条执行路径）。
     func stepMorphForTesting(dt: CGFloat) {
         guard isMorphAnimating else { return }
         advanceMorphPhysics(dt: dt)
     }
+    #endif
 
     private func stepMorphFrame(timestamp: CFTimeInterval) {
         guard isMorphAnimating else {
@@ -7315,8 +7172,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         fillView.theme = newTheme
         decorationView.theme = newTheme
         emptyStateView.theme = newTheme
-        statsBadge.theme = newTheme
-        statsBadge.isHidden = true
         updateChromeInk()
         if reload {
             reloadContent(preserveScroll: false)
@@ -7390,10 +7245,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         filterBar.onSelect = { [weak self] kind in
             self?.controller?.selectKind(kind)
         }
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
 
         searchField.placeholderString = "搜索"
         searchField.font = .systemFont(ofSize: 11)
@@ -7938,14 +7789,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             height: max(0, stageBounds.height - contentTop - 10)
         )
 
-        let badgeSize = statsBadge.preferredSize()
-        statsBadge.frame = NSRect(
-            x: stageBounds.width - (placement == .topNotch ? Self.earRadius : 0) - badgeSize.width - 16,
-            y: stageBounds.height - badgeSize.height - 12,
-            width: badgeSize.width,
-            height: badgeSize.height
-        )
-
         layoutDocument()
     }
 
@@ -8074,8 +7917,6 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         updatePlacementSelection()
         updateThemeSelection()
         updatePinAppearance()
-        statsBadge.count = totalCount
-        statsBadge.pinnedCount = pinnedCount
 
         needsLayout = true
         layoutSubtreeIfNeeded()
@@ -8283,10 +8124,12 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         onHoverChanged?(false)
     }
 
+    #if DEBUG
     /// 供测试观测：当前面板卡片容器中实际在内存里创建的卡片视图数。
     var liveCardViewCountForTesting: Int {
         cardsContainer.liveCardViewCountForTesting
     }
+    #endif
 
     /// 休眠释放前卸载全部可见卡片纹理与视图，防止离屏位图延迟回收。
     func releaseCardSurfacesForIdle() {
@@ -8508,9 +8351,6 @@ public final class TopDockShelfController {
 
     /// 自动粘贴 `⌘V` 派发注入点（为 `nil` 时走真实 CGEvent 派发；测试注入后不向宿主机发按键）。
     var pasteCommandDispatcher: (@MainActor (_ targetApp: NSRunningApplication?) -> Bool)?
-
-    /// 最近一次卡片激活的结果（测试断言用）。
-    private(set) var lastActivationOutcomeForTesting: ShelfCardActivationOutcome?
 
     // MARK: 依赖
 
@@ -8975,7 +8815,6 @@ public final class TopDockShelfController {
         forceCopyOnly: Bool = false
     ) -> ShelfCardActivationOutcome {
         guard store.copyItemToPasteboard(item) else {
-            lastActivationOutcomeForTesting = .failed
             presentToast("复制失败，来源文件可能已被移动", tone: .warning)
             return .failed
         }
@@ -8985,13 +8824,11 @@ public final class TopDockShelfController {
 
         let shouldAutoPaste = preferences.autoPasteOnClick && !forceCopyOnly
         guard shouldAutoPaste else {
-            lastActivationOutcomeForTesting = .copiedOnly
             presentToast("已复制到剪贴板", tone: .success)
             return .copiedOnly
         }
 
         guard accessibilityTrustProvider() else {
-            lastActivationOutcomeForTesting = .copiedNeedsAccessibility
             presentToast("已复制到剪贴板（在设置中开启辅助功能后点击即可直接输入）", tone: .info)
             return .copiedNeedsAccessibility
         }
@@ -9030,7 +8867,6 @@ public final class TopDockShelfController {
                 panelWindow?.orderFrontRegardless()
             }
             let outcome: ShelfCardActivationOutcome = ok ? .pastedDirectly : .copiedOnly
-            lastActivationOutcomeForTesting = outcome
             // 直接输入到光标处时内容已立即可见，不再弹「已输入到当前位置」打扰；仅回退为仅复制时告知。
             if !ok {
                 presentToast("已复制到剪贴板", tone: .success)
@@ -9043,7 +8879,6 @@ public final class TopDockShelfController {
             panelWasKey: panelWasKey,
             restorePinnedPanel: restorePinnedPanelAfterPaste
         )
-        lastActivationOutcomeForTesting = .pastedDirectly
         return .pastedDirectly
     }
 
@@ -9586,7 +9421,7 @@ public final class TopDockShelfController {
         // 若正在播自动收起动画中途光标重入刘海且满足配合键，直接无缝打断收起、保留速度反弹展开。
         if !isShelfVisible,
             allowsMorphHoverReopen,
-            rootView?.isMorphAnimatingForTesting == true,
+            rootView?.isMorphOrCollapseAnimating == true,
             satisfiesAntiAccidentalModifier(),
             NSApp.modalWindow == nil
         {
@@ -9720,7 +9555,7 @@ public final class TopDockShelfController {
         // 自动收回动画途中用户反悔把光标移回壳体：立刻无缝打断收起，保留当前瞬时位置与物理速度丝滑弹回。
         if !isShelfVisible,
             allowsMorphHoverReopen,
-            rootView?.isMorphAnimatingForTesting == true,
+            rootView?.isMorphOrCollapseAnimating == true,
             preferences.isEnabled,
             !isDiscarded
         {
@@ -9751,7 +9586,7 @@ public final class TopDockShelfController {
                 // 极速早退：未展开、不在触发区且不在收起形变中途时，鼠标位于其余 95% 办公区直接 1 次矩形判定跳过。
                 if !self.isShelfVisible
                     && !self.isMouseInsideTrigger
-                    && !(self.allowsMorphHoverReopen && self.rootView?.isMorphAnimatingForTesting == true)
+                    && !(self.allowsMorphHoverReopen && self.rootView?.isMorphOrCollapseAnimating == true)
                     && !self.cachedTriggerHotRect.contains(location)
                 {
                     return
@@ -9765,7 +9600,7 @@ public final class TopDockShelfController {
                 guard let self else { return }
                 if !self.isShelfVisible
                     && !self.isMouseInsideTrigger
-                    && !(self.allowsMorphHoverReopen && self.rootView?.isMorphAnimatingForTesting == true)
+                    && !(self.allowsMorphHoverReopen && self.rootView?.isMorphOrCollapseAnimating == true)
                     && !self.cachedTriggerHotRect.contains(location)
                 {
                     return
@@ -9906,7 +9741,7 @@ public final class TopDockShelfController {
         // 自动收回动画途中光标重新回到可见壳体：立刻无缝打断收起反转弹回！
         if allowsMorphHoverReopen,
             placement.supportsEdgeHover,
-            rootView?.isMorphAnimatingForTesting == true,
+            rootView?.isMorphOrCollapseAnimating == true,
             let panelRect = visiblePanelHitRect(),
             Self.rectContainsInclusiveEdge(panelRect, point: screenPoint, placement: placement)
         {
@@ -10077,7 +9912,7 @@ public final class TopDockShelfController {
                 if !self.isShelfVisible,
                    !self.isPinnedOpen,
                    self.interactionLockCount == 0,
-                   self.rootView?.isMorphAnimatingForTesting != true,
+                   self.rootView?.isMorphOrCollapseAnimating != true,
                    let panel = self.panelWindow
                 {
                     self.closeCollectionEditorPopover()
@@ -10209,7 +10044,6 @@ public final class TopDockShelfController {
 
         let view = ShelfTriggerView(frame: NSRect(origin: .zero, size: frame.size))
         view.autoresizingMask = [.width, .height]
-        view.edge = preferences.placement.triggerEdge ?? .top
         view.onEnter = { [weak self] in self?.triggerEntered() }
         view.onExit = { [weak self] in self?.triggerExited() }
         window.contentView = view
@@ -10237,7 +10071,6 @@ public final class TopDockShelfController {
         }
         let frame = triggerFrame()
         cachedTriggerHotRect = frame.insetBy(dx: -12, dy: -12)
-        (triggerWindow?.contentView as? ShelfTriggerView)?.edge = preferences.placement.triggerEdge ?? .top
         triggerWindow?.setFrame(frame, display: false)
     }
 
@@ -10630,6 +10463,7 @@ public final class TopDockShelfController {
 
     // MARK: 测试观测
 
+    #if DEBUG
     var currentPlacementForTesting: TopDockShelfPlacement? { rootView?.placement }
 
     var windowCountForTesting: Int {
@@ -10666,8 +10500,6 @@ public final class TopDockShelfController {
     var thumbnailCacheCountForTesting: Int { thumbnailCacheCount }
 
     var thumbnailQueueMaxConcurrentForTesting: Int { thumbnailOperationQueue.maxConcurrentOperationCount }
-
-    var inFlightThumbnailCountForTesting: Int { inFlightThumbnailTasks.count }
 
     var purgeCountForTesting: Int { purgeCount }
 
@@ -10710,6 +10542,7 @@ public final class TopDockShelfController {
     func simulateExternalClickForTesting(at screenPoint: NSPoint) {
         handleExternalClick(at: screenPoint)
     }
+    #endif
 }
 
 /// 轻量 `NSPopoverDelegate` 代理：气泡关闭时通知控制器释放交互锁。

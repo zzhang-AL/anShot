@@ -911,8 +911,9 @@ public final class LiveAnnotationOverlayController: NSObject {
         IdleMemoryReclaimer.shared.schedule()
     }
 
-    // MARK: - 单测 / 诊断钩子
+    // MARK: - 单测钩子
 
+    #if DEBUG
     var canvasPanelForTesting: NSPanel? { canvasPanel }
     var controlBarPanelForTesting: NSPanel? { controlBarPanel }
     var canvasViewForTesting: LiveAnnotationCanvasView? { canvasView }
@@ -921,12 +922,12 @@ public final class LiveAnnotationOverlayController: NSObject {
     var hasActiveLocalKeyMonitorForTesting: Bool { localKeyMonitor != nil }
     var hasActiveGlobalKeyMonitorForTesting: Bool { globalKeyMonitor != nil }
     var hasBoardControlsForTesting: Bool { boardButton != nil }
-    var boardPopoverIsShownForTesting: Bool { boardPopover?.isShown == true }
 
     /// 让单测直接触发控制胶囊动作（按钮点击的同一路径）。
     func performBarActionForTesting(_ action: LiveAnnotationBarAction) {
         performBarAction(action)
     }
+    #endif
 }
 
 // MARK: - 弹层代理

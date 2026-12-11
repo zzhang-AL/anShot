@@ -280,7 +280,6 @@ echo "── 3/5 生成合并 SHA256SUMS 与分类更新说明"
 
 NOTES_FILE="${STAGE_DIR}/RELEASE_NOTES.md"
 python3 "${ROOT}/tools/generate-release-notes.py" \
-    --platform all \
     --tag "$TAG" \
     --version "$VERSION" \
     --target-ref "HEAD" \

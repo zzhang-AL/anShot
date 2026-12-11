@@ -44,6 +44,159 @@ public enum ContinuousCornerClip {
     /// 标准延伸系数（延伸距 ÷ 半径）。
     public static let standardExtensionFactor: Double = 1 + standardSmoothing
 
+    /// 四个角各自的圆角半径（仅使用绘图坐标系，不绑定上下左右语义）。
+    public struct CornerRadii: Equatable, Sendable {
+        public var minXMinY: CGFloat
+        public var maxXMinY: CGFloat
+        public var minXMaxY: CGFloat
+        public var maxXMaxY: CGFloat
+
+        public init(
+            minXMinY: CGFloat,
+            maxXMinY: CGFloat,
+            minXMaxY: CGFloat,
+            maxXMaxY: CGFloat
+        ) {
+            self.minXMinY = minXMinY
+            self.maxXMinY = maxXMinY
+            self.minXMaxY = minXMaxY
+            self.maxXMaxY = maxXMaxY
+        }
+
+        /// 四角同值。
+        public static func uniform(_ radius: CGFloat) -> CornerRadii {
+            CornerRadii(
+                minXMinY: radius,
+                maxXMinY: radius,
+                minXMaxY: radius,
+                maxXMaxY: radius
+            )
+        }
+    }
+
+    /// 绘图坐标系下的四个角。
+    public enum Corner: CaseIterable, Equatable, Sendable {
+        case minXMinY
+        case maxXMinY
+        case minXMaxY
+        case maxXMaxY
+    }
+
+    /// 把四角半径夹取到半边长以内，防路径自交。
+    public static func clamped(_ radii: CornerRadii, to size: CGSize) -> CornerRadii {
+        let limit = max(0, min(size.width, size.height) / 2)
+        return CornerRadii(
+            minXMinY: max(0, min(radii.minXMinY, limit)),
+            maxXMinY: max(0, min(radii.maxXMinY, limit)),
+            minXMaxY: max(0, min(radii.minXMaxY, limit)),
+            maxXMaxY: max(0, min(radii.maxXMaxY, limit))
+        )
+    }
+
+    /// 计算矩形中某个角在给定四角半径下的实际连续曲率平滑系数 `s ∈ [0, standardSmoothing]`。
+    public static func cornerSmoothing(
+        for corner: Corner,
+        in size: CGSize,
+        radii: CornerRadii
+    ) -> CGFloat {
+        let clampedRadii = clamped(radii, to: size)
+        let r: CGFloat
+        let hNeighbor: CGFloat
+        let vNeighbor: CGFloat
+        switch corner {
+        case .minXMinY:
+            r = clampedRadii.minXMinY
+            hNeighbor = clampedRadii.maxXMinY
+            vNeighbor = clampedRadii.minXMaxY
+        case .maxXMinY:
+            r = clampedRadii.maxXMinY
+            hNeighbor = clampedRadii.minXMinY
+            vNeighbor = clampedRadii.maxXMaxY
+        case .minXMaxY:
+            r = clampedRadii.minXMaxY
+            hNeighbor = clampedRadii.maxXMaxY
+            vNeighbor = clampedRadii.minXMinY
+        case .maxXMaxY:
+            r = clampedRadii.maxXMaxY
+            hNeighbor = clampedRadii.minXMaxY
+            vNeighbor = clampedRadii.maxXMinY
+        }
+        guard r > 0 else { return 0 }
+        let hSum = r + hNeighbor
+        let vSum = r + vNeighbor
+        let sH = hSum > 0 ? max(0, (size.width - hSum) / hSum) : 0
+        let sV = vSum > 0 ? max(0, (size.height - vSum) / vSum) : 0
+        return min(CGFloat(standardSmoothing), sH, sV)
+    }
+
+    /// 连续曲率角沿单边距角点的起始延伸距离 `(1 + s) * r`。
+    public static func cornerSpread(radius: CGFloat, smoothing: CGFloat) -> CGFloat {
+        guard radius > 0 else { return 0 }
+        return radius * (1 + max(0, smoothing))
+    }
+
+    /// 构造允许四角半径各不相同的 Apple G2 连续曲率圆角矩形路径。
+    public static func continuousRoundedPath(
+        in rect: CGRect,
+        radii: CornerRadii
+    ) -> CGPath {
+        let path = CGMutablePath()
+        guard rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0 else {
+            return path
+        }
+        let clampedRadii = clamped(radii, to: rect.size)
+        let sTL = cornerSmoothing(for: .minXMinY, in: rect.size, radii: clampedRadii)
+        let sTR = cornerSmoothing(for: .maxXMinY, in: rect.size, radii: clampedRadii)
+        let sBR = cornerSmoothing(for: .maxXMaxY, in: rect.size, radii: clampedRadii)
+        let sBL = cornerSmoothing(for: .minXMaxY, in: rect.size, radii: clampedRadii)
+
+        let pTL = cornerSpread(radius: clampedRadii.minXMinY, smoothing: sTL)
+        let pTR = cornerSpread(radius: clampedRadii.maxXMinY, smoothing: sTR)
+        let pBR = cornerSpread(radius: clampedRadii.maxXMaxY, smoothing: sBR)
+        let pBL = cornerSpread(radius: clampedRadii.minXMaxY, smoothing: sBL)
+
+        path.move(to: CGPoint(x: rect.minX + pTL, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - pTR, y: rect.minY))
+        appendContinuousCorner(
+            to: path,
+            corner: CGPoint(x: rect.maxX, y: rect.minY),
+            incomingDirection: CGVector(dx: -1, dy: 0),
+            outgoingDirection: CGVector(dx: 0, dy: 1),
+            radius: clampedRadii.maxXMinY,
+            smoothing: Double(sTR)
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - pBR))
+        appendContinuousCorner(
+            to: path,
+            corner: CGPoint(x: rect.maxX, y: rect.maxY),
+            incomingDirection: CGVector(dx: 0, dy: -1),
+            outgoingDirection: CGVector(dx: -1, dy: 0),
+            radius: clampedRadii.maxXMaxY,
+            smoothing: Double(sBR)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + pBL, y: rect.maxY))
+        appendContinuousCorner(
+            to: path,
+            corner: CGPoint(x: rect.minX, y: rect.maxY),
+            incomingDirection: CGVector(dx: 1, dy: 0),
+            outgoingDirection: CGVector(dx: 0, dy: -1),
+            radius: clampedRadii.minXMaxY,
+            smoothing: Double(sBL)
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + pTL))
+        appendContinuousCorner(
+            to: path,
+            corner: CGPoint(x: rect.minX, y: rect.minY),
+            incomingDirection: CGVector(dx: 0, dy: 1),
+            outgoingDirection: CGVector(dx: 1, dy: 0),
+            radius: clampedRadii.minXMinY,
+            smoothing: Double(sTL)
+        )
+        path.closeSubpath()
+        return path
+    }
+
     // MARK: - 半径夹取
 
     /// 把圆角半径夹取到不会让路径自交的安全范围。

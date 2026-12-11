@@ -721,11 +721,13 @@ public final class LiveAnnotationCanvasView: NSView {
 
     // MARK: - 激光渐隐
 
+    #if DEBUG
     /// 当前激光轨迹采样点数（单测与诊断使用）。
     var laserSampleCountForTesting: Int { laserSamples.count }
 
     /// 渐隐驱动 Timer 是否在运行（单测据此验证静止后自动停止）。
     var isLaserFadeTimerActiveForTesting: Bool { laserTimer != nil }
+    #endif
 
     /// 显式推进激光衰减时钟。Timer 每秒调用 60 次；单测可一次推进较长时间。
     func advanceLaserFade(by delta: TimeInterval) {

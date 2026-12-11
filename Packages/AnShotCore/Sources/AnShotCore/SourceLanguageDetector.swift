@@ -661,31 +661,19 @@ public enum SourceLanguageDetector {
     }
 
     private static func isHan(_ s: Unicode.Scalar) -> Bool {
-        let v = s.value
-        return (0x4E00...0x9FFF).contains(v)
-            || (0x3400...0x4DBF).contains(v)
-            || (0xF900...0xFAFF).contains(v)
-            || (0x20000...0x2FA1F).contains(v)
+        UnicodeScriptClassifier.isHan(s)
     }
 
     private static func isChinesePunctuation(_ s: Unicode.Scalar) -> Bool {
-        let v = s.value
-        return (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v)
+        UnicodeScriptClassifier.isCJKPunctuationOrFullwidth(s)
     }
 
     private static func isKana(_ s: Unicode.Scalar) -> Bool {
-        let v = s.value
-        return (0x3040...0x309F).contains(v)
-            || (0x30A0...0x30FF).contains(v)
-            || (0x31F0...0x31FF).contains(v)
-            || (0xFF66...0xFF9F).contains(v)
+        UnicodeScriptClassifier.isKana(s)
     }
 
     private static func isHangul(_ s: Unicode.Scalar) -> Bool {
-        let v = s.value
-        return (0xAC00...0xD7AF).contains(v)
-            || (0x1100...0x11FF).contains(v)
-            || (0x3130...0x318F).contains(v)
+        UnicodeScriptClassifier.isHangul(s)
     }
 
     private static func isASCIILatin(_ s: Unicode.Scalar) -> Bool {
@@ -715,5 +703,51 @@ public enum SourceLanguageDetector {
 
     private static func isDevanagari(_ s: Unicode.Scalar) -> Bool {
         (0x0900...0x097F).contains(s.value)
+    }
+}
+
+/// 全仓统一的 Unicode 文字体系分类器（CJK 汉字、假名、韩文与全角标点单源定义）。
+public enum UnicodeScriptClassifier {
+
+    /// CJK 统一表意文字（含扩展 A / 兼容区 / 扩展 B–G）。
+    public static func isHan(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        return (0x4E00...0x9FFF).contains(v)
+            || (0x3400...0x4DBF).contains(v)
+            || (0xF900...0xFAFF).contains(v)
+            || (0x20000...0x2FA1F).contains(v)
+    }
+
+    /// 日文平假名 / 片假名（含扩展与半角片假名）。
+    public static func isKana(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        return (0x3040...0x309F).contains(v)
+            || (0x30A0...0x30FF).contains(v)
+            || (0x31F0...0x31FF).contains(v)
+            || (0xFF66...0xFF9F).contains(v)
+    }
+
+    /// 韩文字母与音节。
+    public static func isHangul(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        return (0xAC00...0xD7AF).contains(v)
+            || (0x1100...0x11FF).contains(v)
+            || (0x3130...0x318F).contains(v)
+    }
+
+    /// CJK 标点与全角符号区。
+    public static func isCJKPunctuationOrFullwidth(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        return (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v)
+    }
+
+    /// 是否属于 CJK 文字体系（汉字 / 假名 / 韩文，不含独立标点）。
+    public static func isCJKScript(_ s: Unicode.Scalar) -> Bool {
+        isHan(s) || isKana(s) || isHangul(s)
+    }
+
+    /// 是否属于 CJK 文字或全角标点（用于无空格拼接与宽字符字宽估算）。
+    public static func isCJKOrFullwidth(_ s: Unicode.Scalar) -> Bool {
+        isCJKScript(s) || isCJKPunctuationOrFullwidth(s)
     }
 }

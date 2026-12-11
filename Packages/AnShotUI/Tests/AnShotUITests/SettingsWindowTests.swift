@@ -44,7 +44,7 @@ struct SettingsWindowTests {
     func diagnosticLaunchAndMainMenu() {
         _ = NSApplication.shared
         #expect(AppDelegate.isDiagnosticLaunch(arguments: ["anShot", "-checkUpdates"]))
-        #expect(AppDelegate.isDiagnosticLaunch(arguments: ["anShot", "-diagnosePin"]))
+        #expect(AppDelegate.isDiagnosticLaunch(arguments: ["anShot", "-showSettings"]))
         #expect(!AppDelegate.isDiagnosticLaunch(arguments: ["anShot"]))
 
         let menu = SettingsMainMenu.make()
@@ -168,7 +168,7 @@ struct SettingsWindowTests {
         }
     }
 
-    @Test("状态栏下拉菜单精简瘦身：无冗长括弧且中低频工具与排障整齐收纳进更多工具")
+    @Test("状态栏快捷面板「更多」菜单精简瘦身：无冗长括弧且中低频工具与排障整齐收纳")
     func statusBarMenuSimplifiedStructure() throws {
         _ = NSApplication.shared
         let suiteName = "com.anshot.test.status-menu.\(UUID().uuidString)"
@@ -176,20 +176,21 @@ struct SettingsWindowTests {
         defer { store.removePersistentDomain(forName: suiteName) }
 
         let delegate = AppDelegate(settings: AppSettings(store: store))
-        let menu = delegate.buildStatusMenuForTesting()
+        let menu = delegate.makePopoverMoreMenuForTesting()
         let topTitles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
 
         #expect(!topTitles.isEmpty)
-        #expect(!topTitles.contains { $0.contains("晾衣架") || $0.contains("拼图 / PDF") }, "顶层菜单不得包含冗长括弧文案")
-        #expect(topTitles.contains("设置…"))
-        #expect(topTitles.contains("退出 anShot"))
+        #expect(!topTitles.contains { $0.contains("晾衣架") || $0.contains("拼图 / PDF") }, "菜单不得包含冗长括弧文案")
+        #expect(topTitles.contains("从窗口列表截图…"))
+        #expect(topTitles.contains("打开图片编辑…"))
+        #expect(topTitles.contains("检查更新…"))
+        #expect(topTitles.contains("重启 anShot"))
 
-        let moreItem = try #require(menu.items.first { $0.title == "更多工具" || $0.title == "More & Diagnostics" })
-        let moreSub = try #require(moreItem.submenu)
-        let moreTitles = moreSub.items.filter { !$0.isSeparatorItem }.map(\.title)
-        #expect(moreTitles.contains { $0.contains("图片工作室") })
-        #expect(moreTitles.contains { $0.contains("演示白板") })
-        #expect(moreTitles.contains("诊断与日志"))
+        let diagItem = try #require(menu.items.first { $0.title == "诊断与日志" })
+        let diagSub = try #require(diagItem.submenu)
+        let diagTitles = diagSub.items.filter { !$0.isSeparatorItem }.map(\.title)
+        #expect(diagTitles.contains { $0.contains("长截图日志") })
+        #expect(diagTitles.contains { $0.contains("崩溃日志") })
     }
 
     @Test("状态栏液态玻璃快捷面板：紧贴状态栏下沿 5pt 定位、防溢屏、第一屏全功能直达且关闭零残留")

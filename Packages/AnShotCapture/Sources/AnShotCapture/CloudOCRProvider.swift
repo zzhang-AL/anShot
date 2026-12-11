@@ -245,52 +245,17 @@ enum OCRImageEncoder {
 
     /// 编码为高质量 JPEG（默认 q=0.88，较 PNG 缩小 4–8× 显著降低云端上传带宽与 RTT；透明图自动白底合成防黑边）。
     static func jpegData(from image: CGImage, maxSide: CGFloat = maxSide, quality: CGFloat = 0.88) -> Data? {
-        guard let prepared = downsampled(image, maxSide: maxSide) else { return nil }
-        let opaqueImage: CGImage
-        let alpha = prepared.alphaInfo
-        if alpha == .none || alpha == .noneSkipLast || alpha == .noneSkipFirst {
-            opaqueImage = prepared
-        } else {
-            let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-            if let ctx = CGContext(
-                data: nil,
-                width: prepared.width,
-                height: prepared.height,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: srgb,
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-            ) {
-                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-                ctx.fill(CGRect(x: 0, y: 0, width: prepared.width, height: prepared.height))
-                ctx.draw(prepared, in: CGRect(x: 0, y: 0, width: prepared.width, height: prepared.height))
-                opaqueImage = ctx.makeImage() ?? prepared
-            } else {
-                opaqueImage = prepared
-            }
-        }
-
-        let buffer = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            buffer,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(destination, opaqueImage, options as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return buffer as Data
+        let prepared = ImageCodec.downsample(image, maxLongEdge: Double(maxSide)).image
+        return ImageCodec.encodeJPEG(prepared, quality: quality, flattenAlphaToWhite: true)
     }
 
     /// 优先编码为高清晰度 JPEG（失败时回退 PNG），返回数据与对应 MIME 类型。
     static func uploadPayload(from image: CGImage, maxSide: CGFloat = maxSide) -> (data: Data, mediaType: String)? {
-        if let jpeg = jpegData(from: image, maxSide: maxSide) {
+        let prepared = ImageCodec.downsample(image, maxLongEdge: Double(maxSide)).image
+        if let jpeg = ImageCodec.encodeJPEG(prepared, quality: 0.88, flattenAlphaToWhite: true) {
             return (jpeg, "image/jpeg")
         }
-        if let png = pngData(from: image, maxSide: maxSide) {
+        if let png = ImageCodec.encodePNG(prepared) {
             return (png, "image/png")
         }
         return nil
@@ -298,48 +263,8 @@ enum OCRImageEncoder {
 
     /// 编码为 PNG，超过上限时先等比降采样。
     static func pngData(from image: CGImage, maxSide: CGFloat = maxSide) -> Data? {
-        guard let prepared = downsampled(image, maxSide: maxSide) else { return nil }
-
-        let buffer = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            buffer,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-        CGImageDestinationAddImage(destination, prepared, nil)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return buffer as Data
-    }
-
-    /// 等比降采样；未超限时原样返回。
-    private static func downsampled(_ image: CGImage, maxSide: CGFloat) -> CGImage? {
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-        let longest = max(width, height)
-        guard longest > maxSide, longest > 0 else { return image }
-
-        let ratio = maxSide / longest
-        let targetWidth = max(1, Int((width * ratio).rounded()))
-        let targetHeight = max(1, Int((height * ratio).rounded()))
-
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: srgb,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        return context.makeImage()
+        let prepared = ImageCodec.downsample(image, maxLongEdge: Double(maxSide)).image
+        return ImageCodec.encodePNG(prepared)
     }
 }
 

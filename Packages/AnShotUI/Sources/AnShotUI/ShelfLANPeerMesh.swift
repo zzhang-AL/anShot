@@ -106,6 +106,7 @@ internal final class ShelfLANPeerMesh {
         links.values.compactMap { $0.connected ? $0.lastRTTMs : nil }.min()
     }
 
+    #if DEBUG
     var activeLinkSummariesForTesting: [PeerLinkSummary] {
         links.values.map {
             PeerLinkSummary(
@@ -116,6 +117,7 @@ internal final class ShelfLANPeerMesh {
             )
         }
     }
+    #endif
 
     func start(
         selfDeviceID: String,

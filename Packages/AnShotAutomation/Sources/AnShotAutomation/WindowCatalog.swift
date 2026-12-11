@@ -80,13 +80,8 @@ public struct WindowInfo: Codable, Sendable, Equatable {
         )
     }
 
-    /// 可序列化的矩形。不用 `CGRect` 直接编码的理由同 `DisplayInfo.Rect`。
-    public struct Rect: Codable, Sendable, Equatable {
-        public let x: Double
-        public let y: Double
-        public let width: Double
-        public let height: Double
-    }
+    /// 可序列化的矩形（统一复用 `AutomationRect`）。
+    public typealias Rect = AutomationRect
 }
 
 /// 窗口目录。

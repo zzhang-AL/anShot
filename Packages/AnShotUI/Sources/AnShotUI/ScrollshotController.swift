@@ -689,8 +689,6 @@ final class ScrollshotController {
         }
     }
 
-    var retainedPixelBytesForDiagnostics: Int { hudMetrics.retainedPixelBytes }
-
     /// 诊断：把本帧的结论写成一行，并在「可疑帧」时把画面也落盘。
     ///
     /// 可疑 = 没有被直接采纳，或者位移由 Vision 翻案。这些帧才是问题现场；

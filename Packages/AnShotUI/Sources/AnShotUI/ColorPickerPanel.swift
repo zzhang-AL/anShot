@@ -83,10 +83,12 @@ final class ColorPickerPanel: NSPanel {
         contentView = background
     }
 
+    #if DEBUG
     /// 供测试确认取色器真实挂载了激活态原生毛玻璃背板。
     var usesGlassSurfaceForTesting: Bool {
         (contentView as? AnShotGlassSurfaceView)?.hasRealBackdropBlurForTesting == true
     }
+    #endif
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }

@@ -174,12 +174,10 @@ enum ToolbarCustomizerSlotMath {
 
 extension ToolbarSceneKind {
 
-    /// 定制窗口分段胶囊上的完整名称。
+    /// 定制窗口顶栏的完整场景名称。
     var customizerDisplayName: String {
         switch self {
         case .screenshot: return "截图工具栏"
-        case .recording: return "录屏工具栏"
-        case .pin: return "贴图工具栏"
         }
     }
 
@@ -187,8 +185,6 @@ extension ToolbarSceneKind {
     var customizerShortName: String {
         switch self {
         case .screenshot: return "截图"
-        case .recording: return "录屏"
-        case .pin: return "贴图"
         }
     }
 }
@@ -742,9 +738,6 @@ final class ToolbarCustomizerWindowController: NSWindowController, NSWindowDeleg
     }
 
     private func wireContentCallbacks(_ content: ToolbarCustomizerContentView) {
-        content.onSceneChange = { [weak self] newScene in
-            self?.switchScene(newScene)
-        }
         content.onInsertSeparator = { [weak self] in
             guard let self else { return }
             if !self.insertSeparatorNearSelection() {
@@ -856,7 +849,6 @@ private final class ToolbarCustomizerContentView: NSView {
 
     // MARK: 回调
 
-    var onSceneChange: ((ToolbarSceneKind) -> Void)?
     var onInsertSeparator: (() -> Void)?
     var onResetDefaults: (() -> Void)?
     var onDone: (() -> Void)?
@@ -876,7 +868,14 @@ private final class ToolbarCustomizerContentView: NSView {
     // MARK: 子视图
 
     private let stage = ThemedSurfaceView(kind: .stage)
-    private let sceneControl = ToolbarCustomizerSceneControl(scenes: ToolbarSceneKind.allCases)
+    private let sceneTitleLabel: NSTextField = {
+        let label = NSTextField(labelWithString: ToolbarSceneKind.screenshot.customizerDisplayName)
+        label.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        return label
+    }()
     private let insertButton = SettingsPushButton(
         title: "插入分割线", emphasis: .secondary, target: nil, action: nil
     )
@@ -910,9 +909,6 @@ private final class ToolbarCustomizerContentView: NSView {
     private let inspector = ToolbarCustomizerInspectorView()
     private let inspectorCard = ToolbarCustomizerCardSurface(title: "所选工具的初始默认属性")
 
-    /// 上一次真正应用过的场景：用于识别「场景切换」并触发轻交叉淡化。
-    private var lastAppliedScene: ToolbarSceneKind?
-
     // MARK: 初始化
 
     override init(frame frameRect: NSRect) {
@@ -937,10 +933,7 @@ private final class ToolbarCustomizerContentView: NSView {
 
     /// 用一份新快照整体刷新界面。
     func apply(presentation: ToolbarCustomizerPresentation) {
-        let sceneChanged = lastAppliedScene != nil && lastAppliedScene != presentation.scene
-        lastAppliedScene = presentation.scene
-
-        sceneControl.selectedScene = presentation.scene
+        sceneTitleLabel.stringValue = presentation.scene.customizerDisplayName
         previewBar.profile = presentation.profile
 
         boardCard.titleLabel.stringValue = "已启用槽位 · \(presentation.entries.count)"
@@ -982,31 +975,10 @@ private final class ToolbarCustomizerContentView: NSView {
 
         updateScrollDocuments()
         needsLayout = true
-
-        if sceneChanged {
-            crossfadeSceneContent()
-        }
-    }
-
-    /// 三个场景切换：画板、隐藏池与实时预览一起从浅灰中浮现，避免整块内容硬跳。
-    private func crossfadeSceneContent() {
-        guard !ToolbarCustomizerMotion.reducesMotion, window != nil else { return }
-        let faders: [NSView] = [previewCard, boardCard, hiddenCard]
-        for view in faders {
-            view.alphaValue = 0.30
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.18
-            context.timingFunction = ToolbarCustomizerMotion.snappy
-            for view in faders {
-                view.animator().alphaValue = 1
-            }
-        }
     }
 
     /// 断开全部闭包与卡片引用（由控制器在收尾时调用）。
     func detach() {
-        onSceneChange = nil
         onInsertSeparator = nil
         onResetDefaults = nil
         onDone = nil
@@ -1084,7 +1056,7 @@ private final class ToolbarCustomizerContentView: NSView {
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let topBar = NSStackView(views: [
-            sceneControl, spacer, insertButton, resetButton, doneButton,
+            sceneTitleLabel, spacer, insertButton, resetButton, doneButton,
         ])
         topBar.orientation = .horizontal
         topBar.alignment = .centerY
@@ -1253,10 +1225,6 @@ private final class ToolbarCustomizerContentView: NSView {
     // MARK: 交互接线
 
     private func wireInteractions() {
-        sceneControl.onSelectionChanged = { [weak self] scene in
-            self?.onSceneChange?(scene)
-        }
-
         insertButton.target = self
         insertButton.action = #selector(insertSeparatorTapped)
         resetButton.target = self
@@ -2487,329 +2455,6 @@ private final class ToolbarCustomizerHiddenChipView: NSView, NSDraggingSource {
         label.draw(in: CGRect(x: 2, y: 27, width: bounds.width - 4, height: 12))
     }
 }
-
-// MARK: - 场景分段胶囊
-
-/// 极性反色分段胶囊：选中段用「深炭底 / 柔白字」或「柔白底 / 深炭字」，
-/// 与 Wave 2 设置窗的焦点语言完全一致。
-@MainActor
-private final class ToolbarCustomizerSceneControl: NSView {
-
-    var onSelectionChanged: ((ToolbarSceneKind) -> Void)?
-
-    var selectedScene: ToolbarSceneKind {
-        didSet {
-            guard oldValue != selectedScene else { return }
-            needsDisplay = true
-            labelOverlay.selectedIndex = selectedIndex
-            labelOverlay.needsDisplay = true
-            updateSelectionLayer(animated: true)
-        }
-    }
-
-    private let scenes: [ToolbarSceneKind]
-    private var hoveredIndex: Int? {
-        didSet {
-            guard oldValue != hoveredIndex else { return }
-            needsDisplay = true
-            labelOverlay.hoveredIndex = hoveredIndex
-        }
-    }
-
-    /// 极性反色选中胶囊：独立图层承载，切换场景时按弹簧曲线滑行。
-    private let selectionLayer = CALayer()
-    private let labelOverlay = ToolbarCustomizerSceneLabelOverlay()
-
-    private static let controlHeight: CGFloat = 28
-    private static let outerRadius: CGFloat = 9
-    private static let innerInset: CGFloat = 2
-
-    init(scenes: [ToolbarSceneKind]) {
-        self.scenes = scenes
-        self.selectedScene = scenes.first ?? .screenshot
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.masksToBounds = false
-
-        selectionLayer.cornerCurve = .continuous
-        selectionLayer.masksToBounds = false
-        selectionLayer.shadowColor = NSColor.black.cgColor
-        selectionLayer.shadowOpacity = 0.22
-        selectionLayer.shadowRadius = 3
-        selectionLayer.shadowOffset = CGSize(width: 0, height: -1)
-        selectionLayer.isHidden = true
-        layer?.insertSublayer(selectionLayer, at: 0)
-
-        // 文字单独放在透明覆盖层里，永远压在选中胶囊之上；
-        // 覆盖层 `hitTest` 返回 nil，点击与悬停仍由本控件接管。
-        labelOverlay.scenes = scenes
-        labelOverlay.selectedIndex = selectedIndex
-        labelOverlay.font = labelFont
-        addSubview(labelOverlay)
-
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: Self.controlHeight).isActive = true
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("不支持从 nib 构造")
-    }
-
-    private var labelFont: NSFont {
-        .systemFont(ofSize: 11.5, weight: .medium)
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let widths = scenes.map { scene in
-            (scene.customizerDisplayName as NSString)
-                .size(withAttributes: [.font: labelFont]).width
-        }
-        let perSegment = ceil(widths.max() ?? 56) + 28
-        return NSSize(
-            width: perSegment * CGFloat(max(1, scenes.count)) + 4,
-            height: Self.controlHeight
-        )
-    }
-
-    private var selectedIndex: Int {
-        scenes.firstIndex(of: selectedScene) ?? 0
-    }
-
-    private func segmentRects() -> [CGRect] {
-        guard !scenes.isEmpty else { return [] }
-        let inner = bounds.insetBy(dx: Self.innerInset, dy: Self.innerInset)
-        guard inner.width > 0, inner.height > 0 else { return [] }
-        let width = inner.width / CGFloat(scenes.count)
-        return scenes.indices.map { index in
-            CGRect(
-                x: inner.minX + CGFloat(index) * width,
-                y: inner.minY,
-                width: index == scenes.count - 1
-                    ? inner.maxX - (inner.minX + CGFloat(index) * width)
-                    : width,
-                height: inner.height
-            )
-        }
-    }
-
-    override func layout() {
-        super.layout()
-        labelOverlay.frame = bounds
-        labelOverlay.selectedIndex = selectedIndex
-        updateSelectionLayer(animated: false)
-    }
-
-    private func updateSelectionLayer(animated: Bool) {
-        let rects = segmentRects()
-        guard scenes.indices.contains(selectedIndex), rects.indices.contains(selectedIndex) else {
-            selectionLayer.isHidden = true
-            return
-        }
-        let target = rects[selectedIndex]
-        let wasHidden = selectionLayer.isHidden
-        selectionLayer.isHidden = false
-        selectionLayer.cornerRadius = Self.outerRadius - Self.innerInset
-        selectionLayer.backgroundColor = resolvedSelectionColor()
-
-        let targetBounds = CGRect(origin: .zero, size: target.size)
-        let targetPosition = CGPoint(x: target.midX, y: target.midY)
-        let canAnimate =
-            animated
-            && !ToolbarCustomizerMotion.reducesMotion
-            && !wasHidden
-            && selectionLayer.bounds.width > 1
-
-        if canAnimate {
-            if abs(selectionLayer.position.x - targetPosition.x) > 0.25 {
-                let slide = CASpringAnimation(keyPath: "position.x")
-                slide.fromValue = selectionLayer.position.x
-                slide.toValue = targetPosition.x
-                slide.stiffness = 430
-                slide.damping = 32
-                slide.mass = 0.8
-                slide.duration = slide.settlingDuration
-                slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                selectionLayer.add(slide, forKey: "scene-selection-slide")
-            }
-            if abs(selectionLayer.bounds.width - targetBounds.width) > 0.5 {
-                let resize = CASpringAnimation(keyPath: "bounds")
-                resize.fromValue = NSValue(rect: selectionLayer.bounds)
-                resize.toValue = NSValue(rect: targetBounds)
-                resize.stiffness = 430
-                resize.damping = 32
-                resize.mass = 0.8
-                resize.duration = resize.settlingDuration
-                selectionLayer.add(resize, forKey: "scene-selection-resize")
-            }
-        }
-
-        selectionLayer.bounds = targetBounds
-        selectionLayer.position = targetPosition
-    }
-
-    private func resolvedSelectionColor() -> CGColor {
-        let dark = AnShotTheme.isDark(for: effectiveAppearance)
-        // 原生 macOS 浮起分段胶囊：浅色晶白带微影、深色亮灰磨砂，告别刺眼黑白块。
-        if dark {
-            selectionLayer.borderWidth = 0.6
-            selectionLayer.borderColor = NSColor(white: 1, alpha: 0.16).cgColor
-            selectionLayer.shadowOpacity = 0.28
-            return NSColor(white: 1, alpha: 0.16).cgColor
-        } else {
-            selectionLayer.borderWidth = 0.5
-            selectionLayer.borderColor = NSColor.black.withAlphaComponent(0.06).cgColor
-            selectionLayer.shadowOpacity = 0.12
-            return NSColor(white: 1, alpha: 0.98).cgColor
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
-            owner: self
-        ))
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        hoveredIndex = segmentRects().firstIndex { $0.contains(point) }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hoveredIndex = nil
-    }
-
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        guard let index = segmentRects().firstIndex(where: { $0.contains(point) }),
-              scenes.indices.contains(index),
-              index != selectedIndex else {
-            return
-        }
-        selectedScene = scenes[index]
-        onSelectionChanged?(scenes[index])
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateSelectionLayer(animated: false)
-        labelOverlay.needsDisplay = true
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-
-        // 轨道底：与设置窗分段胶囊同源的凹槽 + 0.8pt 细边。
-        AnShotTheme.fillRoundedRect(
-            bounds,
-            radius: Self.outerRadius,
-            color: AnShotTheme.polarTrackBackground,
-            in: context
-        )
-        AnShotTheme.strokeRoundedRect(
-            bounds,
-            radius: Self.outerRadius,
-            color: AnShotTheme.cardBorder,
-            lineWidth: 0.8,
-            in: context
-        )
-    }
-}
-
-/// 场景分段胶囊的文字覆盖层：只负责绘制，不参与命中。
-@MainActor
-private final class ToolbarCustomizerSceneLabelOverlay: NSView {
-
-    var scenes: [ToolbarSceneKind] = [] {
-        didSet { needsDisplay = true }
-    }
-    var selectedIndex = 0 {
-        didSet { if oldValue != selectedIndex { needsDisplay = true } }
-    }
-    var hoveredIndex: Int? {
-        didSet { if oldValue != hoveredIndex { needsDisplay = true } }
-    }
-    var font: NSFont = .systemFont(ofSize: 11.5, weight: .medium) {
-        didSet { needsDisplay = true }
-    }
-
-    private static let innerInset: CGFloat = 2
-    private static let innerRadius: CGFloat = 7
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext, !scenes.isEmpty else { return }
-        for (index, scene) in scenes.enumerated() {
-            let rect = segmentRect(at: index)
-            guard rect.width > 0 else { continue }
-            let isSelected = index == selectedIndex
-
-            if !isSelected, hoveredIndex == index {
-                AnShotTheme.fillRoundedRect(
-                    rect,
-                    radius: Self.innerRadius,
-                    color: AnShotTheme.hoverSurface,
-                    in: context
-                )
-            }
-
-            let dark = AnShotTheme.isDark(for: effectiveAppearance)
-            let foreground: NSColor
-            if isSelected {
-                foreground = dark ? NSColor(white: 0.98, alpha: 1) : NSColor(white: 0.10, alpha: 1)
-            } else {
-                foreground = dark ? NSColor(white: 0.68, alpha: 1) : NSColor(white: 0.40, alpha: 1)
-            }
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: isSelected
-                    ? NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-                    : font,
-                .foregroundColor: foreground,
-            ]
-            let attributed = NSAttributedString(
-                string: scene.customizerDisplayName,
-                attributes: attributes
-            )
-            let size = attributed.size()
-            attributed.draw(at: CGPoint(
-                x: rect.midX - size.width / 2,
-                y: rect.midY - size.height / 2
-            ))
-        }
-    }
-
-    private func segmentRect(at index: Int) -> CGRect {
-        let inner = bounds.insetBy(dx: Self.innerInset, dy: Self.innerInset)
-        guard inner.width > 0, !scenes.isEmpty else { return .zero }
-        let width = inner.width / CGFloat(scenes.count)
-        return CGRect(
-            x: inner.minX + CGFloat(index) * width,
-            y: inner.minY,
-            width: index == scenes.count - 1
-                ? inner.maxX - (inner.minX + CGFloat(index) * width)
-                : width,
-            height: inner.height
-        )
-    }
-}
-
 
 // MARK: - 极性反色主按钮
 

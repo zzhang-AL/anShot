@@ -307,7 +307,6 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
     }
 
-    var isLoadingForDiagnostics: Bool { !statusOverlay.isHidden }
     var isMergeLineBreaksEnabled: Bool { mergeLineBreaksButton.isActiveState }
     var currentBarcodes: [BarcodeItem] { displayedBarcodes }
 
@@ -1114,10 +1113,12 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         headerDivider.isHidden = !available
     }
 
-    /// 当前是否展示「原位查看」入口（单测/诊断契约）。
+    #if DEBUG
+    /// 当前是否展示「原位查看」入口（单测契约）。
     var isInPlaceOverlayEntryVisibleForDiagnostics: Bool {
         !showInPlaceOverlayButton.isHidden
     }
+    #endif
 
     /// 当前 OCR 结果（切换到原位浮窗时由控制器取走，不重跑识别）。
     var currentOCRResultForTransfer: OCRResult? { lastOCRResult }
@@ -1980,6 +1981,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     // MARK: - 诊断支持
 
+    #if DEBUG
     var debugTranslateEnabledForDiagnostics: Bool { translateButton.isEnabled }
     var debugLanguagePopUpEnabledForDiagnostics: Bool { languagePopUp.isEnabled }
     var debugDisplayModeForDiagnostics: DisplayMode { displayMode }
@@ -2001,6 +2003,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         guard mode == .original || translationResult != nil else { return }
         displayMode = mode
     }
+    #endif
 
     private func refreshTranslationControls(hasLines: Bool) {
         let availability = translationAvailability

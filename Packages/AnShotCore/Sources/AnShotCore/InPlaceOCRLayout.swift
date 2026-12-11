@@ -565,77 +565,16 @@ public enum InPlaceOCRLayoutEngine {
 
     // MARK: - 阅读顺序
 
-    /// 计算文本块下标数组的阅读顺序：先上后下，同一行内先左后右。
-    ///
-    /// 采用与 `OCRResult.readingOrder` 一致的两阶段锚定行带聚类，
-    /// 避免多栏阶梯框上两两比较器违反严格弱序造成随机错序。
+    /// 计算文本块下标数组的阅读顺序：先上后下，同一行内先左后右（复用 `OCRResult.readingOrderIndices` 单源实现）。
     public static func readingOrderIndices(
         of blocks: [InPlaceTextOverlayBlock]
     ) -> [Int] {
-        guard blocks.count > 1 else { return Array(blocks.indices) }
-
-        let sortedByVerticalCenter = blocks.indices.sorted { lhs, rhs in
-            let left = blocks[lhs].pixelRect
-            let right = blocks[rhs].pixelRect
-            let leftMidY = left.origin.y + left.size.height * 0.5
-            let rightMidY = right.origin.y + right.size.height * 0.5
-            if leftMidY != rightMidY {
-                return leftMidY < rightMidY
-            }
-            if left.origin.x != right.origin.x {
-                return left.origin.x < right.origin.x
-            }
-            return lhs < rhs
-        }
-
-        struct RowBand {
-            let anchor: PixelRect
-            var indices: [Int]
-        }
-
-        var bands: [RowBand] = []
-        bands.reserveCapacity(sortedByVerticalCenter.count)
-
-        for index in sortedByVerticalCenter {
-            let rect = blocks[index].pixelRect
-            if let lastIndex = bands.indices.last,
-               overlapsVertically(bands[lastIndex].anchor, rect) {
-                bands[lastIndex].indices.append(index)
-            } else {
-                bands.append(RowBand(anchor: rect, indices: [index]))
-            }
-        }
-
-        var ordered: [Int] = []
-        ordered.reserveCapacity(blocks.count)
-        for band in bands {
-            if band.indices.count == 1 {
-                ordered.append(band.indices[0])
-            } else {
-                ordered.append(contentsOf: band.indices.sorted { lhs, rhs in
-                    let left = blocks[lhs].pixelRect
-                    let right = blocks[rhs].pixelRect
-                    if left.origin.x != right.origin.x {
-                        return left.origin.x < right.origin.x
-                    }
-                    if left.origin.y != right.origin.y {
-                        return left.origin.y < right.origin.y
-                    }
-                    return lhs < rhs
-                })
-            }
-        }
-        return ordered
+        OCRResult.readingOrderIndices(of: blocks, rect: \.pixelRect)
     }
 
     /// 两个包围盒在纵向是否属于同一行（重叠超过较矮者高度的一半）。
     private static func overlapsVertically(_ a: PixelRect, _ b: PixelRect) -> Bool {
-        let aTop = a.origin.y
-        let aBottom = a.origin.y + a.size.height
-        let bTop = b.origin.y
-        let bBottom = b.origin.y + b.size.height
-        let overlap = min(aBottom, bBottom) - max(aTop, bTop)
-        return overlap > min(a.size.height, b.size.height) * 0.5
+        OCRResult.overlapsVertically(a, b)
     }
 
     // MARK: - 端点解析
@@ -830,20 +769,10 @@ public enum InPlaceOCRLayoutEngine {
 
     private static func emWidth(of character: Character) -> Double {
         guard let scalar = character.unicodeScalars.first else { return 0.56 }
-        let value = scalar.value
-        if value == 0x20 || value == 0x09 {
+        if scalar.value == 0x20 || scalar.value == 0x09 {
             return 0.3
         }
-        // CJK 统一表意文字、扩展区、假名、韩文、全角标点。
-        if (0x3000 ... 0x30FF).contains(value)
-            || (0x3400 ... 0x4DBF).contains(value)
-            || (0x4E00 ... 0x9FFF).contains(value)
-            || (0xAC00 ... 0xD7AF).contains(value)
-            || (0xF900 ... 0xFAFF).contains(value)
-            || (0xFF00 ... 0xFFEF).contains(value) {
-            return 1.0
-        }
-        return 0.56
+        return UnicodeScriptClassifier.isCJKOrFullwidth(scalar) ? 1.0 : 0.56
     }
 
     // MARK: - 译文与矩形归一

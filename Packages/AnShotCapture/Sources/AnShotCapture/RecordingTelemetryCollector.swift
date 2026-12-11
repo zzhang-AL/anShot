@@ -256,11 +256,6 @@ public final class RecordingTelemetryCollector: Sendable {
         )
     }
 
-    /// 手动注入采样点（供单元测试验证时间轴对齐与坐标转换）。
-    public func injectCursorSampleForTesting(_ sample: RecordedCursorSample) {
-        stateLock.withLock { $0.cursorSamples.append(sample) }
-    }
-
     // MARK: - 内部采样逻辑
 
     private func stopMonitors() {

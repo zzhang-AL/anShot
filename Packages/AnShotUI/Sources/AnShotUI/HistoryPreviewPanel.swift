@@ -188,6 +188,7 @@ final class HistoryPreviewPanel: NSObject, NSWindowDelegate {
 
     // MARK: - 测试辅助
 
+    #if DEBUG
     /// 当前预览条目的标识（用于断言连续切条确实换了条目）。
     var currentEntryIDForTesting: UUID? { currentEntry?.id }
 
@@ -195,6 +196,7 @@ final class HistoryPreviewPanel: NSObject, NSWindowDelegate {
     func handleKeyEventForTesting(_ event: NSEvent) {
         window.keyDown(with: event)
     }
+    #endif
 
     // MARK: - 显示
 

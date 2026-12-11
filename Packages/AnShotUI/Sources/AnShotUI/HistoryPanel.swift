@@ -1170,12 +1170,14 @@ final class HistoryFilterSegmentedCapsule: NSControl {
         onChange?(index)
     }
 
+    #if DEBUG
     /// 测试辅助：走与点击完全一致的选择路径。
     func selectSegmentForTesting(_ index: Int) {
         guard titles.indices.contains(index), index != selectedIndex else { return }
         selectedIndex = index
         onChange?(index)
     }
+    #endif
 
     private func segmentIndex(at point: NSPoint) -> Int? {
         guard bounds.contains(point), !titles.isEmpty else { return nil }
@@ -1221,6 +1223,7 @@ final class HistoryFilterSegmentedCapsule: NSControl {
 
     // MARK: - 测试辅助
 
+    #if DEBUG
     /// 分段标题（测试辅助）。
     var titlesForTesting: [String] { titles }
 
@@ -1253,6 +1256,7 @@ final class HistoryFilterSegmentedCapsule: NSControl {
 
     /// 指定分段的滑块目标 frame（测试辅助）。
     func pillTargetFrameForTesting(at index: Int) -> CGRect { pillRect(at: index) }
+    #endif
 }
 
 // MARK: - 分段胶囊的文字层
@@ -1551,17 +1555,6 @@ final class HistoryPanel: NSObject, NSSearchFieldDelegate, NSWindowDelegate, NST
 
     var isVisible: Bool { window.isVisible }
 
-    // MARK: - 诊断
-
-    var debugRowCountForDiagnostics: Int { visibleEntryIndices.count }
-    var debugPresentCountForDiagnostics: Int {
-        entries.filter { presenceCache[$0.id] ?? $0.isFilePresent }.count
-    }
-    var debugMissingCountForDiagnostics: Int {
-        entries.filter { !(presenceCache[$0.id] ?? $0.isFilePresent) }.count
-    }
-    var debugSummaryForDiagnostics: String { countLabel.stringValue }
-
     // MARK: - 测试辅助
 
     /// 测试注入：缓存条目删除确认的替身；返回 `true` 表示用户点了「删除」。
@@ -1571,6 +1564,12 @@ final class HistoryPanel: NSObject, NSSearchFieldDelegate, NSWindowDelegate, NST
     /// 测试注入：清理失效记录的二次确认替身；返回 `true` 表示用户点了「清理」。
     /// 默认 `nil` 时走真实 `NSAlert`，生产路径不受影响。
     var confirmCleanupMissingOverride: ((Int) -> Bool)?
+
+    #if DEBUG
+    var debugRowCountForDiagnostics: Int { visibleEntryIndices.count }
+    var debugMissingCountForDiagnostics: Int {
+        entries.filter { !(presenceCache[$0.id] ?? $0.isFilePresent) }.count
+    }
 
     /// 走与窗口层 `Delete` 键完全一致的键盘删除路径。
     func triggerKeyboardDeleteForTesting() {
@@ -1662,6 +1661,7 @@ final class HistoryPanel: NSObject, NSSearchFieldDelegate, NSWindowDelegate, NST
         clipView.scroll(to: origin)
         scrollView.reflectScrolledClipView(clipView)
     }
+    #endif
 
     // MARK: - 显示
 

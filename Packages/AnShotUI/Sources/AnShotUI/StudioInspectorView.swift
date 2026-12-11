@@ -433,6 +433,7 @@ final class StudioInspectorView: NSView {
         }
     }
 
+    #if DEBUG
     /// 供回归测试校验无背景禁用柔影、GIF 隐藏帧率下拉与四页 Tab 状态。
     var uxStateMetricsForTesting: (isShadowEnabled: Bool, isFpsDropdownHidden: Bool, isCameraControlsHidden: Bool, tabCount: Int) {
         (
@@ -456,6 +457,7 @@ final class StudioInspectorView: NSView {
             trailingDelta: abs(formatInSelf.maxX - saveAsInSelf.maxX)
         )
     }
+    #endif
 
     // MARK: - 布局构建
 

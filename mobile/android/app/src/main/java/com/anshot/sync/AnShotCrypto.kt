@@ -56,10 +56,8 @@ object AnShotCrypto {
         GENERIC_CHANNEL
     }
 
-    /** 移动端向外分享配对二维码时的目标模式描述。 */
+    /** 移动端向外分享配对二维码时的目标模式描述（界面文案由 UI 按 [kind] 本地化渲染）。 */
     data class SharePairingBundle(
-        val title: String,
-        val subtitle: String,
         val smartUrl: String,
         val appPairingUrl: String,
         val primaryUrl: String,
@@ -228,8 +226,6 @@ object AnShotCrypto {
             if (smartCenter != null && appCenter != null) {
                 bundles.add(
                     SharePairingBundle(
-                        title = if (optionalLan.isNotEmpty()) "服务器中心（全网通用 · 含局域网）" else "服务器中心（全网通用）",
-                        subtitle = "5G 与 Wi-Fi 下扫码均可直接打开，所有设备以服务器为中心全天候同步",
                         smartUrl = smartCenter,
                         appPairingUrl = appCenter,
                         primaryUrl = pubUrl,
@@ -246,8 +242,6 @@ object AnShotCrypto {
                 if (smartLan != null && appLan != null && bundles.none { it.smartUrl == smartLan }) {
                     bundles.add(
                         SharePairingBundle(
-                            title = "仅当前局域网直连",
-                            subtitle = "仅限同一 Wi-Fi 下使用（外网不可达，建议优先使用上方服务器中心二维码）",
                             smartUrl = smartLan,
                             appPairingUrl = appLan,
                             primaryUrl = optionalLan,
@@ -276,8 +270,6 @@ object AnShotCrypto {
             if (smartTs != null && appTs != null) {
                 bundles.add(
                     SharePairingBundle(
-                        title = "Tailscale 跨网直连",
-                        subtitle = "已连入同一 Tailscale 网络的手机与电脑可直接扫码同步",
                         smartUrl = smartTs,
                         appPairingUrl = appTs,
                         primaryUrl = tsUrl,
@@ -309,8 +301,6 @@ object AnShotCrypto {
             if (smartLocal != null && appLocal != null && bundles.none { it.smartUrl == smartLocal }) {
                 bundles.add(
                     SharePairingBundle(
-                        title = if (tsFallback.isNotEmpty()) "局域网去中心化 + Tailscale" else "局域网去中心化直连（免服务器）",
-                        subtitle = "同一 Wi-Fi 或热点下，Android / iPhone / Mac 扫码即可对等互通，无单点依赖",
                         smartUrl = smartLocal,
                         appPairingUrl = appLocal,
                         primaryUrl = normLocalHost,
@@ -334,16 +324,6 @@ object AnShotCrypto {
             val scJson = buildShortcutConfigJson(scTarget, trimmedPass, scKey).orEmpty()
             if (smart != null && app != null && bundles.none { it.smartUrl == smart }) {
                 val primaryIsPrivate = isPrivateLanOrLoopback(normPrimary)
-                val title = when {
-                    effFallback.isNotEmpty() -> "经由已连局域网节点 + 备用通道"
-                    primaryIsPrivate -> "经由已连局域网节点"
-                    else -> "当前同步通道"
-                }
-                val subtitle = when {
-                    effFallback.isNotEmpty() -> "同 Wi-Fi 优先局域网对等直连，外出自动切换备用地址"
-                    primaryIsPrivate -> "通过当前已连上的局域网设备加入同一房间"
-                    else -> "扫码即可加入同一同步房间"
-                }
                 val kind = when {
                     effFallback.isNotEmpty() -> ShareBundleKind.CONNECTED_PEER_WITH_FALLBACK
                     primaryIsPrivate -> ShareBundleKind.CONNECTED_PEER_LAN
@@ -351,8 +331,6 @@ object AnShotCrypto {
                 }
                 bundles.add(
                     SharePairingBundle(
-                        title = title,
-                        subtitle = subtitle,
                         smartUrl = smart,
                         appPairingUrl = app,
                         primaryUrl = normPrimary,

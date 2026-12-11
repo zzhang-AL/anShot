@@ -45,8 +45,10 @@ final class ShelfPlacementVisualPicker: NSView {
         }
     }
 
+    #if DEBUG
     /// 供测试观测：当前展示的位置摘要文本。
     var summaryTextForTesting: String { summaryLabel.stringValue }
+    #endif
 
     var isEnabled: Bool = true {
         didSet {
@@ -166,12 +168,14 @@ final class ShelfPlacementVisualPicker: NSView {
         }
     }
 
+    #if DEBUG
     /// 测试辅助：模拟点击某位置预览卡片。
     func simulateSelectForTesting(_ placement: TopDockShelfPlacement) {
         guard isEnabled else { return }
         selectedPlacement = placement
         onSelect?(placement)
     }
+    #endif
 }
 
 /// 单个停靠位置迷你桌面示意卡片。
@@ -685,12 +689,14 @@ final class ShelfThemeVisualPicker: NSView {
         }
     }
 
+    #if DEBUG
     /// 测试辅助：模拟点击某主题预览卡片。
     func simulateSelectForTesting(_ theme: TopDockShelfTheme) {
         guard isEnabled else { return }
         selectedTheme = theme
         onSelect?(theme)
     }
+    #endif
 }
 
 /// 单个外观主题微缩实景卡片。

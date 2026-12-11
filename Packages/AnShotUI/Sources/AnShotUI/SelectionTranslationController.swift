@@ -318,10 +318,12 @@ final class SelectionTranslateBubblePanel: NSPanel {
         contentView = pillView
     }
 
+    #if DEBUG
     /// 供测试确认划词翻译浮标真实挂载了激活态原生毛玻璃。
     var usesGlassSurfaceForTesting: Bool {
         pillView.hasRealBackdropBlurForTesting
     }
+    #endif
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -392,10 +394,12 @@ final class SelectionTranslatePillView: NSView {
         }
     }
 
+    #if DEBUG
     /// 供测试校验本浮标是否真实挂载了激活态背景毛玻璃。
     var hasRealBackdropBlurForTesting: Bool {
         backdropBlurView.superview === self && backdropBlurView.state == .active
     }
+    #endif
 
     private let backdropBlurView = GlassBackdropEffectView(frame: .zero)
     private let foregroundCanvas = SelectionTranslateForegroundView(frame: .zero)

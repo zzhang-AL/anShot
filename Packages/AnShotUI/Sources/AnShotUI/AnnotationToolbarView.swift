@@ -470,6 +470,7 @@ final class AnnotationToolbarView: NSView {
     }
     private var lastBackdropGeometryKey: BackdropGeometryKey?
 
+    #if DEBUG
     /// 供测试确认截图工具栏确实挂载了激活态真实毛玻璃背板（隐藏时自动休眠以零合成开销）。
     var hasRealBackdropBlurForTesting: Bool {
         barBlurView.superview === self && barBlurView.state == .active && barBlurView.blendingMode == .withinWindow
@@ -477,6 +478,7 @@ final class AnnotationToolbarView: NSView {
 
     /// 供测试确认切工具/悬停后前景画布真实触发了重绘（防止 layer-backed `didSet` 吞掉重绘）。
     private(set) var foregroundDrawCountForTesting = 0
+    #endif
 
     override var needsDisplay: Bool {
         get { super.needsDisplay }
@@ -719,15 +721,17 @@ final class AnnotationToolbarView: NSView {
     /// 与绘制读同一份布局结果，因此这些坐标既是「画在哪」也是「点在哪」。
     func visibleItemCenters() -> [Kind: CGPoint] { layoutInput.visibleItemCenters() }
 
+    #if DEBUG
     /// 某个滑块条目的轨道横向范围（本视图坐标）；非滑块或不存在时为 nil。
     ///
-    /// 供诊断合成真实的拖动事件。返回的几何来自渲染用的同一个
+    /// 供测试合成真实的拖动事件。返回的几何来自渲染用的同一个
     /// `AnnotationToolbarLayout.sliderTrack`，所以它就是用户能拖的那一段。
     func sliderTrackForDiagnostics(_ kind: Kind) -> ClosedRange<CGFloat>? {
         guard isSlider(kind), let item = currentItem(kind) else { return nil }
         let track = AnnotationToolbarLayout.sliderTrack(in: item.rect)
         return track.minX ... track.maxX
     }
+    #endif
 
     // MARK: - 尺寸
 
@@ -740,7 +744,9 @@ final class AnnotationToolbarView: NSView {
     }
 
     private func drawToolbarForeground(in context: CGContext) {
+        #if DEBUG
         foregroundDrawCountForTesting += 1
+        #endif
         let renderer = AnnotationToolbarRenderer()
         renderer.tool = tool
         renderer.style = style

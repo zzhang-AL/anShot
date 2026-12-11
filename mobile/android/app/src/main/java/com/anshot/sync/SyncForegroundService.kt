@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -36,24 +35,6 @@ class SyncForegroundService : Service() {
         const val ACTION_CAPTURE_CLIPBOARD = "com.anshot.sync.ACTION_CAPTURE_CLIPBOARD"
 
         private const val STOP_CONFIRM_WINDOW_MS = 5_000L
-
-        fun startOrRestart(context: Context) = SyncRuntime.startOrRestart(context)
-        fun stop(context: Context) = SyncRuntime.stop(context)
-        fun pushText(
-            context: Context,
-            text: String,
-            isManual: Boolean = false,
-            onResult: ((SyncEngine.PushStatus) -> Unit)? = null
-        ) = SyncRuntime.pushText(context, text, isManual = isManual, onResult = onResult)
-
-        fun pushImage(
-            context: Context,
-            uri: Uri,
-            isManual: Boolean = false,
-            onResult: ((SyncEngine.PushStatus) -> Unit)? = null
-        ) = SyncRuntime.pushImage(context, uri, isManual = isManual, onResult = onResult)
-        fun deleteItem(context: Context, itemId: String) = SyncRuntime.deleteItem(context, itemId)
-        fun syncNow(context: Context) = SyncRuntime.syncNow(context)
 
         fun startNotificationKeeper(context: Context) {
             val intent = Intent(context, SyncForegroundService::class.java).setAction(ACTION_START_KEEPER)

@@ -43,19 +43,9 @@ public struct DisplayInfo: Codable, Sendable, Equatable {
     /// 否则只能猜。
     public let bounds: Rect
 
-    /// 可序列化的尺寸。不用 `CGSize` 直接编码的原因见 `Size` 的文档。
-    public struct Size: Codable, Sendable, Equatable {
-        public let width: Double
-        public let height: Double
-    }
-
-    /// 可序列化的矩形。
-    public struct Rect: Codable, Sendable, Equatable {
-        public let x: Double
-        public let y: Double
-        public let width: Double
-        public let height: Double
-    }
+    /// 可序列化的尺寸与矩形（统一复用 `AutomationSize` / `AutomationRect`）。
+    public typealias Size = AutomationSize
+    public typealias Rect = AutomationRect
 }
 
 /// 显示器目录。
@@ -106,10 +96,5 @@ public enum DisplayCatalog {
                 height: bounds.height
             )
         )
-    }
-
-    /// 判断某显示器 ID 当前是否存在。
-    public static func exists(_ displayID: CGDirectDisplayID) -> Bool {
-        DisplayGeometry.activeDisplays().contains(displayID)
     }
 }

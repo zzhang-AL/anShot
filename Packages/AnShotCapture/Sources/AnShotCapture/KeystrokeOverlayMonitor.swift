@@ -37,24 +37,8 @@ private let keystrokeLogger = AnShotLog.recording
 
 // MARK: - 公开模型
 
-/// 一次按键记录。
-public struct RecordedKeystroke: Equatable, Sendable {
-
-    /// 已经格式化好的键帽文本，例如 `⌘ ⇧ A`、`⌥ Space`、`⌫`。
-    public let displayText: String
-
-    /// 事件发生的系统单调运行时间（`ProcessInfo.processInfo.systemUptime`）。
-    public let uptime: TimeInterval
-
-    /// 是否包含 Command / Control / Option 等快捷键修饰键（Shift 单独不算）。
-    public let isShortcutCombo: Bool
-
-    public init(displayText: String, uptime: TimeInterval, isShortcutCombo: Bool = false) {
-        self.displayText = displayText
-        self.uptime = uptime
-        self.isShortcutCombo = isShortcutCombo
-    }
-}
+/// 一次按键记录（直接复用 `AnShotCore.RecordedKeystrokeEvent`，消除跨包重复模型与逐帧转换）。
+public typealias RecordedKeystroke = RecordedKeystrokeEvent
 
 /// 按键被隐私守卫拦下的原因。
 public enum KeystrokeSuppressionReason: Equatable, Sendable {

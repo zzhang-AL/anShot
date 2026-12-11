@@ -212,12 +212,14 @@ final class PinCardButton: NSButton {
         }
     }
 
+    #if DEBUG
     /// 供测试确认贴图角标按钮真实挂载了 `.withinWindow` 激活态毛玻璃。
     var hasRealBackdropBlurForTesting: Bool {
         backdropBlurView.superview === self
             && backdropBlurView.state == .active
             && backdropBlurView.blendingMode == .withinWindow
     }
+    #endif
 
     private let backdropBlurView = GlassBackdropEffectView(frame: .zero)
     private let foregroundCanvas = PinCardButtonForegroundView(frame: .zero)
@@ -889,8 +891,10 @@ final class PinWindow: NSWindow {
         }
     }
 
+    #if DEBUG
     /// 最近一次 HUD 文案（供单测校验）。
     var hudTextForTesting: String { hudView.currentText }
+    #endif
 
     /// 原地替换贴图位图（用于贴图原地补画完成后无损替换，不增加贴图计数且保持原屏幕位置）。
     func updateImage(_ newImage: CGImage, screenScale newScale: CGFloat? = nil) {

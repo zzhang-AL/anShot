@@ -60,9 +60,6 @@ final class ScrollshotLogWindowController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { panel.isVisible }
 
-    /// 诊断用：当前显示的纯文本（含标题行）。
-    var textForDiagnostics: String { textView.string }
-
     // MARK: - 显示
 
     func show() {

@@ -79,6 +79,7 @@ public final class RecordingControlBar {
     private static let barMinWidth: CGFloat = 286
     private static let barSize = CGSize(width: barMinWidth, height: barHeight)
 
+    #if DEBUG
     /// 供测试校验两步防误丢确认状态、层级与原生真毛玻璃外观。
     var isAwaitingCancelConfirmationForTesting: Bool { awaitingCancelConfirmation }
     var windowLevelForTesting: NSWindow.Level { panel.level }
@@ -88,6 +89,7 @@ public final class RecordingControlBar {
     }
     var barHeightForTesting: CGFloat { panel.frame.height }
     func triggerCancelForTesting() { handleCancel() }
+    #endif
 
     public init() {
         panel = NSPanel(
@@ -581,12 +583,6 @@ public final class RecordingControlBar {
     /// 提示文案是**上限可见性**的唯一载体（导出进度同理），
     /// 而它们是用户可见的行为，因此不能只靠日志证明。
     public var hintTextForDiagnostics: String { hintLabel.stringValue }
-
-    /// 诊断用：暂停按钮此刻是否可点。
-    public var pauseEnabledForDiagnostics: Bool { pauseButton.isEnabled }
-
-    /// 诊断用：停止按钮此刻是否可点。
-    public var stopEnabledForDiagnostics: Bool { stopButton.isEnabled }
 
     /// 诊断用：取消按钮此刻是否可点。
     public var cancelEnabledForDiagnostics: Bool { cancelButton.isEnabled }

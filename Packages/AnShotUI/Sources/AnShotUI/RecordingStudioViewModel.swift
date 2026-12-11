@@ -116,14 +116,18 @@ public final class RecordingStudioViewModel {
 
     // MARK: - 派生查询
 
+    #if DEBUG
     /// 用于诊断/性能测试验证缓存引擎是否被保留复用。
     var engineRebuildCountForTesting: Int = 0
+    #endif
 
     public var cameraEngine: RecordingCameraEngine {
         if let cachedEngine { return cachedEngine }
         let engine = RecordingCameraEngine(project: project)
         cachedEngine = engine
+        #if DEBUG
         engineRebuildCountForTesting += 1
+        #endif
         return engine
     }
 

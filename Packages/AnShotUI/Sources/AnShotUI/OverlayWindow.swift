@@ -110,6 +110,7 @@ final class OverlayView: NSView {
     /// 底图不在这层，所以拖拽/悬停重绘时不会重复光栅化整屏底图。
     private let canvasView: OverlayCanvasView
 
+    #if DEBUG
     /// 底图被 CPU 回退路径绘制的次数（离屏 `draw(_:)` / `cacheDisplay`）。
     ///
     /// 屏上交互期间的正常值为 0：底图由硬件层承担，交互层只重绘自己。
@@ -118,6 +119,7 @@ final class OverlayView: NSView {
 
     /// 交互画布完成绘制的次数。测试用来确认屏上重绘确实走了画布路径。
     private(set) var canvasRenderCountForTesting = 0
+    #endif
 
     /// 是否已经完成过一次整画布绘制。
     ///
@@ -134,11 +136,13 @@ final class OverlayView: NSView {
     /// 才能保证诊断截图与改造前逐像素一致。
     private var isRenderingCachedDisplay = false
 
-    /// 测试/诊断开关：把一次离屏绘制强制按「屏上重绘」语义处理。
+    #if DEBUG
+    /// 测试开关：把一次离屏绘制强制按「屏上重绘」语义处理。
     ///
     /// 单元测试拿不到真正的屏幕上下文，用它就能复现屏上路径并断言
     /// `backdropCPUFallbackDrawCountForTesting` 保持为 0。
     var simulatesOnscreenRedrawForTesting = false
+    #endif
 
     /// 硬件底图是否已挂载并持有内容。
     private var isHardwareBackdropActive: Bool {
@@ -146,15 +150,17 @@ final class OverlayView: NSView {
         return backdropView.hasHardwareContents
     }
 
-    /// 硬件底图状态（测试/诊断可观测别名）。
+    #if DEBUG
+    /// 硬件底图状态（测试可观测别名）。
     var isHardwareBackdropActiveForTesting: Bool { isHardwareBackdropActive }
 
-    /// 是否持有选区尺寸的像素合成缓存（测试/诊断可观测）。
+    /// 是否持有选区尺寸的像素合成缓存（测试可观测）。
     var hasComposedCacheForTesting: Bool { composedCache != nil }
 
     /// 硬件底图层与交互画布的宿主（测试直接检查图层内容与几何）。
     var backdropViewForTesting: OverlayBackdropView { backdropView }
     var canvasViewForTesting: OverlayCanvasView { canvasView }
+    #endif
 
     /// 标注编辑器的权威状态（由 `OverlayController` 注入，视图只读）。
     ///
@@ -290,16 +296,6 @@ final class OverlayView: NSView {
     /// `detectionTargetForDiagnostics` 分开，后者被 `#if DEBUG` 包住，
     /// 生产代码若直接引用会让 Release 构建失败（实测）。
     var detectionTargetForIntent: DetectionTarget? { currentDetectionTarget }
-
-    /// 供诊断读取识别会话。
-    var detectionSessionForDiagnostics: DetectionSession? { detectionSession }
-
-    /// 诊断用：临时停用自动识别。
-    ///
-    /// 测工具栏一类的用例必须关掉它——识别会随鼠标移动改变选区，
-    /// 而工具栏跟随选区移动，先前读到的按钮坐标随即失效，
-    /// 表现为「点击点位存在但没点中」的假失败。
-    var isDetectionPausedForDiagnostics = false
 
     /// 候选态按下时捕获的候选快照（选区 + 识别身份）。
     ///
@@ -847,111 +843,6 @@ final class OverlayView: NSView {
         )
     }
 
-    #if DEBUG
-    /// 诊断：某点会命中哪个手柄。
-    ///
-    /// 用于验证「可见即可点、不可见即点不到」——
-    /// 绘制与命中分家正是本次修订要修掉的缺陷。
-    func debugHandleName(at point: CGPoint) -> String? {
-        guard let selection = effectiveSelection else { return nil }
-        return handle(at: point, in: selection)?.rawValue
-    }
-
-    /// 诊断：强制标记悬停中的手柄，用于渲染审查高亮配色。
-    ///
-    /// 直接写状态而不合成 `mouseMoved`：事件路径
-    /// （`mouseMoved` → `updateCursor` → `hoveredHandle`）本次未改动，
-    /// 需要核对的只是「高亮色画出来会不会与边框同色」这一件事。
-    func debugSetHoveredHandle(_ handle: SelectionHandle?) {
-        hoveredHandle = handle
-    }
-
-    #if DEBUG
-    /// 诊断：注入一个受控的识别会话。
-    ///
-    /// 选取目标的结果取决于「鼠标下恰好有哪个窗口」，真实窗口列表随桌面变化，
-    /// 断言就不可复现。替换数据源之后，命中、悬停、单击、锁定身份
-    /// 仍是产品代码路径。
-    func debugSetDetectionSession(_ session: DetectionSession?) {
-        detectionSession = session
-    }
-
-    /// 诊断：当前正在选取的范围类型。
-    var recordingPickKindForDiagnostics: RecordingScopeKind? { recordingPick.kind }
-
-    /// 诊断：当前候选目标。
-    var recordingPickCandidateForDiagnostics: DetectionTarget? { recordingPick.candidate }
-
-    /// 诊断：是否处于录制准备阶段。
-    var isRecordSetupActiveForDiagnostics: Bool { isRecordSetupActive }
-
-    /// 诊断：截图工具栏是否被收起（准备阶段必须收起——它是子视图，
-    /// 自己就能接到点击）。
-    var isToolbarHiddenForDiagnostics: Bool { toolbar.isHidden }
-    #endif
-
-    /// 诊断：把给定目标当作一次自动识别命中，走真实的候选应用路径。
-    ///
-    /// 不直接写 `selectionRect`：那样会绕过身份记录与编辑器同步，
-    /// 于是「候选态上拖拽究竟是重框还是平移」就验证不到了——
-    /// 而那正是本次要验证的东西。
-    func debugApplyDetectionTarget(_ target: DetectionTarget) {
-        applyDetectionTarget(target)
-    }
-
-    /// 诊断：当前选区对应的识别身份（手动框出的选区应为 nil）。
-    var detectionTargetForDiagnostics: DetectionTarget? { currentDetectionTarget }
-
-    /// 诊断：视图层的选区（逻辑点）。
-    ///
-    /// 需要它是因为 `controller.selection` 是**控制器**的状态，
-    /// 两者可能因同步条件而短暂不一致——排查时必须能分开看。
-    var selectionRectForDiagnostics: CGRect? { selectionRect }
-
-    /// 诊断：待裁决的候选是否已捕获。
-    var hasPendingCandidateForDiagnostics: Bool { pendingCandidate != nil }
-
-    /// 诊断：交互状态名。
-    var interactionForDiagnostics: String {
-        switch interaction {
-        case .idle: return "idle"
-        case .pending: return "pending"
-        case .pendingRecreate: return "pendingRecreate"
-        case .creating: return "creating"
-        case .moving: return "moving"
-        case .movingAnnotation: return "movingAnnotation"
-        case .resizingAnnotation: return "resizingAnnotation"
-        case .resizing: return "resizing"
-        }
-    }
-
-    /// 诊断：此刻识别是否被允许生效。
-    ///
-    /// 读的是**守卫本身**而不是某个布尔量：三个条件共同决定它，
-    /// 分开读单项无法证明守卫真的挡住了识别。
-    var isDetectionAllowedForDiagnostics: Bool { isDetectionAllowed }
-    /// 诊断：工具栏某个条目的中心点（不存在时为 nil）。
-    func toolbarItemCenterForDiagnostics(_ kind: AnnotationToolbarLayout.Kind) -> CGPoint? {
-        toolbar.itemCenter(kind)
-    }
-
-    /// 诊断：文字输入控件的状态；不存在时为 "none"。
-    ///
-    /// 为什么必须连可编辑性一起断言：输入框「存在且已聚焦」并不代表能打字
-    /// ——换 cell 会丢掉 `NSTextField` 默认给出的可编辑性，而现象是
-    /// 「输入框一切正常、光标也在闪，就是一个字也打不进去」。
-    /// 只断言「输入框存在」的测试会安安稳稳地放过这个缺陷。
-    func textEditorStateForDiagnostics() -> String {
-        textEditorHost.diagnosticStateString
-    }
-
-    /// 诊断：工具栏当前所有可见条目的身份。
-    func toolbarVisibleItemKindsForDiagnostics() -> Set<AnnotationToolbarLayout.Kind> {
-        Set(toolbar.visibleItemCenters().keys)
-    }
-
-    #endif
-
     // MARK: - 标注工具栏
 
     /// 跟随选区的标注工具栏。
@@ -1479,9 +1370,11 @@ final class OverlayView: NSView {
     ///
     /// 不画底图——底图由硬件层合成，这一层每帧只处理遮罩/选框/标注/HUD。
     func renderCanvasContent(in context: CGContext, dirtyRect: NSRect) {
+        #if DEBUG
         canvasRenderCountForTesting += 1
+        #endif
         if backdrop == nil {
-            logger.error("OverlayView.canvas #\(self.canvasRenderCountForTesting, privacy: .public): backdrop is nil; display=\(self.displayID, privacy: .public) will show black")
+            logger.error("OverlayView.canvas: backdrop is nil; display=\(self.displayID, privacy: .public) will show black")
         }
 
         if isRenderingCachedDisplay {
@@ -1558,7 +1451,12 @@ final class OverlayView: NSView {
         // `simulatesOnscreenRedrawForTesting` 显式强制屏上语义，
         // 让单元测试能在位图上下文里复现「屏上重绘跳过底图」这条路径。
         let isBitmapDestination = context.data != nil || context.width > 0
-        let treatsAsScreen = (simulatesOnscreenRedrawForTesting
+        #if DEBUG
+        let simulatedOnscreen = simulatesOnscreenRedrawForTesting
+        #else
+        let simulatedOnscreen = false
+        #endif
+        let treatsAsScreen = (simulatedOnscreen
             || (graphicsContext.isDrawingToScreen && !isBitmapDestination))
             && !isRenderingCachedDisplay
             && isHardwareBackdropActive
@@ -2077,7 +1975,9 @@ final class OverlayView: NSView {
 
         // 这是纯 CPU 回退路径：屏上渲染时底图由硬件 `CALayer.contents` 承担，
         // 根本不会走到这里。计数供测试证明交互重绘不再重画底图。
+        #if DEBUG
         backdropCPUFallbackDrawCountForTesting += 1
+        #endif
 
         context.saveGState()
         // 本视图是左上原点，而 CGImage 的绘制以左下原点为准。
@@ -2918,7 +2818,6 @@ final class OverlayView: NSView {
         // 已确认选区：识别到此为止。否则新候选会把用户刚定下的框抢走，
         // 而且它会静默退回候选态，让下一次拖拽又变成重新框选。
         if isSelectionConfirmed { return false }
-        if isDetectionPausedForDiagnostics { return false }
         // 手势进行中（含按住未动）不再识别：拖到一半被识别结果接管，
         // 表现就是「拖着拖着自己跳了」。
         if isInteracting { return false }
@@ -3630,12 +3529,6 @@ final class OverlayView: NSView {
         }
     }
 
-    /// 供诊断读取取色器状态（不参与业务逻辑）。
-    var colorPickerForDiagnostics: ColorPickerView? { colorPicker.pickerView }
-
-    /// 供诊断读取取色器窗口（用于查窗口服务器的在屏列表）。
-    var colorPickerWindowForDiagnostics: NSWindow? { colorPicker.panelWindow }
-
     /// 收起取色器。会话结束必须调用。
     func dismissColorPanel() {
         colorPicker.dismiss()
@@ -3676,16 +3569,6 @@ final class OverlayView: NSView {
         toolbar.isHidden ? .zero : toolbar.frame
     }
 
-    /// 工具栏上各可点击项在本视图坐标系里的中心点。
-    ///
-    /// 供诊断按真实坐标合成点击。
-    /// 供诊断读取背景状态（不参与业务逻辑）。
-    var hasBackdropForDiagnostics: Bool { backdrop != nil }
-
-    var backdropForDiagnostics: CGImage? { backdrop }
-
-    var backdropScaleForDiagnostics: CGFloat { backdropScale }
-
     func toolbarItemCenters() -> [AnnotationToolbarView.Kind: CGPoint] {
         guard !toolbar.isHidden else { return [:] }
         var result: [AnnotationToolbarView.Kind: CGPoint] = [:]
@@ -3705,10 +3588,12 @@ final class OverlayView: NSView {
         return toolbar.containsInteractivePoint(local)
     }
 
+    #if DEBUG
     /// 供单元测试校验覆盖层在工具栏上方的光标判定不会被十字准星覆盖。
     func updateCursorForTesting(at point: CGPoint) {
         updateCursor(at: point)
     }
+    #endif
 
     /// 双击命中已有文字时进入重新编辑。命中返回 true。
     private func beginEditingExistingText(at point: CGPoint) -> Bool {

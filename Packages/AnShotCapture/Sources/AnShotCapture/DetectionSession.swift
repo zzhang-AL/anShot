@@ -453,26 +453,6 @@ public final class DetectionSession {
         controlLookupTask = nil
     }
 
-    /// 诊断：在某点直接尝试控件命中，绕过「窗口尺寸判断」。
-    ///
-    /// 正常流程里，命中元素若覆盖整个窗口会被视为非控件而退回窗口层；
-    /// 诊断需要看到那个原始结果，否则无法区分
-    /// 「AX 没命中控件」与「命中了但被判定为窗口本身」。
-    public func rawControlHitForDiagnostics(
-        atGlobalPoint point: CGPoint
-    ) -> (role: String?, frame: CGRect, windowTitle: String?)? {
-        guard let window = windows.first(where: { $0.frame.contains(point) }) else {
-            return nil
-        }
-        guard let hit = detector.control(
-            atGlobalPoint: point,
-            inApplication: window.processID
-        ) else {
-            return nil
-        }
-        return (hit.role, hit.frame, window.title)
-    }
-
     // MARK: - 各层
 
     /// 显示器整屏。

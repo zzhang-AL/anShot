@@ -357,11 +357,13 @@ public final class TransientHotKeySet {
         }
     }
 
+    #if DEBUG
     /// 手动派发一个瞬态键事件（供单元测试模拟按键触发）。
     public func dispatchForTesting(_ key: TransientScrollshotKey) {
         guard registeredKeys.contains(key) else { return }
         onTrigger(key)
     }
+    #endif
 
     fileprivate func handleIncomingID(_ id: UInt32) -> Bool {
         guard let key = TransientScrollshotKey(rawValue: id),

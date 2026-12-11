@@ -186,11 +186,13 @@ final class OverlayCanvasView: NSView {
     /// 宿主覆盖层视图（负责提供状态与绘制实现）。
     weak var host: OverlayView?
 
+    #if DEBUG
     /// 最近一次收到的失效区域。
     ///
     /// 只用于测试验证「悬停手柄等轻量状态变化只失效手柄附近的脏区」，
     /// 不参与任何业务逻辑。
     private(set) var lastInvalidationRectForTesting: CGRect?
+    #endif
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -210,14 +212,18 @@ final class OverlayCanvasView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func setNeedsDisplay(_ invalidRect: NSRect) {
+        #if DEBUG
         lastInvalidationRectForTesting = invalidRect
+        #endif
         super.setNeedsDisplay(invalidRect)
     }
 
+    #if DEBUG
     /// 清空失效区域记录（测试在触发动作前调用）。
     func resetInvalidationTrackingForTesting() {
         lastInvalidationRectForTesting = nil
     }
+    #endif
 
     override func draw(_ dirtyRect: NSRect) {
         guard let host, let graphicsContext = NSGraphicsContext.current else {
@@ -227,7 +233,12 @@ final class OverlayCanvasView: NSView {
         // 只有屏上绘制（或测试显式模拟屏上）才由本层承担；
         // `dataWithPDF` 一类的离屏路径由 `OverlayView` 自己合成完整画面，
         // 本层若再画一遍会把半透明遮罩叠深。
-        guard graphicsContext.isDrawingToScreen || host.simulatesOnscreenRedrawForTesting else {
+        #if DEBUG
+        let shouldDrawToCanvas = graphicsContext.isDrawingToScreen || host.simulatesOnscreenRedrawForTesting
+        #else
+        let shouldDrawToCanvas = graphicsContext.isDrawingToScreen
+        #endif
+        guard shouldDrawToCanvas else {
             return
         }
         host.renderCanvasContent(in: context, dirtyRect: dirtyRect)

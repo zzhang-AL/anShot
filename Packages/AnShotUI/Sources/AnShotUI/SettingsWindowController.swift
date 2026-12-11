@@ -301,6 +301,7 @@ final class SettingsWindowController: NSWindowController {
         }
     }
 
+    #if DEBUG
     /// 暴露跨分类搜索接口供测试验证过滤与页跳转。
     func applySearchForTesting(_ query: String) {
         contentController.applySearchQuery(query)
@@ -368,76 +369,21 @@ final class SettingsWindowController: NSWindowController {
         contentController.feedbackBubbleMessageForTesting
     }
 
-    func dismissFeedbackBubbleForTesting() {
-        contentController.dismissFeedbackBubbleImmediately()
-    }
-
     func triggerNotificationPreviewForTesting() {
         contentController.triggerNotificationPreviewForTesting()
     }
 
-    /// 把界面重新同步到当前设置。
-    ///
-    /// 诊断在用（在窗口已显示时强行改设置后需要回写界面）。
-    /// 产品路径下不需要：所有改动都从本窗口发起，改完自己会刷新。
-    func reloadContent() {
-        contentController.reloadFromSettings()
-    }
-
-    /// 保存分组的控件状态。仅供诊断断言，不参与产品逻辑。
-    struct SaveControlsState {
-        let askSelected: Bool
-        let folderSelected: Bool
-        let folderEnabled: Bool
-        let pathText: String
-        let primaryText: String
-    }
-
-    var saveControlsState: SaveControlsState {
-        contentController.saveControlsState
-    }
-
-    /// 启动分组的控件状态。仅供诊断断言，不参与产品逻辑。
-    struct LaunchAtLoginControlsState {
-        /// 开关当前显示的状态。
-        let isOn: Bool
-        /// 开关下方的提示文本（空串表示无提示）。
-        let noticeText: String
-    }
-
-    var launchAtLoginControlsState: LaunchAtLoginControlsState {
-        contentController.launchAtLoginControlsState
-    }
-
-    /// 固定截图分组的控件状态。仅供诊断断言，不参与产品逻辑。
-    struct PinControlsState {
-        /// 设置里记着的上限。
-        let limit: Int
-        /// 界面上显示的上限文案（如「20 张」）。
-        let limitText: String
-        /// 步进器当前的值。它必须与 `limit` 一致，否则界面与设置已经分叉。
-        let stepperValue: Int
-        /// 收起/展开热键的显示名（如「⌃2」）。
-        let toggleShortcut: String
-        /// 卡片下方的提示文本（空串表示无提示）。
-        let message: String
-    }
-
-    var pinControlsState: PinControlsState {
-        contentController.pinControlsState
-    }
-
-    /// 把界面重新同步到当前设置。仅供诊断使用。
+    /// 把界面重新同步到当前设置（测试用）。
     func reloadFromSettings() {
         contentController.reloadFromSettings()
     }
 
-    /// 当前显示的页。仅供诊断断言。
+    /// 当前显示的页（测试断言用）。
     var currentPageForDiagnostics: SettingsPage {
         contentController.currentPage
     }
 
-    /// 切到某一页。仅供诊断使用（比如截图该页的布局）。
+    /// 切到某一页（测试用）。
     func showPageForDiagnostics(_ page: SettingsPage) {
         contentController.showPageForDiagnostics(page)
     }
@@ -446,11 +392,7 @@ final class SettingsWindowController: NSWindowController {
     func resetAllIntentShortcutsForTesting() {
         contentController.resetAllIntentShortcutsForTesting()
     }
-
-    /// 当前显示的提示/错误文本。仅供诊断断言。
-    var currentMessage: String {
-        contentController.currentMessage
-    }
+    #endif
 
     // MARK: 显示
 
@@ -463,7 +405,7 @@ final class SettingsWindowController: NSWindowController {
         guard window != nil else { return }
         _ = contentController.view
         if let page {
-            contentController.showPageForDiagnostics(page)
+            contentController.selectPage(page)
         }
         show()
     }
@@ -1135,8 +1077,6 @@ private final class SettingsViewController: NSViewController {
         contentScrollView?.contentView.scroll(to: .zero)
         contentScrollView?.reflectScrolledClipView(contentScrollView.contentView)
 
-        resizeWindowToFitCurrentPage()
-
         // 崩溃报告数量是一份「当下」的事实，且要枚举多个系统目录。
         // 只在真的切到这一页时读取，避免每次打开设置都做一次与当前页无关的 I/O。
         if page == .about {
@@ -1150,19 +1090,6 @@ private final class SettingsViewController: NSViewController {
         } else if page == .translation {
             refreshTranslationControls()
         }
-    }
-
-    /// 按内容调整窗口高度。
-    ///
-    /// **现在什么都不做**：窗口高度是固定的（见 `SettingsTheme.windowHeight`）。
-    ///
-    /// 曾经按当前页自适应，思路是「内容少的页不留白」。实测下来代价更大：
-    /// 切页时窗口高度跳动、侧边栏跟着伸缩，比多点留白更分心。
-    /// 现在改成「取所有页面里最高的那页固定住」，两边都不牺牲——
-    /// 既不跳，也不会把任何一页挤扁。
-    private func resizeWindowToFitCurrentPage() {
-        // 保留调用点：将来若真要恢复自适应，只需在这里实现，
-        // 不必再回到 `showPage` 里找位置。
     }
 
     @objc private func searchFieldChanged(_ sender: NSSearchField) {
@@ -1469,10 +1396,12 @@ private final class SettingsViewController: NSViewController {
         applyDefaultIntentShortcuts()
     }
 
+    #if DEBUG
     /// 供测试触发「全部恢复默认」的完整流程（含确认门禁），不依赖真实按钮点击。
     func resetAllIntentShortcutsForTesting() {
         resetAllIntentShortcuts()
     }
+    #endif
 
     /// 「全部恢复默认」的二次确认。
     ///
@@ -1791,6 +1720,11 @@ private final class SettingsViewController: NSViewController {
         )
     }
 
+    func dismissFeedbackBubbleImmediately() {
+        feedbackBubble.dismissImmediately()
+    }
+
+    #if DEBUG
     func presentFeedbackForTesting(_ message: String, style: SettingsFeedbackBubbleView.Style) {
         presentFeedback(message, style: style)
     }
@@ -1803,13 +1737,10 @@ private final class SettingsViewController: NSViewController {
         feedbackBubble.displayedMessageForTesting
     }
 
-    func dismissFeedbackBubbleImmediately() {
-        feedbackBubble.dismissImmediately()
-    }
-
     func triggerNotificationPreviewForTesting() {
         previewNotificationToastClicked()
     }
+    #endif
 
     /// 卡片 1：「全局气泡轻提示」——总开关、展示位置、停留时长、悬停暂停、可交互例外与一键预览。
     private func makeGlobalToastCard() -> SettingsCardView {
@@ -5546,6 +5477,7 @@ private final class SettingsViewController: NSViewController {
         }
     }
 
+    #if DEBUG
     /// 供单元测试直接模拟用户点击「多端同步」开关与模式切换器，回归控件回弹缺陷。
     func simulateSyncToggleForTesting(enabled: Bool) {
         guard let row = syncEnabledRow else { return }
@@ -5590,6 +5522,7 @@ private final class SettingsViewController: NSViewController {
     func importSyncPairingStringForTesting(_ raw: String) -> Bool {
         applyImportedSyncPairing(raw)
     }
+    #endif
 
     @objc private func enlargeLANQRCodeClicked() {
         presentSyncQRCodeEnlargedSheet(forSelfHosted: false)
@@ -7504,39 +7437,17 @@ private final class SettingsViewController: NSViewController {
         setMessage(nil)
     }
 
-    var saveControlsState: SettingsWindowController.SaveControlsState {
-        SettingsWindowController.SaveControlsState(
-            askSelected: askOption.state == .on,
-            folderSelected: folderOption.state == .on,
-            folderEnabled: folderOption.isEnabled,
-            pathText: folderSurface.displayedPath,
-            primaryText: folderSurface.displayedPrimary
-        )
-    }
-
-    var launchAtLoginControlsState: SettingsWindowController.LaunchAtLoginControlsState {
-        SettingsWindowController.LaunchAtLoginControlsState(
-            isOn: launchAtLoginRow.isOn,
-            noticeText: launchAtLoginRow.noticeTextForDiagnostics
-        )
-    }
-
-    var pinControlsState: SettingsWindowController.PinControlsState {
-        SettingsWindowController.PinControlsState(
-            limit: settings.pinMaximumCount,
-            limitText: pinLimitValueLabel.stringValue,
-            stepperValue: pinLimitStepper.integerValue,
-            toggleShortcut: pinToggleRecorder.shortcut?.displayName ?? L("common.unbound", fallback: "未设置"),
-            message: pinMessageLabel.stringValue
-        )
-    }
-
-    var currentMessage: String { messageLabel.stringValue }
-
-    /// 切到某一页（含刷新）。仅供诊断使用。
-    func showPageForDiagnostics(_ page: SettingsPage) {
+    /// 切换到指定设置分页。
+    func selectPage(_ page: SettingsPage) {
         showPage(page)
     }
+
+    #if DEBUG
+    /// 切到某一页（含刷新，测试用）。
+    func showPageForDiagnostics(_ page: SettingsPage) {
+        selectPage(page)
+    }
+    #endif
 
     /// 取消进行中的快捷键录制并恢复热键。窗口失焦、关闭、切页或按 Esc 时调用。
     ///

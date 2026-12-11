@@ -835,10 +835,12 @@ class AnShotGlassSurfaceView: NSView {
     private var hoverArea: NSTrackingArea?
     private var isAdjustingBackdropOrder = false
 
+    #if DEBUG
     /// 供测试校验本容器是否真实挂载了激活态 `NSVisualEffectView`。
     var hasRealBackdropBlurForTesting: Bool {
         effectView.superview === self && effectView.state == .active
     }
+    #endif
 
     init(
         frame frameRect: NSRect = .zero,

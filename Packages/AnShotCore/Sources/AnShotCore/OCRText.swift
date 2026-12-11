@@ -167,64 +167,74 @@ public struct OCRResult: Equatable, Sendable {
     /// 是否包含任何可展示内容（文字或二维码/条码）。
     public var hasContent: Bool { !lines.isEmpty || !barcodes.isEmpty }
 
-    /// 按阅读顺序排序：先上后下（`midY` 小的在前），同一行内先左后右。
+    /// 通用两阶段锚定行带聚类阅读序：先上后下，同一行内先左后右，返回排序后的原下标。
     ///
-    /// Vision 返回的顺序不保证是阅读顺序；不排的话复制出来的文字会是乱的。
-    /// 同一行的判定用两阶段锚定行带聚类，避免两两比较器在多栏阶梯框上
-    /// 违反严格弱序传递性造成随机错序。
-    public static func readingOrder(_ lines: [OCRTextLine]) -> [OCRTextLine] {
-        guard lines.count > 1 else { return lines }
+    /// 供 `OCRResult.readingOrder` 与 `InPlaceOCRLayoutEngine.readingOrderIndices` 共用，
+    /// 避免多栏阶梯框上两两比较器违反严格弱序造成随机错序。
+    public static func readingOrderIndices<T>(
+        of items: [T],
+        rect: (T) -> PixelRect
+    ) -> [Int] {
+        guard items.count > 1 else { return Array(items.indices) }
 
-        // 第一阶段：按文本框纵向中心升序排列，次关键字为水平起点，确保比较关系严格弱序。
-        let sortedByVerticalCenter = lines.sorted { lhs, rhs in
-            let lhsMidY = lhs.boundingBox.origin.y + lhs.boundingBox.size.height * 0.5
-            let rhsMidY = rhs.boundingBox.origin.y + rhs.boundingBox.size.height * 0.5
+        let sortedByVerticalCenter = items.indices.sorted { lhs, rhs in
+            let left = rect(items[lhs])
+            let right = rect(items[rhs])
+            let lhsMidY = left.origin.y + left.size.height * 0.5
+            let rhsMidY = right.origin.y + right.size.height * 0.5
             if lhsMidY != rhsMidY {
                 return lhsMidY < rhsMidY
             }
-            if lhs.boundingBox.origin.x != rhs.boundingBox.origin.x {
-                return lhs.boundingBox.origin.x < rhs.boundingBox.origin.x
+            if left.origin.x != right.origin.x {
+                return left.origin.x < right.origin.x
             }
-            return lhs.boundingBox.origin.y < rhs.boundingBox.origin.y
+            if left.origin.y != right.origin.y {
+                return left.origin.y < right.origin.y
+            }
+            return lhs < rhs
         }
 
-        // 第二阶段：线性扫描聚类为锚定行带，避免后续成员拉偏锚点产生传递漂移。
-        struct RowBand {
-            let anchor: PixelRect
-            var items: [OCRTextLine]
-        }
-
-        var bands: [RowBand] = []
+        var bands: [(anchor: PixelRect, indices: [Int])] = []
         bands.reserveCapacity(sortedByVerticalCenter.count)
-        for line in sortedByVerticalCenter {
+        for index in sortedByVerticalCenter {
+            let box = rect(items[index])
             if let lastIndex = bands.indices.last,
-               overlapsVertically(bands[lastIndex].anchor, line.boundingBox) {
-                bands[lastIndex].items.append(line)
+               overlapsVertically(bands[lastIndex].anchor, box) {
+                bands[lastIndex].indices.append(index)
             } else {
-                bands.append(RowBand(anchor: line.boundingBox, items: [line]))
+                bands.append((anchor: box, indices: [index]))
             }
         }
 
-        // 行带间按顺序输出，行带内严格按水平起点升序排列。
-        var ordered: [OCRTextLine] = []
-        ordered.reserveCapacity(lines.count)
+        var ordered: [Int] = []
+        ordered.reserveCapacity(items.count)
         for band in bands {
-            if band.items.count == 1 {
-                ordered.append(band.items[0])
+            if band.indices.count == 1 {
+                ordered.append(band.indices[0])
             } else {
-                ordered.append(contentsOf: band.items.sorted { lhs, rhs in
-                    if lhs.boundingBox.origin.x != rhs.boundingBox.origin.x {
-                        return lhs.boundingBox.origin.x < rhs.boundingBox.origin.x
+                ordered.append(contentsOf: band.indices.sorted { lhs, rhs in
+                    let left = rect(items[lhs])
+                    let right = rect(items[rhs])
+                    if left.origin.x != right.origin.x {
+                        return left.origin.x < right.origin.x
                     }
-                    return lhs.boundingBox.origin.y < rhs.boundingBox.origin.y
+                    if left.origin.y != right.origin.y {
+                        return left.origin.y < right.origin.y
+                    }
+                    return lhs < rhs
                 })
             }
         }
         return ordered
     }
 
-    /// 两个包围盒在纵向是否属于同一行。
-    private static func overlapsVertically(_ a: PixelRect, _ b: PixelRect) -> Bool {
+    /// 按阅读顺序排序：先上后下（`midY` 小的在前），同一行内先左后右。
+    public static func readingOrder(_ lines: [OCRTextLine]) -> [OCRTextLine] {
+        readingOrderIndices(of: lines, rect: \.boundingBox).map { lines[$0] }
+    }
+
+    /// 两个包围盒在纵向是否属于同一行（重叠超过较矮者高度的一半）。
+    public static func overlapsVertically(_ a: PixelRect, _ b: PixelRect) -> Bool {
         let aTop = a.origin.y
         let aBottom = a.origin.y + a.size.height
         let bTop = b.origin.y
@@ -433,12 +443,8 @@ public enum OCRParagraphMerger {
     }
 
     private static func isCJK(_ character: Character?) -> Bool {
-        guard let scalar = character?.unicodeScalars.first?.value else { return false }
-        return (0x4E00 ... 0x9FFF).contains(scalar)
-            || (0x3400 ... 0x4DBF).contains(scalar)
-            || (0x3000 ... 0x30FF).contains(scalar)
-            || (0xAC00 ... 0xD7AF).contains(scalar)
-            || (0xFF00 ... 0xFFEF).contains(scalar)
+        guard let scalar = character?.unicodeScalars.first else { return false }
+        return UnicodeScriptClassifier.isCJKOrFullwidth(scalar)
     }
 }
 
@@ -744,11 +750,7 @@ public enum OCRParagraphGrouper {
         var total = 0
         for scalar in text.unicodeScalars where !scalar.properties.isWhitespace {
             total += 1
-            let v = scalar.value
-            if (0x4E00 ... 0x9FFF).contains(v)
-                || (0x3400 ... 0x4DBF).contains(v)
-                || (0x3040 ... 0x30FF).contains(v)
-                || (0xAC00 ... 0xD7AF).contains(v) {
+            if UnicodeScriptClassifier.isCJKScript(scalar) {
                 cjk += 1
             }
         }
@@ -765,17 +767,8 @@ public enum OCRParagraphGrouper {
     /// 估算一行文本的视觉句子单位（CJK 单字记 2 单位，拉丁/其他非空字符记 1 单位）。
     private static func visualSentenceUnits(_ text: String) -> Int {
         var units = 0
-        for scalar in text.unicodeScalars {
-            if scalar.properties.isWhitespace { continue }
-            let v = scalar.value
-            if (0x4E00 ... 0x9FFF).contains(v)
-                || (0x3400 ... 0x4DBF).contains(v)
-                || (0x3040 ... 0x30FF).contains(v)
-                || (0xAC00 ... 0xD7AF).contains(v) {
-                units += 2
-            } else {
-                units += 1
-            }
+        for scalar in text.unicodeScalars where !scalar.properties.isWhitespace {
+            units += UnicodeScriptClassifier.isCJKScript(scalar) ? 2 : 1
         }
         return units
     }

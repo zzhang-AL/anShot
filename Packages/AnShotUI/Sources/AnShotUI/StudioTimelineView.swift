@@ -271,6 +271,7 @@ final class StudioTimelineView: NSView {
         ])
     }
 
+    #if DEBUG
     /// 供布局回归测试验证最小窗宽下时间轴工具栏左右两侧按钮零重叠。
     var toolbarHorizontalGapForTesting: CGFloat {
         layoutSubtreeIfNeeded()
@@ -279,6 +280,7 @@ final class StudioTimelineView: NSView {
               left !== right else { return 0 }
         return right.frame.minX - left.frame.maxX
     }
+    #endif
 
     private static func formatTime(_ seconds: TimeInterval) -> String {
         let clamped = max(0, seconds.isFinite ? seconds : 0)

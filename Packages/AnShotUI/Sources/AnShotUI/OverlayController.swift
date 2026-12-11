@@ -500,57 +500,6 @@ public final class OverlayController {
         windows.first
     }
 
-    #if DEBUG
-    /// 诊断专用：把某块显示器的底图换成指定图像。
-    ///
-    /// 存在的理由：装饰控件的可见性取决于底图明暗，
-    /// 而桌面内容不可控。只有换成纯色底才能系统性地比对
-    /// 「白 hairline + 深色阴影」和「白色手柄」在浅底与深底上的表现。
-    func setBackdropForDiagnostics(_ image: CGImage?, displayID: CGDirectDisplayID) {
-        guard let window = windows.first(where: { $0.displayID == displayID }) else { return }
-        window.overlayView.backdrop = image
-        // 底图变化会影响工具栏的可见性（无底图时不显示），必须重算。
-        window.overlayView.refreshToolbar()
-    }
-
-    /// 诊断：某点会命中哪个手柄。
-    func debugHandleName(at point: CGPoint) -> String? {
-        windows.first?.overlayView.debugHandleName(at: point)
-    }
-
-    /// 诊断：标记悬停中的手柄，用于渲染审查高亮配色。
-    func debugSetHoveredHandle(_ handle: SelectionHandle?) {
-        windows.first?.overlayView.debugSetHoveredHandle(handle)
-    }
-
-    /// 诊断：注入一次识别命中（走真实的候选应用路径）。
-    func debugApplyDetectionTarget(_ target: DetectionTarget) {
-        guard let window = windows.first else { return }
-        selectionDisplayID = window.displayID
-        window.overlayView.debugApplyDetectionTarget(target)
-    }
-
-    /// 诊断：选区是否已确认（false 表示它仍是自动识别给出的候选）。
-    var debugIsSelectionConfirmed: Bool {
-        editorState?.isSelectionConfirmed ?? true
-    }
-
-    /// 诊断：当前选区对应的识别身份。
-    var debugDetectionTarget: DetectionTarget? {
-        windows.first?.overlayView.detectionTargetForDiagnostics
-    }
-
-    /// 诊断：暂停 / 恢复全部窗口的真实识别。
-    ///
-    /// 受控渲染必须挡住它：识别结果取决于鼠标下恰好有什么窗口，
-    /// 不挡就同一张预览图每次都不一样。
-    func debugSetDetectionPaused(_ paused: Bool) {
-        for window in windows {
-            window.overlayView.isDetectionPausedForDiagnostics = paused
-        }
-    }
-    #endif
-
     /// 手势过程中的选区变化。
     ///
     /// - Parameter pixelsPerPoint: 「逻辑点 → 底图像素」的比例，**必须由发起手势的
@@ -1393,35 +1342,37 @@ public final class OverlayController {
     /// 由呈现策略决定谁是本次结果的第一落点。
     private var inPlaceOCRWindowStorage: InPlaceOCROverlayWindow?
 
-    /// 供测试与诊断读取的独立 OCR 浮窗实例。
+    #if DEBUG
+    /// 供测试读取的独立 OCR 浮窗实例。
     ///
     /// 保持非可选签名以兼容既有测试契约：面板不存在时按需创建；
     /// 「当前是否存在」用 `isOCRPanelCreatedForTesting` 判断。
     var ocrPanelForTesting: OCRResultPanel { ensureOCRPanel() }
 
-    /// 测试/诊断用：是否已经创建过 OCR 浮窗（验证初始化期零窗口）。
+    /// 测试用：是否已经创建过 OCR 浮窗（验证初始化期零窗口）。
     var isOCRPanelCreatedForTesting: Bool { ocrPanelStorage != nil }
 
-    /// 测试/诊断用：当前是否持有原位覆盖浮窗。
+    /// 测试用：当前是否持有原位覆盖浮窗。
     ///
     /// 使用可选而非「按需创建」，这样单测能区分「静默复制没有建窗」与
     /// 「窗口存在但不可见」两种状态。
     var inPlaceOCRWindowForTesting: InPlaceOCROverlayWindow? { inPlaceOCRWindowStorage }
 
-    /// 测试/诊断用：是否已经创建过原位覆盖浮窗。
+    /// 测试用：是否已经创建过原位覆盖浮窗。
     var isInPlaceOCRWindowCreatedForTesting: Bool { inPlaceOCRWindowStorage != nil }
 
-    /// 测试/诊断用：长截图浮层是否已经创建。
+    /// 测试用：长截图浮层是否已经创建。
     var isScrollshotBarCreatedForTesting: Bool { scrollshotBarStorage != nil }
 
-    /// 测试/诊断用：长截图选区框是否已经创建。
+    /// 测试用：长截图选区框是否已经创建。
     var isScrollshotRegionFrameCreatedForTesting: Bool { scrollshotRegionFrameStorage != nil }
 
-    /// 测试/诊断用：录制准备面板是否已经创建。
+    /// 测试用：录制准备面板是否已经创建。
     var isSetupPanelCreatedForTesting: Bool { setupPanelStorage != nil }
 
-    /// 测试/诊断用：录制预览框是否已经创建。
+    /// 测试用：录制预览框是否已经创建。
     var isSetupPreviewFrameCreatedForTesting: Bool { setupPreviewFrameStorage != nil }
+    #endif
 
     /// 创建（或复用）独立 OCR 浮窗，并在创建时绑定唯一的关闭回调。
     private func ensureOCRPanel() -> OCRResultPanel {
@@ -1852,6 +1803,7 @@ public final class OverlayController {
 
     // MARK: - 测试接缝
 
+    #if DEBUG
     /// 测试入口：跳过真实识别，把一份结果交给与生产完全相同的收尾策略。
     ///
     /// 生产的识别任务成功分支同样调用 `finishOCRSuccess`，因此这里覆盖到的
@@ -1874,6 +1826,7 @@ public final class OverlayController {
             forceSystemOCR: false
         )
     }
+    #endif
 
     /// 失败卡的标题：按失败类型给出比「识别失败」更具体的一句话。
     private static func ocrFailureTitle(for error: Error) -> String {
@@ -3692,9 +3645,6 @@ public final class OverlayController {
     private static func defaultSelectionDisplayID(in targets: [ScreenTarget]) -> CGDirectDisplayID? {
         defaultSelectionTarget(in: targets)?.displayID
     }
-
-    /// 会话是否仍在展示（诊断用）。
-    var isPresentingForDiagnostics: Bool { !windows.isEmpty }
 
     /// 鼠标所在显示器的整屏像素矩形；取不到时返回 `nil`（即无默认选区）。
     private static func defaultSelectionPixelRect(in targets: [ScreenTarget]) -> PixelRect? {

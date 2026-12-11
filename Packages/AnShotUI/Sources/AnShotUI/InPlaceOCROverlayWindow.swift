@@ -372,7 +372,9 @@ final class InPlaceOCRCanvasView: NSView {
 
     // MARK: 只读状态
 
+    #if DEBUG
     var blocksForTesting: [InPlaceTextOverlayBlock] { blocks }
+    #endif
 
     var hasSelection: Bool {
         selectionStart != nil && selectionEnd != nil && !selectedText.isEmpty
@@ -2678,6 +2680,7 @@ final class InPlaceOCROverlayWindow: NSObject, NSWindowDelegate {
 
     // MARK: - 诊断与单测契约
 
+    #if DEBUG
     var windowForDiagnostics: NSWindow { panel }
 
     var debugModeForTesting: Mode { mode }
@@ -2690,10 +2693,6 @@ final class InPlaceOCROverlayWindow: NSObject, NSWindowDelegate {
     var debugIsAlwaysOnTopForTesting: Bool { isAlwaysOnTop }
     var debugModeSegmentIndexForTesting: Int { modeControl.selectedIndexForTesting }
     var debugCopyFeedbackActiveForTesting: Bool { copyButton.isShowingSuccessForTesting }
-    var debugTranslationSegmentEnabledForTesting: Bool {
-        modeControl.isSegmentEnabledForTesting(at: 1)
-    }
-    var debugZoomFactorForTesting: CGFloat { canvas.zoomFactor }
 
     func setSelectionForTesting(fromPixels start: PixelPoint, toPixels end: PixelPoint) {
         canvas.setSelection(startPixel: start, endPixel: end)
@@ -2708,4 +2707,5 @@ final class InPlaceOCROverlayWindow: NSObject, NSWindowDelegate {
         compareButton.setLatchedForTesting(comparing)
         refreshToolbar()
     }
+    #endif
 }

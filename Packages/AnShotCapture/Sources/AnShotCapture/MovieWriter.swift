@@ -881,6 +881,7 @@ final class MovieWriter: RecordingSampleSink {
         return trimmed
     }
 
+    #if DEBUG
     /// 测试专用状态快照，用于验证起始静音填充与暂停恢复时间轴对齐。
     var timelineSnapshotForTesting: (
         isStarted: Bool,
@@ -903,6 +904,7 @@ final class MovieWriter: RecordingSampleSink {
             writer.movieFragmentInterval
         )
     }
+    #endif
 
     /// 用新的呈现时间戳复制一份样本缓冲。
     ///

@@ -156,6 +156,18 @@ struct ShelfSyncAndPolishTests {
         let urlValues = actions.compactMap { ($0["WFWorkflowActionParameters"] as? [String: Any])?["WFURL"] as? String }
         #expect(urlValues.contains(where: { $0.contains("/api/v1/shortcuts/sync") }))
         #expect(urlValues.contains(where: { $0.contains("force=push") }))
+
+        // 验证通用导入版模板（单源 Swift 生成器）同样合法并携带 1 步导入问题与词典解析动作
+        let templatePlist = try IOSShortcutGenerator.buildUnsignedTemplateWorkflowData(kind: .sync)
+        let templateParsed = try PropertyListSerialization.propertyList(from: templatePlist, format: nil) as? [String: Any]
+        let templateActions = try #require(templateParsed?["WFWorkflowActions"] as? [[String: Any]])
+        let templateQuestions = try #require(templateParsed?["WFWorkflowImportQuestions"] as? [[String: Any]])
+        #expect(templateQuestions.count == 1)
+        let templateActionIDs = templateActions.compactMap { $0["WFWorkflowActionIdentifier"] as? String }
+        #expect(templateActionIDs.contains("is.workflow.actions.detect.dictionary"))
+        #expect(templateActionIDs.contains("is.workflow.actions.getvalueforkey"))
+        #expect(templateActionIDs.contains("is.workflow.actions.downloadurl"))
+        #expect(templateActionIDs.contains("is.workflow.actions.setclipboard"))
     }
 
     // MARK: 2. 暂存坞本轮交互修复验证（一键新建分组、设置页搜索与状态栏快照）

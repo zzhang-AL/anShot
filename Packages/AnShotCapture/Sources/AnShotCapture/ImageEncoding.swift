@@ -8,9 +8,9 @@
 //  完整像素缓冲再交给编码器——那是「用两份内存做一件事」。
 //
 
+import AnShotCore
 import CoreGraphics
 import Foundation
-import ImageIO
 import UniformTypeIdentifiers
 
 /// 支持的图像输出格式。
@@ -40,47 +40,22 @@ public enum ImageFormat: Sendable, Equatable {
         }
     }
 
-    /// 构造带 Retina 物理分辨率元数据的编码选项。
+    /// 构造带 Retina 物理分辨率元数据的编码选项（统一复用 `AnShotCore.ImageCodec`）。
     func properties(backingScale: CGFloat) -> CFDictionary {
-        let scale = max(1.0, backingScale)
-        let dpi = 72.0 * scale
-        let ppm = Int((dpi / 0.0254).rounded())
-        let tiffResolution: [CFString: Any] = [
-            kCGImagePropertyTIFFXResolution: dpi,
-            kCGImagePropertyTIFFYResolution: dpi,
-            kCGImagePropertyTIFFResolutionUnit: 2,
-        ]
         switch self {
         case .png, .webpLossless:
-            return [
-                kCGImagePropertyDPIWidth: dpi,
-                kCGImagePropertyDPIHeight: dpi,
-                kCGImagePropertyTIFFDictionary: tiffResolution,
-                kCGImagePropertyPNGDictionary: [
-                    kCGImagePropertyPNGXPixelsPerMeter: ppm,
-                    kCGImagePropertyPNGYPixelsPerMeter: ppm,
-                ],
-            ] as CFDictionary
+            return ImageCodec.resolutionProperties(backingScale: backingScale, includePNG: true)
         case .jpeg(let quality):
-            let roundedDPI = Int(dpi.rounded())
-            return [
-                kCGImageDestinationLossyCompressionQuality: quality,
-                kCGImagePropertyDPIWidth: dpi,
-                kCGImagePropertyDPIHeight: dpi,
-                kCGImagePropertyTIFFDictionary: tiffResolution,
-                kCGImagePropertyJFIFDictionary: [
-                    kCGImagePropertyJFIFXDensity: roundedDPI,
-                    kCGImagePropertyJFIFYDensity: roundedDPI,
-                    kCGImagePropertyJFIFDensityUnit: 1,
-                ],
-            ] as CFDictionary
+            return ImageCodec.resolutionProperties(
+                backingScale: backingScale,
+                includeJFIF: true,
+                lossyQuality: quality
+            )
         case .heic(let quality):
-            return [
-                kCGImageDestinationLossyCompressionQuality: quality,
-                kCGImagePropertyDPIWidth: dpi,
-                kCGImagePropertyDPIHeight: dpi,
-                kCGImagePropertyTIFFDictionary: tiffResolution,
-            ] as CFDictionary
+            return ImageCodec.resolutionProperties(
+                backingScale: backingScale,
+                lossyQuality: quality
+            )
         }
     }
 }
@@ -124,23 +99,14 @@ public enum ImageEncoding {
             // 超出 WebP 16384px 规格上限时安全降级 PNG（契约 `ux-polish/model.md` §1.2）。
             return try data(from: image, format: .png, backingScale: backingScale)
         }
-        let buffer = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            buffer,
-            format.utType.identifier as CFString,
-            1,
-            nil
+        guard let encoded = ImageCodec.encodeData(
+            image,
+            utType: format.utType,
+            properties: format.properties(backingScale: backingScale)
         ) else {
-            throw ImageEncodingError.cannotCreateDestination(format)
-        }
-
-        CGImageDestinationAddImage(destination, image, format.properties(backingScale: backingScale))
-
-        guard CGImageDestinationFinalize(destination) else {
             throw ImageEncodingError.finalizeFailed
         }
-
-        return buffer as Data
+        return encoded
     }
 
     /// 把 `CGImage` 写入文件，并返回实际落盘的格式（WebP 超限时会自动降级为 `.png`）。
@@ -159,18 +125,12 @@ public enum ImageEncoding {
             try encoded.write(to: url, options: .atomic)
             return
         }
-        guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL,
-            format.utType.identifier as CFString,
-            1,
-            nil
+        guard ImageCodec.write(
+            image,
+            to: url,
+            utType: format.utType,
+            properties: format.properties(backingScale: backingScale)
         ) else {
-            throw ImageEncodingError.cannotCreateDestination(format)
-        }
-
-        CGImageDestinationAddImage(destination, image, format.properties(backingScale: backingScale))
-
-        guard CGImageDestinationFinalize(destination) else {
             throw ImageEncodingError.finalizeFailed
         }
     }
