@@ -405,19 +405,8 @@ public enum CaptureService {
 
         let encoded = try encodeImage(outputImage, parameters: parameters)
 
-        let stableImage: CGImage
-        if parameters.spaceID != nil {
-            guard let source = CGImageSourceCreateWithData(encoded.data as CFData, nil),
-                  let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                throw AutomationError.outputFailed("无法读取已编码的桌面截图。")
-            }
-            stableImage = decoded
-        } else {
-            stableImage = outputImage
-        }
-
         return CaptureOutcome(
-            image: stableImage,
+            image: outputImage,
             imageData: encoded.data,
             imageFormat: encoded.format,
             jpegQuality: encoded.jpegQuality,
@@ -671,6 +660,87 @@ public enum CaptureService {
             throw AutomationError.outputFailed(
                 "\(fallback.path)：该路径已被占用（UUID 后缀仍冲突，属异常情况）。"
             )
+        case .failed(let message):
+            throw AutomationError.outputFailed("\(fallback.path)：\(message)")
+        }
+    }
+
+    /// 以内核级 `O_CREAT | O_EXCL` 排他占位并将已有临时文件零拷贝原子搬运到目标路径（同卷 O(1) `rename`，跨卷自动回退流式复制）。
+    static func moveExclusively(
+        from sourceURL: URL,
+        to savePath: String,
+        reservedPaths: Set<String> = []
+    ) throws -> URL {
+        let desiredURL = URL(fileURLWithPath: savePath)
+        let directory = desiredURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw AutomationError.outputFailed("无法创建目录 \(directory.path)：\(error.localizedDescription)")
+        }
+
+        let reservedKeys = Set(reservedPaths.map { PathIdentity.comparisonKey($0) })
+
+        func tryClaimAndMove(to candidate: URL) throws -> ExclusiveWriteResult {
+            let fd = candidate.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o644)
+            }
+            if fd < 0 {
+                if errno == EEXIST { return .alreadyExists }
+                return .failed(String(cString: strerror(errno)))
+            }
+            Darwin.close(fd)
+            _ = chmod(sourceURL.path, 0o644)
+            if rename(sourceURL.path, candidate.path) == 0 {
+                return .written
+            }
+            let renameErr = errno
+            if renameErr == EXDEV {
+                // 跨卷退回流式复制，不把数百 MB 录屏一次性读进内存
+                let stageURL = directory.appendingPathComponent(".tmp-move-\(UUID().uuidString)")
+                do {
+                    try FileManager.default.copyItem(at: sourceURL, to: stageURL)
+                    _ = chmod(stageURL.path, 0o644)
+                    if rename(stageURL.path, candidate.path) == 0 {
+                        return .written
+                    }
+                    let errMsg = String(cString: strerror(errno))
+                    try? FileManager.default.removeItem(at: stageURL)
+                    try? FileManager.default.removeItem(at: candidate)
+                    return .failed(errMsg)
+                } catch {
+                    try? FileManager.default.removeItem(at: stageURL)
+                    try? FileManager.default.removeItem(at: candidate)
+                    return .failed(error.localizedDescription)
+                }
+            }
+            try? FileManager.default.removeItem(at: candidate)
+            return .failed(String(cString: strerror(renameErr)))
+        }
+
+        for attempt in 0...OutputPath.maximumAttempts {
+            let candidate = OutputPath.candidate(for: desiredURL, attempt: attempt)
+            if reservedKeys.contains(PathIdentity.comparisonKey(candidate)) { continue }
+            switch try tryClaimAndMove(to: candidate) {
+            case .written:
+                return candidate
+            case .alreadyExists:
+                continue
+            case .failed(let message):
+                throw AutomationError.outputFailed("\(candidate.path)：\(message)")
+            }
+        }
+
+        var fallback = OutputPath.fallbackCandidate(for: desiredURL)
+        while reservedKeys.contains(PathIdentity.comparisonKey(fallback)) {
+            fallback = OutputPath.fallbackCandidate(for: desiredURL)
+        }
+        switch try tryClaimAndMove(to: fallback) {
+        case .written:
+            return fallback
+        case .alreadyExists:
+            throw AutomationError.outputFailed("\(fallback.path)：该路径已被占用（UUID 后缀仍冲突，属异常情况）。")
         case .failed(let message):
             throw AutomationError.outputFailed("\(fallback.path)：\(message)")
         }

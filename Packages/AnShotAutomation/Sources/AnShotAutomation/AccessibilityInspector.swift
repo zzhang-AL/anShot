@@ -133,6 +133,24 @@ public enum AccessibilityInspector {
 
     /// 单次 AX IPC 消息超时（秒），防止卡死应用拖挂主流程。
     private static let messagingTimeoutSeconds: Float = 0.5
+    /// 专用 AX 阻塞 IPC 队列：避免同步 Mach IPC 占用 Swift Concurrency 协作线程池。
+    private static let axQueue = DispatchQueue(
+        label: "com.anshot.automation.accessibility",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    /// 单次批量读取节点所需的全部 9 个属性，将每个元素的 Mach IPC 往返从 9 次降至 1 次。
+    private static let nodeAttributeNames: [String] = [
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXIdentifierAttribute,
+        kAXValueAttribute,
+        kAXEnabledAttribute,
+    ]
 
     /// 缺少辅助功能权限时的清晰可操作指引。
     static let missingPermissionGuidance = """
@@ -185,9 +203,11 @@ public enum AccessibilityInspector {
             )
         }
 
-        return await Task.detached(priority: .userInitiated) {
-            performInspection(parameters: parameters, target: resolvedTarget)
-        }.value
+        return await withCheckedContinuation { continuation in
+            axQueue.async {
+                continuation.resume(returning: performInspection(parameters: parameters, target: resolvedTarget))
+            }
+        }
     }
 
     /// 解析目标进程与窗口上下文。
@@ -374,6 +394,65 @@ public enum AccessibilityInspector {
     }
 
     private static func makeNode(from element: AXUIElement, depth: Int) -> UIElementNode? {
+        var valuesRef: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element,
+            nodeAttributeNames as CFArray,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &valuesRef
+        )
+        if status == .success, let cfValues = valuesRef {
+            let count = CFArrayGetCount(cfValues)
+            if count == nodeAttributeNames.count {
+                let rawPos = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 0)).takeUnretainedValue()
+                let rawSize = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 1)).takeUnretainedValue()
+                guard CFGetTypeID(rawPos) == AXValueGetTypeID(),
+                      CFGetTypeID(rawSize) == AXValueGetTypeID() else {
+                    return nil
+                }
+                var origin = CGPoint.zero
+                var size = CGSize.zero
+                guard AXValueGetValue(rawPos as! AXValue, .cgPoint, &origin),
+                      AXValueGetValue(rawSize as! AXValue, .cgSize, &size),
+                      size.width > 0, size.height > 0 else {
+                    return nil
+                }
+
+                let rawRole = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 2)).takeUnretainedValue()
+                let rawSubrole = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 3)).takeUnretainedValue()
+                let rawTitle = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 4)).takeUnretainedValue()
+                let rawDesc = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 5)).takeUnretainedValue()
+                let rawID = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 6)).takeUnretainedValue()
+                let rawValue = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 7)).takeUnretainedValue()
+                let rawEnabled = Unmanaged<AnyObject>.fromOpaque(CFArrayGetValueAtIndex(cfValues, 8)).takeUnretainedValue()
+
+                let role = (rawRole as? String) ?? "AXUnknown"
+                let subrole = nonEmpty(rawSubrole as? String)
+                let title = nonEmpty(rawTitle as? String)
+                let description = nonEmpty(rawDesc as? String)
+                let identifier = nonEmpty(rawID as? String)
+                let value = formatTruncatedValue(rawValue)
+                let enabled = (rawEnabled as? NSNumber)?.boolValue
+
+                return UIElementNode(
+                    role: role,
+                    subrole: subrole,
+                    title: title,
+                    description: description,
+                    identifier: identifier,
+                    value: value,
+                    enabled: enabled,
+                    frame: UIElementNode.RectOutput(
+                        x: Double(origin.x),
+                        y: Double(origin.y),
+                        width: Double(size.width),
+                        height: Double(size.height)
+                    ),
+                    depth: depth
+                )
+            }
+        }
+
         guard let rect = frame(of: element),
               rect.width > 0, rect.height > 0 else {
             return nil
@@ -403,6 +482,20 @@ public enum AccessibilityInspector {
             ),
             depth: depth
         )
+    }
+
+    private static func formatTruncatedValue(_ raw: CFTypeRef) -> String? {
+        let text: String?
+        if let s = raw as? String {
+            text = s
+        } else if let n = raw as? NSNumber {
+            text = n.stringValue
+        } else {
+            text = nil
+        }
+        guard let cleaned = nonEmpty(text) else { return nil }
+        if cleaned.count <= 120 { return cleaned }
+        return String(cleaned.prefix(120)) + "…"
     }
 
     private static func children(of element: AXUIElement) -> [AXUIElement] {

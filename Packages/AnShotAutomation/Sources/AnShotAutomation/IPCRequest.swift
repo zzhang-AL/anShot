@@ -121,4 +121,34 @@ struct IPCRequest: Codable, Sendable, Equatable {
             throw error
         }
     }
+
+    /// 零拷贝原子搬运临时大文件到权限收紧为 `0o600` 的目标私有路径（同卷 `rename(2)`，跨卷回退流式复制）。
+    static func movePrivateFile(from sourceURL: URL, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        _ = chmod(sourceURL.path, 0o600)
+        if rename(sourceURL.path, url.path) == 0 {
+            return
+        }
+        let renameErr = errno
+        if renameErr == EXDEV {
+            let tempURL = directory.appendingPathComponent(".tmp-\(UUID().uuidString)")
+            do {
+                try FileManager.default.copyItem(at: sourceURL, to: tempURL)
+                _ = chmod(tempURL.path, 0o600)
+                guard rename(tempURL.path, url.path) == 0 else {
+                    throw AutomationError.outputFailed(
+                        "原子替换私有文件 \(url.path) 失败：\(String(cString: strerror(errno)))"
+                    )
+                }
+                return
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                throw error
+            }
+        }
+        throw AutomationError.outputFailed(
+            "搬运私有文件 \(url.path) 失败：\(String(cString: strerror(renameErr)))"
+        )
+    }
 }

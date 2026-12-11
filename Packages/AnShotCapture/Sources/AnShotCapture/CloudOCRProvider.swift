@@ -243,6 +243,59 @@ enum OCRImageEncoder {
     /// 2048 对文字识别足够——模型看的是字形，不是像素级纹理。
     static let maxSide: CGFloat = 2048
 
+    /// 编码为高质量 JPEG（默认 q=0.88，较 PNG 缩小 4–8× 显著降低云端上传带宽与 RTT；透明图自动白底合成防黑边）。
+    static func jpegData(from image: CGImage, maxSide: CGFloat = maxSide, quality: CGFloat = 0.88) -> Data? {
+        guard let prepared = downsampled(image, maxSide: maxSide) else { return nil }
+        let opaqueImage: CGImage
+        let alpha = prepared.alphaInfo
+        if alpha == .none || alpha == .noneSkipLast || alpha == .noneSkipFirst {
+            opaqueImage = prepared
+        } else {
+            let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil,
+                width: prepared.width,
+                height: prepared.height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: prepared.width, height: prepared.height))
+                ctx.draw(prepared, in: CGRect(x: 0, y: 0, width: prepared.width, height: prepared.height))
+                opaqueImage = ctx.makeImage() ?? prepared
+            } else {
+                opaqueImage = prepared
+            }
+        }
+
+        let buffer = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            buffer,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(destination, opaqueImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return buffer as Data
+    }
+
+    /// 优先编码为高清晰度 JPEG（失败时回退 PNG），返回数据与对应 MIME 类型。
+    static func uploadPayload(from image: CGImage, maxSide: CGFloat = maxSide) -> (data: Data, mediaType: String)? {
+        if let jpeg = jpegData(from: image, maxSide: maxSide) {
+            return (jpeg, "image/jpeg")
+        }
+        if let png = pngData(from: image, maxSide: maxSide) {
+            return (png, "image/png")
+        }
+        return nil
+    }
+
     /// 编码为 PNG，超过上限时先等比降采样。
     static func pngData(from image: CGImage, maxSide: CGFloat = maxSide) -> Data? {
         guard let prepared = downsampled(image, maxSide: maxSide) else { return nil }
@@ -392,18 +445,18 @@ enum CloudOCRRunner {
         kind: OCRProviderKind,
         config: OCRProviderConfig,
         image: CGImage,
-        build: (OCRProviderConfig, String) throws -> URLRequest
+        build: (OCRProviderConfig, String, String) throws -> URLRequest
     ) throws -> URLRequest {
         let apiKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else { throw OCRProviderFailure.missingAPIKey }
 
         let url = try EndpointSecurity.validatedURL(from: config.resolvedEndpoint(for: kind))
 
-        guard let png = OCRImageEncoder.pngData(from: image) else {
+        guard let encoded = OCRImageEncoder.uploadPayload(from: image) else {
             throw OCRProviderFailure.unsupportedImage
         }
 
-        var request = try build(config, png.base64EncodedString())
+        var request = try build(config, encoded.data.base64EncodedString(), encoded.mediaType)
         request.url = url
         request.timeoutInterval = 60
         return request
@@ -477,7 +530,7 @@ public struct OpenAICompatibleOCRProvider: HTTPOCRProvider {
         )
     }
 
-    static func build(config: OCRProviderConfig, pngBase64: String) throws -> URLRequest {
+    static func build(config: OCRProviderConfig, imageBase64: String, mediaType: String = "image/jpeg") throws -> URLRequest {
         var request = URLRequest(url: URL(string: "https://invalid.local")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -497,7 +550,7 @@ public struct OpenAICompatibleOCRProvider: HTTPOCRProvider {
             "role": "user",
             "content": [
                 ["type": "text", "text": prompt.user],
-                ["type": "image_url", "image_url": ["url": "data:image/png;base64,\(pngBase64)"]],
+                ["type": "image_url", "image_url": ["url": "data:\(mediaType);base64,\(imageBase64)"]],
             ],
         ])
 
@@ -550,7 +603,7 @@ public struct ClaudeOCRProvider: HTTPOCRProvider {
         )
     }
 
-    static func build(config: OCRProviderConfig, pngBase64: String) throws -> URLRequest {
+    static func build(config: OCRProviderConfig, imageBase64: String, mediaType: String = "image/jpeg") throws -> URLRequest {
         var request = URLRequest(url: URL(string: "https://invalid.local")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -573,9 +626,9 @@ public struct ClaudeOCRProvider: HTTPOCRProvider {
                             "type": "image",
                             "source": [
                                 "type": "base64",
-                                "media_type": "image/png",
+                                "media_type": mediaType,
                                 // Claude 用裸 base64，没有 data URL 前缀。
-                                "data": pngBase64,
+                                "data": imageBase64,
                             ],
                         ],
                         ["type": "text", "text": prompt.user],

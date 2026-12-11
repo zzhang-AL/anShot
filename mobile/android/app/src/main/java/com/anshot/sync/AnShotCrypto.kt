@@ -439,11 +439,9 @@ object AnShotCrypto {
 
     fun decrypt(combined: ByteArray, aesKeyBytes: ByteArray): ByteArray {
         require(combined.size >= 28) { "密文长度无效" }
-        val nonce = combined.copyOfRange(0, 12)
-        val ctAndTag = combined.copyOfRange(12, combined.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), GCMParameterSpec(128, nonce))
-        return cipher.doFinal(ctAndTag)
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), GCMParameterSpec(128, combined, 0, 12))
+        return cipher.doFinal(combined, 12, combined.size - 12)
     }
 
     fun encryptStringBase64(plainUtf8: String, aesKeyBytes: ByteArray): String {

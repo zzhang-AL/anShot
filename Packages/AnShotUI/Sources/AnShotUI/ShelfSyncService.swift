@@ -47,8 +47,38 @@ public enum ShelfSyncCrypto: Sendable {
         public let aesKey: SymmetricKey
     }
 
-    /// 通过 HKDF-SHA256 从单个用户同步口令派生房间号、鉴权令牌与 AES-256-GCM 密钥。
+    private final class DerivedKeyCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: DerivedKeys] = [:]
+        private var order: [String] = []
+
+        func get(_ passphrase: String) -> DerivedKeys? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[passphrase]
+        }
+
+        func set(_ passphrase: String, keys: DerivedKeys) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[passphrase] == nil {
+                order.append(passphrase)
+                if order.count > 8, let oldest = order.first {
+                    order.removeFirst()
+                    entries.removeValue(forKey: oldest)
+                }
+            }
+            entries[passphrase] = keys
+        }
+    }
+
+    private static let derivedKeyCache = DerivedKeyCache()
+
+    /// 通过 HKDF-SHA256 从单个用户同步口令派生房间号、鉴权令牌与 AES-256-GCM 密钥（按口令线程安全缓存）。
     public static func deriveKeys(passphrase: String) -> DerivedKeys {
+        if let cached = derivedKeyCache.get(passphrase) {
+            return cached
+        }
         let ikm = SymmetricKey(data: Data(passphrase.utf8))
         let roomKey = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: ikm,
@@ -68,11 +98,13 @@ public enum ShelfSyncCrypto: Sendable {
             info: Data("e2ee-aes256gcm".utf8),
             outputByteCount: 32
         )
-        return DerivedKeys(
+        let derived = DerivedKeys(
             roomID: hexString(from: roomKey),
             authToken: hexString(from: authKey),
             aesKey: aesKey
         )
+        derivedKeyCache.set(passphrase, keys: derived)
+        return derived
     }
 
     /// 使用 AES-256-GCM 加密字节序列，输出标准 `nonce(12) || ciphertext || tag(16)`。
@@ -1212,9 +1244,39 @@ public final class ShelfSyncService {
     /// 避免并发重复下载同一个 Blob。
     private var downloadingBlobIDs: Set<String> = []
 
-    /// 记录本地图片已上传过的 Blob ID（同一张图仅置顶/收藏变更时无需重复上传 Blob）。
+    /// 记录本地图片已上传过的 Blob ID（同一张图仅置顶/收藏变更时无需重复上传 Blob；按 FIFO 淘汰旧条目避免整表清空）。
     private var uploadedBlobByItemID: [UUID: (blobId: String, size: Int64, mime: String)] = [:]
+    private var uploadedBlobOrder: [UUID] = []
     private var uploadedFallbackBlobByItemID: [UUID: (blobId: String, size: Int64, mime: String)] = [:]
+    private var uploadedFallbackBlobOrder: [UUID] = []
+
+    private func recordUploadedBlob(id: UUID, blobId: String, size: Int64, mime: String) {
+        if uploadedBlobByItemID[id] == nil {
+            uploadedBlobOrder.append(id)
+        }
+        uploadedBlobByItemID[id] = (blobId, size, mime)
+        if uploadedBlobByItemID.count > 128 {
+            let evictCount = min(32, uploadedBlobOrder.count)
+            for oldID in uploadedBlobOrder.prefix(evictCount) {
+                uploadedBlobByItemID.removeValue(forKey: oldID)
+            }
+            uploadedBlobOrder.removeFirst(evictCount)
+        }
+    }
+
+    private func recordUploadedFallbackBlob(id: UUID, blobId: String, size: Int64, mime: String) {
+        if uploadedFallbackBlobByItemID[id] == nil {
+            uploadedFallbackBlobOrder.append(id)
+        }
+        uploadedFallbackBlobByItemID[id] = (blobId, size, mime)
+        if uploadedFallbackBlobByItemID.count > 128 {
+            let evictCount = min(32, uploadedFallbackBlobOrder.count)
+            for oldID in uploadedFallbackBlobOrder.prefix(evictCount) {
+                uploadedFallbackBlobByItemID.removeValue(forKey: oldID)
+            }
+            uploadedFallbackBlobOrder.removeFirst(evictCount)
+        }
+    }
 
     /// 线程安全保存最近 1 条用于 iOS 快捷指令拉取的剪贴板快照。
     ///
@@ -1425,7 +1487,6 @@ public final class ShelfSyncService {
             return
         }
         if let ws = webSocketTask, ws.state == .running {
-            sendControlMessage(WSControlMessageDTO(type: "sync", ts: nil, since: preferences.lastSyncedSeq))
             sendManifestMessage(channel: .primary)
             sendControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
         } else if activeServerURL != nil {
@@ -1434,7 +1495,6 @@ public final class ShelfSyncService {
         }
         if activeMode == .lanWithSelfHosted {
             if let fbWs = fallbackWebSocketTask, fbWs.state == .running {
-                sendFallbackControlMessage(WSControlMessageDTO(type: "sync", ts: nil, since: preferences.fallbackLastSyncedSeq))
                 sendManifestMessage(channel: .fallback)
                 sendFallbackControlMessage(WSControlMessageDTO(type: "ping", ts: Self.epochMsNow(), since: nil))
             } else if fallbackServerURL != nil {
@@ -1726,12 +1786,9 @@ public final class ShelfSyncService {
             )
         }
         guard let uploaded, isRunning, sessionGeneration == gen else { return }
-        uploadedBlobByItemID[item.id] = (uploaded.blobId, uploaded.size, uploaded.mime)
+        recordUploadedBlob(id: item.id, blobId: uploaded.blobId, size: uploaded.size, mime: uploaded.mime)
         if primaryIsSelfHosted {
-            uploadedFallbackBlobByItemID[item.id] = (uploaded.blobId, uploaded.size, uploaded.mime)
-        }
-        if uploadedBlobByItemID.count > 128 {
-            uploadedBlobByItemID.removeAll(keepingCapacity: false)
+            recordUploadedFallbackBlob(id: item.id, blobId: uploaded.blobId, size: uploaded.size, mime: uploaded.mime)
         }
         let payload = SyncedItemPayload(
             v: 1,
@@ -1855,10 +1912,7 @@ public final class ShelfSyncService {
                     guard ok, let mirrorEnv else { return }
                     await MainActor.run { [weak self] in
                         guard let self, self.isRunning, self.sessionGeneration == gen else { return }
-                        self.uploadedFallbackBlobByItemID[itemID] = (blobID, Int64(encryptedMirror.count), mime)
-                        if self.uploadedFallbackBlobByItemID.count > 128 {
-                            self.uploadedFallbackBlobByItemID.removeAll(keepingCapacity: false)
-                        }
+                        self.recordUploadedFallbackBlob(id: itemID, blobId: blobID, size: Int64(encryptedMirror.count), mime: mime)
                         self.transmitEnvelopeToFallback(mirrorEnv, serverURL: fbURL, keys: keys, accessKey: accessKey)
                     }
                 }
@@ -2140,7 +2194,9 @@ public final class ShelfSyncService {
         latestShortcutSnapshotBox.set(nil)
         downloadingBlobIDs.removeAll(keepingCapacity: false)
         uploadedBlobByItemID.removeAll(keepingCapacity: false)
+        uploadedBlobOrder.removeAll(keepingCapacity: false)
         uploadedFallbackBlobByItemID.removeAll(keepingCapacity: false)
+        uploadedFallbackBlobOrder.removeAll(keepingCapacity: false)
         seenEventKeys.removeAll(keepingCapacity: false)
         seenEventSet.removeAll(keepingCapacity: false)
 
@@ -2748,10 +2804,19 @@ public final class ShelfSyncService {
                 }
             }
             refreshAggregatedState()
-            if let items = msg.items {
-                // 历史批量追平时不覆盖当前剪贴板，避免一上线就刷掉用户正在粘贴的文本。
+            if let items = msg.items, !items.isEmpty {
+                // 历史批量追平时不覆盖当前剪贴板，并将同批文本条目合并一次入库落盘。
+                var pendingBatch: [ShelfClipboardItem] = []
+                pendingBatch.reserveCapacity(items.count)
                 for env in items {
-                    handleRemoteEnvelope(env, allowAutoCopy: false, channel: channel)
+                    if env.op == "delete", !pendingBatch.isEmpty {
+                        store?.applyRemoteSyncedItems(pendingBatch, copyLatestToPasteboard: false)
+                        pendingBatch.removeAll(keepingCapacity: true)
+                    }
+                    handleRemoteEnvelope(env, allowAutoCopy: false, channel: channel, batchBuffer: &pendingBatch)
+                }
+                if !pendingBatch.isEmpty {
+                    store?.applyRemoteSyncedItems(pendingBatch, copyLatestToPasteboard: false)
                 }
             }
             // 局域网中继首次建连：把 Mac 暂存坞最近 15 条文本/链接/色值/便签及最近 3 张图预热到本机房间，
@@ -2779,9 +2844,18 @@ public final class ShelfSyncService {
                 }
             }
             refreshAggregatedState()
-            if let items = msg.items {
+            if let items = msg.items, !items.isEmpty {
+                var pendingBatch: [ShelfClipboardItem] = []
+                pendingBatch.reserveCapacity(items.count)
                 for env in items {
-                    handleRemoteEnvelope(env, allowAutoCopy: false, channel: channel)
+                    if env.op == "delete", !pendingBatch.isEmpty {
+                        store?.applyRemoteSyncedItems(pendingBatch, copyLatestToPasteboard: false)
+                        pendingBatch.removeAll(keepingCapacity: true)
+                    }
+                    handleRemoteEnvelope(env, allowAutoCopy: false, channel: channel, batchBuffer: &pendingBatch)
+                }
+                if !pendingBatch.isEmpty {
+                    store?.applyRemoteSyncedItems(pendingBatch, copyLatestToPasteboard: false)
                 }
             }
             if let missing = msg.missingIds, !missing.isEmpty {
@@ -2893,6 +2967,27 @@ public final class ShelfSyncService {
         channel: TransportChannel,
         sourceServerURLOverride: URL? = nil,
         fromLANMeshPeer: Bool = false
+    ) {
+        var ignored: [ShelfClipboardItem] = []
+        handleRemoteEnvelope(
+            env,
+            allowAutoCopy: allowAutoCopy,
+            channel: channel,
+            sourceServerURLOverride: sourceServerURLOverride,
+            fromLANMeshPeer: fromLANMeshPeer,
+            batchBuffer: &ignored,
+            commitImmediately: true
+        )
+    }
+
+    private func handleRemoteEnvelope(
+        _ env: SyncEnvelopeDTO,
+        allowAutoCopy: Bool,
+        channel: TransportChannel,
+        sourceServerURLOverride: URL? = nil,
+        fromLANMeshPeer: Bool = false,
+        batchBuffer: inout [ShelfClipboardItem],
+        commitImmediately: Bool = false
     ) {
         if !fromLANMeshPeer, let seq = env.seq {
             switch channel {
@@ -3011,9 +3106,23 @@ public final class ShelfSyncService {
                     isPinned: isPinned,
                     isFavorite: isFavorite
                 )
-                store?.applyRemoteSyncedItem(mergedItem, copyToPasteboard: allowAutoCopy)
-                // 仅元数据变化（如置顶/收藏）：异步透传给另一通道或局域网网格，避免主线程同步读盘
-                if let existingPath = existing.imagePath {
+                if commitImmediately {
+                    store?.applyRemoteSyncedItem(mergedItem, copyToPasteboard: allowAutoCopy)
+                } else {
+                    batchBuffer.append(mergedItem)
+                }
+                // 仅元数据变化（如置顶/收藏）：若目标通道已有同一 blobID 则直接转发轻量信封，避免重复读盘/加密/上传整张大图。
+                let targetAlreadyHasBlob: Bool = {
+                    switch channel {
+                    case .primary:
+                        return uploadedFallbackBlobByItemID[existing.id]?.blobId == blobID
+                    case .fallback:
+                        return uploadedBlobByItemID[existing.id]?.blobId == blobID
+                    }
+                }()
+                if targetAlreadyHasBlob {
+                    bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
+                } else if let existingPath = existing.imagePath {
                     let pathURL = URL(fileURLWithPath: existingPath)
                     let gen = sessionGeneration
                     Task.detached(priority: .utility) { [weak self] in
@@ -3094,7 +3203,10 @@ public final class ShelfSyncService {
                     )
                 }
                 guard let self, self.isRunning, self.sessionGeneration == gen, let imageData = downloaded, let store = self.store else { return }
-                let fp = ClipboardHistoryStore.computeImageFingerprint(data: imageData)
+                let fp = await Task.detached(priority: .utility) {
+                    ClipboardHistoryStore.computeImageFingerprint(data: imageData)
+                }.value
+                guard self.isRunning, self.sessionGeneration == gen else { return }
                 let pixelW = (payload.pixelWidth ?? 0) > 0 ? payload.pixelWidth! : fp.pixelWidth
                 let pixelH = (payload.pixelHeight ?? 0) > 0 ? payload.pixelHeight! : fp.pixelHeight
                 let resolvedTitle = Self.resolvedRemoteImageTitle(
@@ -3182,17 +3294,21 @@ public final class ShelfSyncService {
                     if let localURL = self.activeServerURL {
                         self.mirrorImageToLocalRelayIfFromMesh(env, plainImageData: imageData, blobID: blobID, localURL: localURL, keys: keys)
                     }
-                    if let mesh = self.lanPeerMesh,
-                       !mesh.connectedOutboundDeviceIDs.isEmpty,
-                       let enc = try? ShelfSyncCrypto.encrypt(imageData, using: keys.aesKey)
-                    {
-                        mesh.broadcastImageEnvelope(env, encryptedBlobData: enc, blobID: blobID, excludePeerBaseURL: sourceServerURLOverride)
+                    if let mesh = self.lanPeerMesh, !mesh.connectedOutboundDeviceIDs.isEmpty {
+                        let enc = await Task.detached(priority: .utility) {
+                            try? ShelfSyncCrypto.encrypt(imageData, using: keys.aesKey)
+                        }.value
+                        if let enc, self.isRunning, self.sessionGeneration == gen {
+                            mesh.broadcastImageEnvelope(env, encryptedBlobData: enc, blobID: blobID, excludePeerBaseURL: sourceServerURLOverride)
+                        }
                     }
-                } else if let mesh = self.lanPeerMesh,
-                          !mesh.connectedOutboundDeviceIDs.isEmpty,
-                          let enc = try? ShelfSyncCrypto.encrypt(imageData, using: keys.aesKey)
-                {
-                    mesh.broadcastImageEnvelope(env, encryptedBlobData: enc, blobID: blobID)
+                } else if let mesh = self.lanPeerMesh, !mesh.connectedOutboundDeviceIDs.isEmpty {
+                    let enc = await Task.detached(priority: .utility) {
+                        try? ShelfSyncCrypto.encrypt(imageData, using: keys.aesKey)
+                    }.value
+                    if let enc, self.isRunning, self.sessionGeneration == gen {
+                        mesh.broadcastImageEnvelope(env, encryptedBlobData: enc, blobID: blobID)
+                    }
                 }
             }
             return
@@ -3246,7 +3362,11 @@ public final class ShelfSyncService {
             isPinned: isPinned,
             isFavorite: isFavorite
         )
-        store?.applyRemoteSyncedItem(item, copyToPasteboard: allowAutoCopy)
+        if commitImmediately {
+            store?.applyRemoteSyncedItem(item, copyToPasteboard: allowAutoCopy)
+        } else {
+            batchBuffer.append(item)
+        }
         bridgeEnvelopeToOtherChannelIfHybrid(env, from: channel)
         if fromLANMeshPeer {
             if let localURL = activeServerURL {
@@ -3666,30 +3786,30 @@ public final class ShelfSyncService {
     }
 
     private func recordRemoteItemMetadata(uuid: UUID, rawID: String, timestampMs: Int64) {
-        let protectedIDs: Set<UUID> = {
-            var set = Set<UUID>((store?.items ?? []).map(\.id))
-            set.formUnion(recentDeletedItemTimestamps.keys)
-            set.insert(uuid)
-            return set
-        }()
         if !rawID.isEmpty {
             rawRemoteIDByUUID[uuid] = rawID
-            if rawRemoteIDByUUID.count > 256 {
-                let removable = rawRemoteIDByUUID.keys.filter { !protectedIDs.contains($0) }
-                for k in removable.prefix(max(0, rawRemoteIDByUUID.count - 192)) {
-                    rawRemoteIDByUUID.removeValue(forKey: k)
-                }
-            }
         }
         if timestampMs > 0 {
             syncedTimestampByUUID[uuid] = max(syncedTimestampByUUID[uuid] ?? 0, timestampMs)
-            if syncedTimestampByUUID.count > 256 {
-                let removable = syncedTimestampByUUID
-                    .filter { !protectedIDs.contains($0.key) }
-                    .sorted { $0.value < $1.value }
-                for (k, _) in removable.prefix(max(0, syncedTimestampByUUID.count - 192)) {
-                    syncedTimestampByUUID.removeValue(forKey: k)
-                }
+        }
+        guard rawRemoteIDByUUID.count > 256 || syncedTimestampByUUID.count > 256 else {
+            return
+        }
+        var protectedIDs = Set<UUID>((store?.items ?? []).map(\.id))
+        protectedIDs.formUnion(recentDeletedItemTimestamps.keys)
+        protectedIDs.insert(uuid)
+        if rawRemoteIDByUUID.count > 256 {
+            let removable = rawRemoteIDByUUID.keys.filter { !protectedIDs.contains($0) }
+            for k in removable.prefix(max(0, rawRemoteIDByUUID.count - 192)) {
+                rawRemoteIDByUUID.removeValue(forKey: k)
+            }
+        }
+        if syncedTimestampByUUID.count > 256 {
+            let removable = syncedTimestampByUUID
+                .filter { !protectedIDs.contains($0.key) }
+                .sorted { $0.value < $1.value }
+            for (k, _) in removable.prefix(max(0, syncedTimestampByUUID.count - 192)) {
+                syncedTimestampByUUID.removeValue(forKey: k)
             }
         }
     }
@@ -4060,6 +4180,7 @@ public final class ShelfSyncService {
                     )
                     guard !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { return }
                     if ok {
+                        self.recordUploadedBlob(id: item.id, blobId: prepared.blobID, size: Int64(prepared.encrypted.count), mime: prepared.mime)
                         self.transmitEnvelopeToPrimary(env, serverURL: dstURL, keys: keys, accessKey: dstKey)
                     }
                 case .fallback:
@@ -4074,7 +4195,7 @@ public final class ShelfSyncService {
                     )
                     guard !Task.isCancelled, self.isRunning, self.sessionGeneration == gen else { return }
                     if ok {
-                        self.uploadedFallbackBlobByItemID[item.id] = (prepared.blobID, Int64(prepared.encrypted.count), prepared.mime)
+                        self.recordUploadedFallbackBlob(id: item.id, blobId: prepared.blobID, size: Int64(prepared.encrypted.count), mime: prepared.mime)
                         self.transmitEnvelopeToFallback(env, serverURL: fbURL, keys: keys, accessKey: accessKey)
                     }
                 case .lanMeshPeer(let peerURL):

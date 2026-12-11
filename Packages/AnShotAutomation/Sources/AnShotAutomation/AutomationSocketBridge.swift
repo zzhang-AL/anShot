@@ -479,6 +479,13 @@ private final class CancellableFD: @unchecked Sendable {
 /// 常驻 Unix Domain Socket 自动化客户端（供 MCP / CLI 优先直连常驻 `anShot.app`）。
 enum AutomationDaemonClient {
 
+    /// 专用阻塞 Socket I/O 队列，防止 POSIX 阻塞读写占满 Swift Concurrency 协作线程池。
+    private static let socketIOQueue = DispatchQueue(
+        label: "com.anshot.automation.daemon-client-io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     /// 向本机常驻 `anShot.app` 发送一次请求；常驻进程未运行时抛出 `.unavailable` 供调用方降级。
     static func send(
         action: IPCRequest.Action,
@@ -526,39 +533,43 @@ enum AutomationDaemonClient {
         }
 
         return try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                defer { box.closeIfOpen() }
-                let fd = box.current
-                guard fd >= 0 else {
-                    throw CancellationError()
-                }
-                guard AutomationSocketTransport.writeFrame(requestData, to: fd) else {
-                    if Task.isCancelled { throw CancellationError() }
-                    throw DaemonClientTransportError.unavailable
-                }
-                guard let reportData = AutomationSocketTransport.readFrame(
-                    from: fd,
-                    maxBytes: AutomationSocketTransport.maxJSONFrameBytes
-                ) else {
-                    if Task.isCancelled { throw CancellationError() }
-                    throw DaemonClientTransportError.protocolFailure("常驻 anShot 响应中断或超时。")
-                }
-                guard let binaryData = AutomationSocketTransport.readFrame(
-                    from: fd,
-                    maxBytes: AutomationSocketTransport.maxBinaryFrameBytes
-                ) else {
-                    if Task.isCancelled { throw CancellationError() }
-                    throw DaemonClientTransportError.protocolFailure("常驻 anShot 二进制载荷读取中断。")
-                }
+            try await withCheckedThrowingContinuation { continuation in
+                socketIOQueue.async {
+                    defer { box.closeIfOpen() }
+                    let fd = box.current
+                    guard fd >= 0 else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    guard AutomationSocketTransport.writeFrame(requestData, to: fd) else {
+                        continuation.resume(throwing: DaemonClientTransportError.unavailable)
+                        return
+                    }
+                    guard let reportData = AutomationSocketTransport.readFrame(
+                        from: fd,
+                        maxBytes: AutomationSocketTransport.maxJSONFrameBytes
+                    ) else {
+                        continuation.resume(throwing: DaemonClientTransportError.protocolFailure("常驻 anShot 响应中断或超时。"))
+                        return
+                    }
+                    guard let binaryData = AutomationSocketTransport.readFrame(
+                        from: fd,
+                        maxBytes: AutomationSocketTransport.maxBinaryFrameBytes
+                    ) else {
+                        continuation.resume(throwing: DaemonClientTransportError.protocolFailure("常驻 anShot 二进制载荷读取中断。"))
+                        return
+                    }
 
-                let report: CommandReport
-                do {
-                    report = try JSONDecoder().decode(CommandReport.self, from: reportData)
-                } catch {
-                    throw DaemonClientTransportError.protocolFailure("无法解析常驻 anShot 响应：\(error.localizedDescription)")
+                    let report: CommandReport
+                    do {
+                        report = try JSONDecoder().decode(CommandReport.self, from: reportData)
+                    } catch {
+                        continuation.resume(throwing: DaemonClientTransportError.protocolFailure("无法解析常驻 anShot 响应：\(error.localizedDescription)"))
+                        return
+                    }
+                    continuation.resume(returning: (report, binaryData.isEmpty ? nil : binaryData))
                 }
-                return (report, binaryData.isEmpty ? nil : binaryData)
-            }.value
+            }
         } onCancel: {
             box.closeIfOpen()
         }
@@ -651,8 +662,7 @@ enum IPCActionExecutor {
                         at: artifact.temporaryURL.deletingLastPathComponent()
                     )
                 }
-                let data = try Data(contentsOf: artifact.temporaryURL, options: [.mappedIfSafe])
-                try IPCRequest.writePrivateFile(data, to: safeOutputURL)
+                try IPCRequest.movePrivateFile(from: artifact.temporaryURL, to: safeOutputURL)
                 let rec = RecordingOutcomeOutput(
                     savedPath: safeOutputURL.path,
                     format: artifact.format,

@@ -36,10 +36,16 @@ import AppKit
 @MainActor
 final class CrashLogWindowController: NSObject, NSWindowDelegate {
 
-    /// 单例：窗口关闭后再次从菜单打开时，复用同一个控制器，避免
-    /// 每次点击都新建一个 NSWindow 和整棵视图树（本应用「空闲期零窗口」，
-    /// 不需要靠重建来释放内存）。
-    static let shared = CrashLogWindowController()
+    /// 按需懒建实例：窗口关闭后彻底释放 NSWindow、NSTableView、NSTextView 与日志正文并触发空闲堆回收，遵守「空闲期零窗口」。
+    private static var _shared: CrashLogWindowController?
+    static var shared: CrashLogWindowController {
+        if let existing = _shared {
+            return existing
+        }
+        let created = CrashLogWindowController()
+        _shared = created
+        return created
+    }
 
     /// 列表最多展示多少份。50 份足够覆盖「最近几次崩溃」，又不会让
     /// 一次刷新去读上百个文件。
@@ -151,7 +157,14 @@ final class CrashLogWindowController: NSObject, NSWindowDelegate {
         refreshTask = nil
         detailLoadTask?.cancel()
         detailLoadTask = nil
+        allEntries.removeAll(keepingCapacity: false)
+        entries.removeAll(keepingCapacity: false)
+        detailTextView.string = ""
         ForegroundPolicyCoordinator.release("crashLogs")
+        if Self._shared === self {
+            Self._shared = nil
+        }
+        IdleMemoryReclaimer.shared.schedule()
     }
 
     // MARK: - 刷新

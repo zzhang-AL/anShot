@@ -171,7 +171,10 @@ func newTestServer(t *testing.T, maxItems int, maxBlobBytes int64, accessKey str
 	}
 	srv := NewSyncServer(store, accessKey)
 	ts := httptest.NewServer(srv)
-	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		ts.Close()
+		store.Close()
+	})
 	return ts, store, dir
 }
 
@@ -693,13 +696,12 @@ func TestWebSocketManifestReconcileAndPeerLanAnnounce(t *testing.T) {
 	mac := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&deviceId=mac-1&deviceName=Mac&platform=macos")
 	defer mac.Close()
 	_ = mac.ReadUntilType(t, "hello", 2*time.Second)
-	// 先消费掉 mac 上线触发的初始 presence，消除与 phone 建连的竞态
-	_ = mac.ReadUntilType(t, "presence", 2*time.Second)
 
 	phone := dialTestWS(t, wsBase+"/ws?room="+room+"&token="+token+"&deviceId=and-1&deviceName=Pixel&platform=android")
 	defer phone.Close()
 	_ = phone.ReadUntilType(t, "hello", 2*time.Second)
-	_ = phone.ReadUntilType(t, "presence", 2*time.Second)
+	// 新连入客户端已在 hello 帧拿到最新 peers，不再向其重复下发首帧 presence；但已在线的 mac 会收到 phone 加入的 presence
+	_ = mac.ReadUntilType(t, "presence", 2*time.Second)
 
 	// 1) Mac 通过 announce 上报局域网直传端点（同时混入非法公网/回环/带路径/https 地址，服务端必须严格过滤只保留私网 http IPv4）
 	mac.WriteJSON(t, map[string]any{
@@ -803,5 +805,62 @@ func TestWebSocketManifestReconcileAndPeerLanAnnounce(t *testing.T) {
 	clearedPres := phone.ReadUntilType(t, "presence", 2*time.Second)
 	if clearedPres.PeerLanEndpoints == nil || len(*clearedPres.PeerLanEndpoints) != 0 {
 		t.Fatalf("清空局域网端点后服务端应显式下发空数组 [] 而非省略字段，实际: %+v", clearedPres.PeerLanEndpoints)
+	}
+}
+
+func TestWave1APerformanceAndSecurityContracts(t *testing.T) {
+	ts, store, _ := newTestServer(t, 100, 1024*1024, "")
+
+	// 1) 嵌入式 PWA 静态资源应支持 ETag / 304 Not Modified 与预压缩 gzip
+	req1, _ := http.NewRequest(http.MethodGet, ts.URL+"/m/crypto.js", nil)
+	req1.Header.Set("Accept-Encoding", "gzip")
+	transport := &http.Transport{DisableCompression: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", resp1.StatusCode)
+	}
+	etag := resp1.Header.Get("ETag")
+	if etag == "" {
+		t.Fatalf("静态资源缺少 ETag 响应头")
+	}
+	if resp1.Header.Get("Content-Encoding") != "gzip" || len(body1) < 2 || body1[0] != 0x1f || body1[1] != 0x8b {
+		t.Fatalf("期望返回 gzip 预压缩载荷，实际 Content-Encoding=%q len=%d", resp1.Header.Get("Content-Encoding"), len(body1))
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/m/crypto.js", nil)
+	req304.Header.Set("If-None-Match", etag)
+	resp304, err := client.Do(req304)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("带匹配 ETag 应返回 304，实际 %d", resp304.StatusCode)
+	}
+
+	// 2) GET /api/v1/blobs/{id} 对不存在的房间不得隐式创建垃圾房间
+	blobReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/blobs/nonexistent_blob_1", nil)
+	blobReq.Header.Set("X-Sync-Room", "ghost_room_00001")
+	blobReq.Header.Set("Authorization", "Bearer ghost_token_0123456789abcdef")
+	blobResp, err := http.DefaultClient.Do(blobReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobResp.Body.Close()
+	if blobResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("不存在房间的 Blob GET 应返回 401（拒绝且不泄露房间是否存在），实际 %d", blobResp.StatusCode)
+	}
+	store.mu.RLock()
+	_, created := store.rooms["ghost_room_00001"]
+	store.mu.RUnlock()
+	if created {
+		t.Fatalf("只读 Blob GET 不得在内存中创建不存在的垃圾房间")
 	}
 }

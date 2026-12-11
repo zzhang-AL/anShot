@@ -88,11 +88,32 @@ public enum DesktopCatalog {
     }
 
     /// 查询窗口所属空间。接口不可用时返回空映射，窗口列表仍可正常使用。
+    /// 先以单次批量查询判断全部窗口是否均处于同一桌面空间（单桌面快路径 1 次 IPC 替代 N 次 IPC）。
     static func windowSpaceIDs(for windowIDs: [UInt32]) -> [UInt32: [UInt64]] {
-        guard let symbols = cachedSymbols,
+        guard !windowIDs.isEmpty,
+              let symbols = cachedSymbols,
               let copySpaces = symbols.copyWindowSpaces else { return [:] }
         let connection = symbols.mainConnection()
+        if windowIDs.count > 1 {
+            let allWindows = windowIDs.map { NSNumber(value: $0) } as CFArray
+            if let rawUnion = copySpaces(connection, 7, allWindows)?.takeRetainedValue(),
+               let unionNumbers = rawUnion as NSArray as? [NSNumber] {
+                if unionNumbers.isEmpty {
+                    return [:]
+                }
+                if unionNumbers.count == 1 {
+                    let singleSpace = [unionNumbers[0].uint64Value]
+                    var result: [UInt32: [UInt64]] = [:]
+                    result.reserveCapacity(windowIDs.count)
+                    for id in windowIDs {
+                        result[id] = singleSpace
+                    }
+                    return result
+                }
+            }
+        }
         var result: [UInt32: [UInt64]] = [:]
+        result.reserveCapacity(windowIDs.count)
         for id in windowIDs {
             let windows = [NSNumber(value: id)] as CFArray
             guard let raw = copySpaces(connection, 7, windows)?.takeRetainedValue(),

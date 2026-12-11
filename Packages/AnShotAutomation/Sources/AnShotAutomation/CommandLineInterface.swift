@@ -964,8 +964,7 @@ public enum CommandLineInterface {
                         at: artifact.temporaryURL.deletingLastPathComponent()
                     )
                 }
-                let data = try Data(contentsOf: artifact.temporaryURL, options: [.mappedIfSafe])
-                try IPCRequest.writePrivateFile(data, to: safeOutputURL)
+                try IPCRequest.movePrivateFile(from: artifact.temporaryURL, to: safeOutputURL)
                 let rec = RecordingOutcomeOutput(
                     savedPath: safeOutputURL.path,
                     format: artifact.format,

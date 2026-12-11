@@ -356,6 +356,7 @@ public final class OCRProviderSettings: Sendable {
         try secrets.removeSecret(for: Self.secretAccount(for: kind))
         try secrets.removeSecret(for: Self.secretKeyAccount(for: kind))
         if kind == .baiduPPOCR {
+            BaiduAccessTokenStore.invalidateMemoryCache()
             try secrets.removeSecret(for: BaiduAccessTokenStore.tokenAccount)
             try secrets.removeSecret(for: BaiduAccessTokenStore.expiryAccount)
             try secrets.removeSecret(for: BaiduAccessTokenStore.ownerAccount)

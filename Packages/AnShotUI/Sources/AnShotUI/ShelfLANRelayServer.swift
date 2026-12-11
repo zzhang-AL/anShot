@@ -580,6 +580,11 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     private var startedAt = Date()
     private var listeningPortStorage: UInt16 = 0
     private var isStopped = true
+    private let atomicStateLock = NSLock()
+    private var atomicAllowPublicIPv6: Bool
+    private var atomicListeningPort: UInt16 = 0
+    private var atomicIsRunning: Bool = false
+    private var atomicConnectedPeerDeviceIDs: Set<String> = []
     private var latestClipboardProviderStorage: (@Sendable () -> LANShortcutClipboardSnapshot?)?
     private var onFileReceivedStorage: (@Sendable (LANReceivedFileInfo) -> Void)?
     private var onListenerFailedStorage: (@Sendable (Error) -> Void)?
@@ -587,8 +592,17 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
     /// 是否允许来自公网单播 IPv6（`2000::/3`）的入站连接；默认关闭，与「启用公网 IPv6 兜底」开关严格一致。
     public var allowPublicIPv6Connections: Bool {
-        get { queue.sync { allowPublicIPv6Storage } }
-        set { queue.async { self.allowPublicIPv6Storage = newValue } }
+        get {
+            atomicStateLock.lock()
+            defer { atomicStateLock.unlock() }
+            return atomicAllowPublicIPv6
+        }
+        set {
+            atomicStateLock.lock()
+            atomicAllowPublicIPv6 = newValue
+            atomicStateLock.unlock()
+            queue.async { self.allowPublicIPv6Storage = newValue }
+        }
     }
 
     /// 显式绑定本机当前配对房间：绑定后仅允许该房间通过鉴权，阻断局域网任意设备自建房访问本机共享文件或写入暂存坞。
@@ -729,28 +743,43 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         }
     }
 
-    /// 实际监听端口（未运行时为 0）。
+    /// 实际监听端口（未运行时为 0，无锁队列等待）。
     public var actualPort: UInt16 {
-        queue.sync { listeningPortStorage }
+        atomicStateLock.lock()
+        defer { atomicStateLock.unlock() }
+        return atomicListeningPort
     }
 
     public var isRunning: Bool {
-        queue.sync { !isStopped && listener != nil }
+        atomicStateLock.lock()
+        defer { atomicStateLock.unlock() }
+        return atomicIsRunning
     }
 
-    /// 当前已入站连接到本机中继的远端设备 ID 集合（用于去中心化局域网对等连接去重）。
+    /// 当前已入站连接到本机中继的远端设备 ID 集合（用于去中心化局域网对等连接去重，无队列阻塞）。
     public var connectedPeerDeviceIDs: Set<String> {
-        queue.sync {
-            var ids = Set<String>()
-            for roomClients in wsClientsByRoom.values {
-                for client in roomClients.values {
-                    if !client.wsDeviceID.isEmpty {
-                        ids.insert(client.wsDeviceID)
-                    }
-                }
+        atomicStateLock.lock()
+        defer { atomicStateLock.unlock() }
+        return atomicConnectedPeerDeviceIDs
+    }
+
+    private func refreshAtomicConnectedPeerDeviceIDs() {
+        var ids = Set<String>()
+        for roomClients in wsClientsByRoom.values {
+            for client in roomClients.values where !client.wsDeviceID.isEmpty {
+                ids.insert(client.wsDeviceID)
             }
-            return ids
         }
+        atomicStateLock.lock()
+        atomicConnectedPeerDeviceIDs = ids
+        atomicStateLock.unlock()
+    }
+
+    private func updateAtomicRuntimeState(port: UInt16, running: Bool) {
+        atomicStateLock.lock()
+        atomicListeningPort = port
+        atomicIsRunning = running
+        atomicStateLock.unlock()
     }
 
     /// 仅用于测试验证防休眠活动计数是否在传输结束后彻底归零。
@@ -796,6 +825,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         self.bonjourServiceName = bonjourServiceName
         self.hostDeviceID = hostDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.allowPublicIPv6Storage = allowPublicIPv6Connections
+        self.atomicAllowPublicIPv6 = allowPublicIPv6Connections
         if let rid = pairedRoomID?.trimmingCharacters(in: .whitespacesAndNewlines),
            let tok = pairedAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines),
            Self.isSafeIDStatic(rid), tok.count >= 16
@@ -899,6 +929,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         queue.sync {
             isStopped = true
             listeningPortStorage = 0
+            updateAtomicRuntimeState(port: 0, running: false)
             lastAdvertisementRefreshAt = .distantPast
             onListenerFailedStorage = nil
             listener?.stateUpdateHandler = nil
@@ -913,6 +944,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             }
             connections.removeAll(keepingCapacity: false)
             wsClientsByRoom.removeAll(keepingCapacity: false)
+            refreshAtomicConnectedPeerDeviceIDs()
             rooms.removeAll(keepingCapacity: false)
             if let paired = pairedRoom {
                 rooms[paired.roomID] = LANRoomState(roomID: paired.roomID, authToken: paired.authToken)
@@ -971,6 +1003,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             if sharedFiles.count > 64 {
                 sharedFiles.removeLast(sharedFiles.count - 64)
             }
+            self.broadcastTransferChanged()
             return created
         }
 
@@ -985,6 +1018,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                     guard let self, let idx = self.sharedFiles.firstIndex(where: { $0.id == itemID }) else { return }
                     self.sharedFiles[idx].size = totalBytes
                     self.sharedFiles[idx].fileCount = totalCount
+                    self.broadcastTransferChanged()
                 }
             }
         }
@@ -993,13 +1027,19 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
     public func removeSharedFile(id: String) {
         queue.async {
+            let before = self.sharedFiles.count
             self.sharedFiles.removeAll { $0.id == id }
+            if self.sharedFiles.count != before {
+                self.broadcastTransferChanged()
+            }
         }
     }
 
     public func clearSharedFiles() {
         queue.async {
+            guard !self.sharedFiles.isEmpty else { return }
             self.sharedFiles.removeAll(keepingCapacity: false)
+            self.broadcastTransferChanged()
         }
     }
 
@@ -1225,6 +1265,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                         self.listeningPortStorage = bound
                         self.startedAt = Date()
                         self.isStopped = false
+                        self.updateAtomicRuntimeState(port: bound, running: self.listener != nil)
                         self.startMaintenanceTimerAndCleanupOrphans()
                         resumeBox.resume(.success(bound))
                     case .failed(let error):
@@ -1233,6 +1274,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                         if wasActiveListener {
                             self.listener = nil
                             self.listeningPortStorage = 0
+                            self.updateAtomicRuntimeState(port: 0, running: false)
                         }
                         resumeBox.resume(.failure(error))
                         if wasActiveListener && resumeBox.didBecomeReady && !self.isStopped,
@@ -1302,6 +1344,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         connections.removeValue(forKey: client.id)
         if let roomID = client.wsRoomID {
             wsClientsByRoom[roomID]?.removeValue(forKey: client.id)
+            refreshAtomicConnectedPeerDeviceIDs()
             let remaining = wsClientsByRoom[roomID]?.count ?? 0
             if remaining == 0 {
                 wsClientsByRoom.removeValue(forKey: roomID)
@@ -1483,6 +1526,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         var roomSet = wsClientsByRoom[roomID] ?? [:]
         roomSet[client.id] = client
         wsClientsByRoom[roomID] = roomSet
+        refreshAtomicConnectedPeerDeviceIDs()
         let peers = roomSet.count
 
         let sinceSeq = Int64(req.query["since"] ?? "0") ?? 0
@@ -1667,19 +1711,34 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         let fileURL = blobFileURL(roomID: roomID, blobID: blobID)
         switch req.method {
         case "PUT", "POST":
-            do {
-                try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try req.body.write(to: fileURL, options: .atomic)
-                client.sendJSON(status: 200, object: ["blobId": blobID, "size": req.body.count])
-            } catch {
-                client.sendHTTP(status: 500, reason: "Internal Server Error", contentType: "text/plain", body: Data("write failed".utf8))
+            let body = req.body
+            transferIOQueue.async { [weak self] in
+                do {
+                    try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try body.write(to: fileURL, options: .atomic)
+                    self?.queue.async {
+                        guard !client.isClosed else { return }
+                        client.sendJSON(status: 200, object: ["blobId": blobID, "size": body.count])
+                    }
+                } catch {
+                    self?.queue.async {
+                        guard !client.isClosed else { return }
+                        client.sendHTTP(status: 500, reason: "Internal Server Error", contentType: "text/plain", body: Data("write failed".utf8))
+                    }
+                }
             }
         case "GET":
-            guard let data = try? Data(contentsOf: fileURL) else {
-                client.sendHTTP(status: 404, reason: "Not Found", contentType: "text/plain", body: Data("not found".utf8))
-                return
+            transferIOQueue.async { [weak self] in
+                let loaded = try? Data(contentsOf: fileURL)
+                self?.queue.async {
+                    guard !client.isClosed else { return }
+                    guard let data = loaded else {
+                        client.sendHTTP(status: 404, reason: "Not Found", contentType: "text/plain", body: Data("not found".utf8))
+                        return
+                    }
+                    client.sendHTTP(status: 200, reason: "OK", contentType: "application/octet-stream", body: data)
+                }
             }
-            client.sendHTTP(status: 200, reason: "OK", contentType: "application/octet-stream", body: data)
         default:
             client.sendHTTP(status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data())
         }
@@ -1969,7 +2028,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                     )
                 }
             }
-            let boundsOK = LANStreamingZipWriter.validateZip32Bounds(entries: entries)
+            let zipEntries = entries
+            let boundsOK = LANStreamingZipWriter.validateZip32Bounds(entries: zipEntries)
             self?.queue.async { [weak self] in
                 guard let self, !client.isClosed else { return }
                 guard boundsOK else {
@@ -1980,7 +2040,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
                     client.sendJSON(status: 503, object: ["ok": false, "error": "too many concurrent stream transfers"])
                     return
                 }
-                self.streamZipEntries(entries, zipName: zipName, on: client)
+                self.streamZipEntries(zipEntries, zipName: zipName, on: client)
             }
         }
     }
@@ -2577,8 +2637,8 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
             )
         }
 
-        func sendPulledSnapshot(_ snap: LANShortcutClipboardSnapshot) {
-            let fp = Self.computeShortcutFingerprint(contentType: snap.contentType, data: snap.data)
+        func sendPulledSnapshot(_ snap: LANShortcutClipboardSnapshot, precomputedFP: LANShortcutFingerprint? = nil) {
+            let fp = precomputedFP ?? Self.computeShortcutFingerprint(contentType: snap.contentType, data: snap.data)
             updateLastSyncedFingerprint(roomID: roomID, fingerprint: fp)
             client.sendHTTP(
                 status: 200,
@@ -2619,7 +2679,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         // 2) 手机剪贴板为空 → 若 Mac 有内容则直接拉取
         guard let clientItem else {
             if let serverLatest {
-                sendPulledSnapshot(serverLatest)
+                sendPulledSnapshot(serverLatest, precomputedFP: serverFP)
             } else {
                 sendSyncedSentinel(action: "noop")
             }
@@ -2641,14 +2701,14 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
 
         // 5) 手机剪贴板自上次同步后未变化 → Mac 有新内容，直接拉取到手机
         if let lastSynced, clientItem.fingerprint.matches(lastSynced) {
-            sendPulledSnapshot(serverLatest)
+            sendPulledSnapshot(serverLatest, precomputedFP: serverFP)
             return
         }
 
         // 6) 首次同步且 Mac 在最近 60 秒内刚产生新截图/复制 → 优先拉取 Mac 最新内容
         let nowMs = Self.epochMsNow()
         if lastSynced == nil, serverLatest.createdAtMs > 0, (nowMs - serverLatest.createdAtMs) <= 60_000 {
-            sendPulledSnapshot(serverLatest)
+            sendPulledSnapshot(serverLatest, precomputedFP: serverFP)
             return
         }
 
@@ -2902,11 +2962,21 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     }
 
     private static func computeImageAverageHash(_ data: Data) -> (hash: UInt64, width: Int, height: Int)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        var width = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        var height = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: 32,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { return nil }
-        let width = cgImage.width
-        let height = cgImage.height
+        if width <= 0 { width = cgImage.width }
+        if height <= 0 { height = cgImage.height }
         guard width > 0, height > 0 else { return nil }
 
         var pixels = [UInt8](repeating: 0, count: 64)
@@ -3235,6 +3305,17 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
         }
     }
 
+    private func broadcastTransferChanged() {
+        guard !wsClientsByRoom.isEmpty else { return }
+        let msg = LANWSOutbound(type: "transfer_changed", seq: nil, peers: nil, item: nil, items: nil, ts: Self.epochMsNow())
+        guard let payload = try? JSONEncoder().encode(msg) else { return }
+        for roomClients in wsClientsByRoom.values {
+            for client in roomClients.values {
+                client.sendWSText(payload)
+            }
+        }
+    }
+
     private func extractRoomAndToken(from req: LANHTTPRequest) -> (String, String) {
         let room = req.header("x-sync-room") ?? req.query["room"] ?? ""
         var token = ""
@@ -3490,7 +3571,17 @@ private final class LANConnection: @unchecked Sendable {
     private weak var server: ShelfLANRelayServer?
     private let queue: DispatchQueue
 
+    private struct PendingHTTPHeader {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let bodyStart: Int
+        let contentLength: Int
+    }
+
     private var buffer = Data()
+    private var pendingHTTPHeader: PendingHTTPHeader?
     private var isWebSocket = false
     fileprivate private(set) var isClosed = false
     private var fragmentedOpcode: UInt8 = 0
@@ -3519,7 +3610,10 @@ private final class LANConnection: @unchecked Sendable {
 
     private func resetIdleTimer(seconds: TimeInterval = 45) {
         guard !isClosed, !isWebSocket else { return }
-        idleTimer?.cancel()
+        if let existing = idleTimer {
+            existing.schedule(deadline: .now() + seconds)
+            return
+        }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + seconds)
         timer.setEventHandler { [weak self] in
@@ -3552,6 +3646,7 @@ private final class LANConnection: @unchecked Sendable {
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        pendingHTTPHeader = nil
         cancelIdleTimer()
         if let upload = streamingUpload {
             streamingUpload = nil
@@ -3773,9 +3868,14 @@ private final class LANConnection: @unchecked Sendable {
             "Referrer-Policy: no-referrer\r\n" +
             extraLines +
             "Connection: close\r\n\r\n"
-        var packet = Data(head.utf8)
-        packet.append(body)
-        sendAndClose(packet)
+        let headData = Data(head.utf8)
+        if body.isEmpty {
+            sendAndClose(headData)
+        } else {
+            guard !isClosed else { return }
+            connection.send(content: headData, completion: .contentProcessed { _ in })
+            sendAndClose(body)
+        }
     }
 
     private func sendAndClose(_ data: Data) {
@@ -3839,6 +3939,29 @@ private final class LANConnection: @unchecked Sendable {
     }
 
     private func tryParseHTTPRequest() {
+        if let pending = pendingHTTPHeader {
+            guard buffer.count - pending.bodyStart >= pending.contentLength else {
+                return // 等待剩余 HTTP Body（复用已解析的请求头）
+            }
+            pendingHTTPHeader = nil
+            let body = pending.contentLength > 0
+                ? buffer.subdata(in: pending.bodyStart..<(pending.bodyStart + pending.contentLength))
+                : Data()
+            buffer.removeSubrange(buffer.startIndex..<(pending.bodyStart + pending.contentLength))
+            let req = LANHTTPRequest(
+                method: pending.method,
+                path: pending.path,
+                query: pending.query,
+                headers: pending.headers,
+                body: body
+            )
+            server?.handleHTTPRequest(req, on: self)
+            if isWebSocket, !buffer.isEmpty {
+                drainWebSocketFrames()
+            }
+            return
+        }
+
         let delimiter = Data("\r\n\r\n".utf8)
         guard let headerEndRange = buffer.range(of: delimiter) else {
             if buffer.count > 64 * 1024 { close() }
@@ -3925,6 +4048,14 @@ private final class LANConnection: @unchecked Sendable {
         let contentLength = Int(contentLength64)
 
         guard buffer.count - bodyStart >= contentLength else {
+            pendingHTTPHeader = PendingHTTPHeader(
+                method: method,
+                path: path,
+                query: query,
+                headers: headers,
+                bodyStart: bodyStart,
+                contentLength: contentLength
+            )
             return // 等待剩余 HTTP Body
         }
 

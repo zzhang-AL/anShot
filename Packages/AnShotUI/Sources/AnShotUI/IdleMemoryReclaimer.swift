@@ -125,24 +125,8 @@ final class IdleMemoryReclaimer {
     }
 
     /// 线程安全的全区堆页压力释放实现（可安全运行于后台 `.utility` 线程）。
+    /// Darwin `malloc_zone_pressure_relief(nil, 0)` 本身即遍历进程全部已注册 malloc zone，无需再做二次全区扫描。
     nonisolated static func reliefAllMallocZones() -> Int {
-        var totalReclaimed = malloc_zone_pressure_relief(nil, 0)
-        // 遍历本进程全部 malloc zone（含 QuartzCore 等高碎片子 zone）；
-        // 注意：task == mach_task_self_ 且 reader == nil 时系统返回内部缓冲区，不得对其 vm_deallocate。
-        var zonesPtr: UnsafeMutablePointer<vm_address_t>?
-        var zoneCount: UInt32 = 0
-        if malloc_get_all_zones(mach_task_self_, nil, &zonesPtr, &zoneCount) == KERN_SUCCESS,
-           let zonesPtr,
-           zoneCount > 0
-        {
-            for idx in 0..<Int(zoneCount) {
-                let rawAddress = zonesPtr[idx]
-                guard rawAddress != 0,
-                      let zone = UnsafeMutablePointer<malloc_zone_t>(bitPattern: UInt(rawAddress))
-                else { continue }
-                totalReclaimed += malloc_zone_pressure_relief(zone, 0)
-            }
-        }
-        return totalReclaimed
+        malloc_zone_pressure_relief(nil, 0)
     }
 }

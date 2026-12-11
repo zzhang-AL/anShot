@@ -914,6 +914,9 @@
         itemsById: new Map(),
         blobUrls: new Map(),
         fetchingBlobs: new Set(),
+        blobQueue: [],
+        activeBlobFetches: 0,
+        renderScheduled: false,
         sharedPollTimer: null,
         uploadQueue: [],
         uploading: false,
@@ -994,6 +997,9 @@
         workbench.blobUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (_) {} });
         workbench.blobUrls.clear();
         workbench.fetchingBlobs.clear();
+        workbench.blobQueue.length = 0;
+        workbench.activeBlobFetches = 0;
+        workbench.renderScheduled = false;
         state.sessionEpoch += 1;
         if (state.prepareAbortCtrl) {
           try { state.prepareAbortCtrl.abort(); } catch (_) {}
@@ -1031,9 +1037,11 @@
           lanTransferCard.classList.remove('hidden');
           refreshSharedFiles();
           if (!workbench.sharedPollTimer) {
+            // WS 在线时由服务端 transfer_changed 推送驱动刷新；仅断线兜底按 15s 低频轮询（消除 4s 轮询风暴）
             workbench.sharedPollTimer = setInterval(() => {
-              if (activeMainMode === 'web' && !document.hidden) refreshSharedFiles();
-            }, 4000);
+              const wsOpen = workbench.ws && workbench.ws.readyState === WebSocket.OPEN;
+              if (activeMainMode === 'web' && !document.hidden && !wsOpen) refreshSharedFiles();
+            }, 15000);
           }
         }
         if (workbench.started) return;
@@ -1089,21 +1097,27 @@
             if (typeof msg.peers === 'number' && msg.peers > 0) {
               setWsBadge('已连接 · ' + msg.peers + ' 台在线', 'green');
             }
+            if (msg.type === 'transfer_changed') {
+              if (state.lanFileTransfer && activeMainMode === 'web') refreshSharedFiles();
+              return;
+            }
             // 三端握手首帧均为 type="hello"（含历史 items），增量同步帧为 type="snapshot"
             if ((msg.type === 'hello' || msg.type === 'snapshot') && Array.isArray(msg.items)) {
               for (const env of msg.items) {
-                await ingestEnvelope(env);
+                await ingestEnvelope(env, true);
               }
+              pruneFeedItemsIfNeeded();
+              enqueuePendingVisibleBlobs();
               if (typeof msg.seq === 'number' && msg.seq > workbench.lastSeq) {
                 workbench.lastSeq = msg.seq;
               }
-              renderFeed();
+              scheduleRenderFeed();
             } else if ((msg.type === 'event' || msg.type === 'ack') && msg.item) {
-              await ingestEnvelope(msg.item);
+              await ingestEnvelope(msg.item, false);
               if (typeof msg.seq === 'number' && msg.seq > workbench.lastSeq) {
                 workbench.lastSeq = msg.seq;
               }
-              renderFeed();
+              scheduleRenderFeed();
             }
           } catch (_) {}
         };
@@ -1129,7 +1143,45 @@
         workbench.reconnectTimer = setTimeout(connectWebSocket, delay);
       }
 
-      async function ingestEnvelope(env) {
+      function pruneFeedItemsIfNeeded() {
+        // 仅保留最近 40 条并及时释放被淘汰图片的 ObjectURL，防止移动端内存持续上涨
+        if (workbench.itemsById.size <= 40) return;
+        const ordered = Array.from(workbench.itemsById.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+        for (let i = 40; i < ordered.length; i++) {
+          const dropped = ordered[i];
+          workbench.itemsById.delete(dropped.id);
+          if (dropped.blobId) revokeUnusedBlobUrl(dropped.blobId);
+        }
+      }
+
+      function enqueuePendingVisibleBlobs() {
+        const ordered = Array.from(workbench.itemsById.values())
+          .sort((a, b) => (b.createdAtMs - a.createdAtMs) || (b.seq - a.seq));
+        let queued = 0;
+        for (const it of ordered) {
+          if (it.kind === 'image' && it.blobId && !workbench.blobUrls.has(it.blobId)) {
+            ensureDecryptedBlobUrl(it);
+            queued += 1;
+            if (queued >= 20) break;
+          }
+        }
+      }
+
+      function scheduleRenderFeed() {
+        if (workbench.renderScheduled) return;
+        workbench.renderScheduled = true;
+        const flush = () => {
+          workbench.renderScheduled = false;
+          renderFeed();
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(flush);
+        } else {
+          setTimeout(flush, 16);
+        }
+      }
+
+      async function ingestEnvelope(env, batchMode) {
         if (!env || !env.id) return;
         const envId = String(env.id);
         if (typeof env.seq === 'number' && env.seq > workbench.lastSeq) {
@@ -1178,43 +1230,56 @@
         if (prev && prev.blobId && prev.blobId !== entry.blobId) {
           revokeUnusedBlobUrl(prev.blobId);
         }
-        // 仅保留最近 40 条并及时释放被淘汰图片的 ObjectURL，防止移动端内存持续上涨
-        if (workbench.itemsById.size > 40) {
-          const ordered = Array.from(workbench.itemsById.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
-          for (let i = 40; i < ordered.length; i++) {
-            const dropped = ordered[i];
-            workbench.itemsById.delete(dropped.id);
-            if (dropped.blobId) revokeUnusedBlobUrl(dropped.blobId);
+        if (!batchMode) {
+          pruneFeedItemsIfNeeded();
+          if (entry.kind === 'image' && entry.blobId) {
+            ensureDecryptedBlobUrl(entry);
           }
-        }
-        if (entry.kind === 'image' && entry.blobId) {
-          ensureDecryptedBlobUrl(entry);
         }
       }
 
-      async function ensureDecryptedBlobUrl(entry) {
+      function ensureDecryptedBlobUrl(entry) {
         const key = entry.blobId;
         if (!key || workbench.blobUrls.has(key) || workbench.fetchingBlobs.has(key)) return;
         workbench.fetchingBlobs.add(key);
-        try {
-          const resp = await fetch('./api/v1/blobs/' + encodeURIComponent(key), {
-            headers: authHeaders(),
-            cache: 'no-store',
-          });
-          if (!resp.ok) return;
-          const rawBytes = new Uint8Array(await resp.arrayBuffer());
-          const plainBytes = entry.encrypted
-            ? await window.AnShotCrypto.decryptBytes(state.derivedKeys, rawBytes)
-            : rawBytes;
-          const rawMime = String(entry.mime || '').split(';')[0].trim().toLowerCase();
-          const safeMime = SAFE_INLINE_IMAGE_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
-          const blob = new Blob([plainBytes], { type: safeMime });
-          const objUrl = URL.createObjectURL(blob);
-          storeBlobUrl(key, objUrl);
-          renderFeed();
-        } catch (_) {
-        } finally {
-          workbench.fetchingBlobs.delete(key);
+        workbench.blobQueue.push(entry);
+        drainBlobFetchQueue();
+      }
+
+      function drainBlobFetchQueue() {
+        const MAX_CONCURRENT_BLOBS = 3;
+        while (workbench.activeBlobFetches < MAX_CONCURRENT_BLOBS && workbench.blobQueue.length > 0) {
+          const entry = workbench.blobQueue.shift();
+          const key = entry.blobId;
+          if (!key || !workbench.itemsById.has(entry.id) || workbench.blobUrls.has(key)) {
+            workbench.fetchingBlobs.delete(key);
+            continue;
+          }
+          workbench.activeBlobFetches += 1;
+          (async () => {
+            try {
+              const resp = await fetch('./api/v1/blobs/' + encodeURIComponent(key), {
+                headers: authHeaders(),
+                cache: 'no-store',
+              });
+              if (!resp.ok) return;
+              const rawBytes = new Uint8Array(await resp.arrayBuffer());
+              const plainBytes = entry.encrypted
+                ? await window.AnShotCrypto.decryptBytes(state.derivedKeys, rawBytes)
+                : rawBytes;
+              const rawMime = String(entry.mime || '').split(';')[0].trim().toLowerCase();
+              const safeMime = SAFE_INLINE_IMAGE_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
+              const blob = new Blob([plainBytes], { type: safeMime });
+              const objUrl = URL.createObjectURL(blob);
+              storeBlobUrl(key, objUrl);
+              scheduleRenderFeed();
+            } catch (_) {
+            } finally {
+              workbench.fetchingBlobs.delete(key);
+              workbench.activeBlobFetches -= 1;
+              drainBlobFetchQueue();
+            }
+          })();
         }
       }
 

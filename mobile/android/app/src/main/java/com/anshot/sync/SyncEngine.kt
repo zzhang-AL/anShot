@@ -74,10 +74,18 @@ class SyncEngine(private val appContext: Context) {
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
+    private val defaultHttpClient: OkHttpClient = client.newBuilder()
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(0, TimeUnit.MILLISECONDS)
+        .build()
+
     private val lanClientCacheLock = Any()
     private var cachedLanNetwork: android.net.Network? = null
     private var cachedLocalWifiIp: String? = null
     private var cachedLanClient: OkHttpClient? = null
+    private var cachedLanHttpClient: OkHttpClient? = null
     private var cachedLanRouteAtMs: Long = 0L
 
     private fun invalidateLanClientCache() {
@@ -85,6 +93,7 @@ class SyncEngine(private val appContext: Context) {
             cachedLanNetwork = null
             cachedLocalWifiIp = null
             cachedLanClient = null
+            cachedLanHttpClient = null
             cachedLanRouteAtMs = 0L
         }
     }
@@ -110,6 +119,14 @@ class SyncEngine(private val appContext: Context) {
                     } else {
                         null
                     }
+                    cachedLanHttpClient = cachedLanClient?.let {
+                        it.newBuilder()
+                            .readTimeout(15, TimeUnit.SECONDS)
+                            .writeTimeout(15, TimeUnit.SECONDS)
+                            .callTimeout(20, TimeUnit.SECONDS)
+                            .pingInterval(0, TimeUnit.MILLISECONDS)
+                            .build()
+                    }
                 }
                 cachedLocalWifiIp = freshWifiIp
                 cachedLanRouteAtMs = now
@@ -122,6 +139,11 @@ class SyncEngine(private val appContext: Context) {
 
     private fun httpClientForUrl(baseUrl: String): OkHttpClient {
         val base = clientForUrl(baseUrl)
+        if (base === client) return defaultHttpClient
+        synchronized(lanClientCacheLock) {
+            val cached = cachedLanHttpClient
+            if (cached != null && base === cachedLanClient) return cached
+        }
         return base.newBuilder()
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
@@ -1761,9 +1783,11 @@ class SyncEngine(private val appContext: Context) {
                 }
                 currentPeers = computeTotalPeers()
                 val items = msg.optJSONArray("items") ?: JSONArray()
-                for (i in 0 until items.length()) {
-                    items.optJSONObject(i)?.let {
-                        applyRemoteEnvelope(it, allowAutoWriteClipboard = false, fromFallback = fromFallback)
+                SyncRepository.runBatch {
+                    for (i in 0 until items.length()) {
+                        items.optJSONObject(i)?.let {
+                            applyRemoteEnvelope(it, allowAutoWriteClipboard = false, fromFallback = fromFallback)
+                        }
                     }
                 }
                 SyncRepository.latestContentDigest()?.let { topDigest ->
@@ -1777,9 +1801,11 @@ class SyncEngine(private val appContext: Context) {
             "reconcile" -> {
                 currentPeers = computeTotalPeers()
                 val items = msg.optJSONArray("items") ?: JSONArray()
-                for (i in 0 until items.length()) {
-                    items.optJSONObject(i)?.let {
-                        applyRemoteEnvelope(it, allowAutoWriteClipboard = false, fromFallback = fromFallback)
+                SyncRepository.runBatch {
+                    for (i in 0 until items.length()) {
+                        items.optJSONObject(i)?.let {
+                            applyRemoteEnvelope(it, allowAutoWriteClipboard = false, fromFallback = fromFallback)
+                        }
                     }
                 }
                 val missing = msg.optJSONArray("missingIds")

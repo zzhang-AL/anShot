@@ -303,19 +303,13 @@ public enum RecordingService {
         }
     }
 
-    /// 以排他占位方式把录制产物落盘到目标路径（绝不覆盖已有文件与保留路径）。
+    /// 以排他占位方式把录制产物零拷贝原子搬运到目标路径（绝不覆盖已有文件与保留路径）。
     static func saveRecordingExclusively(
         from sourceURL: URL,
         to savePath: String,
         reservedPaths: Set<String> = []
     ) throws -> URL {
-        let data: Data
-        do {
-            data = try Data(contentsOf: sourceURL, options: [.mappedIfSafe])
-        } catch {
-            throw AutomationError.outputFailed("读取录制产物失败：\(error.localizedDescription)")
-        }
-        return try CaptureService.save(data, to: savePath, reservedPaths: reservedPaths)
+        try CaptureService.moveExclusively(from: sourceURL, to: savePath, reservedPaths: reservedPaths)
     }
 
     static func defaultOutputPath(format: RecordingOutputFormat, now: Date = Date()) -> String {

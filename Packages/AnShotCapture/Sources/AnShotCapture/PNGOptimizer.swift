@@ -16,6 +16,7 @@
 
 import AnShotCore
 import Foundation
+import os
 
 /// 无损 PNG 精压结果。
 public enum PNGOptimizationOutcome: Equatable, Sendable {
@@ -79,7 +80,7 @@ public enum PNGOptimizer {
             return
         }
         Task.detached(priority: .utility) {
-            _ = optimizeFileInPlace(
+            _ = await optimizeFileInPlaceAsync(
                 at: fileURL,
                 executableURL: executable,
                 timeoutSeconds: timeoutSeconds
@@ -192,7 +193,167 @@ public enum PNGOptimizer {
         return optimized
     }
 
+    /// 异步非阻塞对磁盘 PNG 文件执行精压与原子替换（不占用 Swift Concurrency 协作线程池等待子进程）。
+    @discardableResult
+    public static func optimizeFileInPlaceAsync(
+        at fileURL: URL,
+        executableURL: URL? = nil,
+        timeoutSeconds: TimeInterval = defaultTimeoutSeconds
+    ) async -> PNGOptimizationOutcome {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else {
+            return .skipped(reason: "源文件不存在")
+        }
+        guard let binary = executableURL ?? locateExecutable() else {
+            return .skipped(reason: "未检测到 oxipng 可执行文件")
+        }
+        guard let originalData = try? Data(contentsOf: fileURL), !originalData.isEmpty else {
+            return .skipped(reason: "无法读取源 PNG")
+        }
+        let originalPHYS = extractPNGChunkPayload(named: "pHYs", from: originalData)
+
+        let directory = fileURL.deletingLastPathComponent()
+        let tempURL = directory.appendingPathComponent(".\(fileURL.lastPathComponent).oxipng-\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tempURL) }
+
+        let exitStatus = await runOxipngAsync(
+            executableURL: binary,
+            inputURL: fileURL,
+            outputURL: tempURL,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard exitStatus == 0 else {
+            return .skipped(reason: "oxipng 执行未成功（退出码 \(exitStatus)）")
+        }
+        guard let optimizedData = try? Data(contentsOf: tempURL),
+              !optimizedData.isEmpty,
+              isValidPNGSignature(optimizedData) else {
+            return .skipped(reason: "精压临时文件无效")
+        }
+        guard optimizedData.count < originalData.count else {
+            return .skipped(reason: "精压后体积未缩减")
+        }
+        if let originalPHYS {
+            let optimizedPHYS = extractPNGChunkPayload(named: "pHYs", from: optimizedData)
+            guard optimizedPHYS == originalPHYS else {
+                return .skipped(reason: "精压结果丢失或篡改了 pHYs 分辨率信息")
+            }
+        }
+
+        do {
+            _ = try fm.replaceItemAt(
+                fileURL,
+                withItemAt: tempURL,
+                backupItemName: nil,
+                options: [.usingNewMetadataOnly]
+            )
+            return .optimized(originalBytes: originalData.count, optimizedBytes: optimizedData.count)
+        } catch {
+            return .skipped(reason: "原子替换失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 异步非阻塞对内存中的 PNG 数据执行精压（供后台剪贴板二次优化使用，不阻塞协作线程池）。
+    public static func optimizeDataAsync(
+        _ pngData: Data,
+        executableURL: URL? = nil,
+        timeoutSeconds: TimeInterval = defaultTimeoutSeconds
+    ) async -> Data? {
+        guard !pngData.isEmpty, isValidPNGSignature(pngData) else { return nil }
+        guard let binary = executableURL ?? locateExecutable() else { return nil }
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+        let token = UUID().uuidString
+        let inputURL = tempDir.appendingPathComponent("anshot-in-\(token).png")
+        let outputURL = tempDir.appendingPathComponent("anshot-out-\(token).png")
+        defer {
+            try? fm.removeItem(at: inputURL)
+            try? fm.removeItem(at: outputURL)
+        }
+
+        do {
+            try pngData.write(to: inputURL, options: .atomic)
+        } catch {
+            return nil
+        }
+
+        let status = await runOxipngAsync(
+            executableURL: binary,
+            inputURL: inputURL,
+            outputURL: outputURL,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard status == 0,
+              let optimized = try? Data(contentsOf: outputURL),
+              isValidPNGSignature(optimized),
+              optimized.count < pngData.count else {
+            return nil
+        }
+        if let originalPHYS = extractPNGChunkPayload(named: "pHYs", from: pngData) {
+            guard extractPNGChunkPayload(named: "pHYs", from: optimized) == originalPHYS else {
+                return nil
+            }
+        }
+        return optimized
+    }
+
     // MARK: - 内部工具：进程执行与 PNG Chunk 校验
+
+    private static func runOxipngAsync(
+        executableURL: URL,
+        inputURL: URL,
+        outputURL: URL,
+        timeoutSeconds: TimeInterval
+    ) async -> Int32 {
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = [
+            "-o", "4",
+            "--strip", "safe",
+            "--quiet",
+            "--out", outputURL.path,
+            inputURL.path,
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        let timeout = max(0.5, timeoutSeconds)
+        return await withCheckedContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+
+            let resumeOnce: @Sendable (Int32) -> Void = { status in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                guard shouldResume else { return }
+                timer.cancel()
+                continuation.resume(returning: status)
+            }
+
+            process.terminationHandler = { proc in
+                resumeOnce(proc.terminationStatus)
+            }
+
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler {
+                if process.isRunning {
+                    process.terminate()
+                }
+                resumeOnce(-2)
+            }
+            timer.resume()
+
+            do {
+                try process.run()
+            } catch {
+                resumeOnce(-1)
+            }
+        }
+    }
 
     private static func runOxipng(
         executableURL: URL,

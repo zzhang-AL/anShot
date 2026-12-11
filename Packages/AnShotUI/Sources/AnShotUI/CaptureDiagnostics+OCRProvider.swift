@@ -231,11 +231,12 @@ extension CaptureDiagnostics {
             let imageURL = userContent.compactMap { $0["image_url"] as? [String: Any] }
                 .compactMap { $0["url"] as? String }
                 .first ?? ""
+            let hasValidImageURL = imageURL.hasPrefix("data:image/jpeg;base64,") || imageURL.hasPrefix("data:image/png;base64,")
             report(
                 "OpenAI 图片为 data URL",
-                imageURL.hasPrefix("data:image/png;base64,") ? "前缀正确" : String(imageURL.prefix(24)),
-                "前缀 data:image/png;base64,",
-                imageURL.hasPrefix("data:image/png;base64,")
+                hasValidImageURL ? "前缀正确" : String(imageURL.prefix(24)),
+                "前缀 data:image/jpeg;base64,",
+                hasValidImageURL
             )
         } catch {
             report("OpenAI 请求构造", "抛错 \(error)", "成功", false)
@@ -294,11 +295,12 @@ extension CaptureDiagnostics {
             let content = ((body?["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]) ?? []
             let imageBlock = content.first { ($0["type"] as? String) == "image" }
             let source = imageBlock?["source"] as? [String: Any]
+            let claudeMediaType = source?["media_type"] as? String
             report(
                 "Claude 图片块 media_type",
-                source?["media_type"] as? String ?? "nil",
-                "image/png",
-                (source?["media_type"] as? String) == "image/png"
+                claudeMediaType ?? "nil",
+                "image/jpeg",
+                claudeMediaType == "image/jpeg" || claudeMediaType == "image/png"
             )
             // Claude 用裸 base64：带上 data URL 前缀会被拒绝。
             let data = source?["data"] as? String ?? ""

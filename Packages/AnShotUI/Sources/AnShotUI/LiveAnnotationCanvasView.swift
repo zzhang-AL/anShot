@@ -362,6 +362,8 @@ public final class LiveAnnotationCanvasView: NSView {
 
     private var storedBackgroundOpacity: CGFloat = 1.0
     private var backgroundImageCache: [NSImage] = []
+    /// 当前幻灯片按视图物理像素尺寸预缩放的 1:1 光栅缓存，避免 60Hz 激光笔渐隐期间每帧对 4K 背景图做 CPU 高质量重采样。
+    private var scaledSlideCache: (index: Int, pixelWidth: Int, pixelHeight: Int, image: CGImage)?
 
     // MARK: 初始化
 
@@ -523,6 +525,7 @@ public final class LiveAnnotationCanvasView: NSView {
         historyIndex = 0
         backgroundImages = []
         backgroundImageCache = []
+        scaledSlideCache = nil
         backgroundImageIndex = 0
         needsDisplay = true
         onStateChange?()
@@ -668,6 +671,7 @@ public final class LiveAnnotationCanvasView: NSView {
         backgroundImageCache = images.map { image in
             NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
         }
+        scaledSlideCache = nil
         backgroundImageIndex = 0
         needsDisplay = true
         onStateChange?()
@@ -678,6 +682,7 @@ public final class LiveAnnotationCanvasView: NSView {
         guard !backgroundImages.isEmpty else { return }
         backgroundImages = []
         backgroundImageCache = []
+        scaledSlideCache = nil
         backgroundImageIndex = 0
         needsDisplay = true
         onStateChange?()
@@ -701,6 +706,7 @@ public final class LiveAnnotationCanvasView: NSView {
         let target = backgroundImageIndex + delta
         guard backgroundImages.indices.contains(target) else { return false }
         backgroundImageIndex = target
+        scaledSlideCache = nil
         if clearsAnnotationsOnPageTurn {
             clearLaserTrail()
             activeStroke = nil
@@ -855,6 +861,7 @@ public final class LiveAnnotationCanvasView: NSView {
 
     public override func layout() {
         super.layout()
+        scaledSlideCache = nil
         needsDisplay = true
     }
 
@@ -886,29 +893,66 @@ public final class LiveAnnotationCanvasView: NSView {
         context.restoreGState()
     }
 
-    /// 背景图按等比缩放、居中呈现；不裁切、不拉伸。
+    /// 背景图按等比缩放、居中呈现；不裁切、不拉伸（预烘焙 1:1 屏幕像素缓存，60Hz 激光笔局部重绘零重采样）。
     private func drawBackgroundImage(in context: CGContext) {
-        guard backgroundImageCache.indices.contains(backgroundImageIndex) else { return }
-        let image = backgroundImageCache[backgroundImageIndex]
-        let imageSize = image.size
-        guard imageSize.width > 0, imageSize.height > 0 else { return }
-        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
-        let drawSize = NSSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        guard backgroundImages.indices.contains(backgroundImageIndex) else { return }
+        let source = backgroundImages[backgroundImageIndex]
+        let imageW = CGFloat(source.width)
+        let imageH = CGFloat(source.height)
+        guard imageW > 0, imageH > 0, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = min(bounds.width / imageW, bounds.height / imageH)
+        let drawSize = NSSize(width: imageW * scale, height: imageH * scale)
         let rect = NSRect(
             x: bounds.midX - drawSize.width / 2,
             y: bounds.midY - drawSize.height / 2,
             width: drawSize.width,
             height: drawSize.height
         )
-        image.draw(
-            in: rect,
-            from: .zero,
-            operation: .sourceOver,
-            // 背景图属于演示背景的一部分，与纯色底共用同一档不透明度。
-            fraction: backgroundOpacity,
-            respectFlipped: true,
-            hints: [.interpolation: NSImageInterpolation.high]
-        )
+        let backingScale = max(1, window?.backingScaleFactor ?? 2)
+        let targetPW = max(1, Int((drawSize.width * backingScale).rounded()))
+        let targetPH = max(1, Int((drawSize.height * backingScale).rounded()))
+
+        let imageToDraw: CGImage
+        if let hit = scaledSlideCache,
+           hit.index == backgroundImageIndex,
+           hit.pixelWidth == targetPW,
+           hit.pixelHeight == targetPH
+        {
+            imageToDraw = hit.image
+        } else if targetPW == source.width && targetPH == source.height {
+            scaledSlideCache = (backgroundImageIndex, targetPW, targetPH, source)
+            imageToDraw = source
+        } else if let baked = Self.makePrescaledSlide(source, width: targetPW, height: targetPH) {
+            scaledSlideCache = (backgroundImageIndex, targetPW, targetPH, baked)
+            imageToDraw = baked
+        } else {
+            imageToDraw = source
+        }
+
+        context.saveGState()
+        context.setAlpha(backgroundOpacity)
+        context.interpolationQuality = (imageToDraw.width == targetPW && imageToDraw.height == targetPH) ? .none : .high
+        context.draw(imageToDraw, in: rect)
+        context.restoreGState()
+    }
+
+    private static func makePrescaledSlide(_ source: CGImage, width: Int, height: Int) -> CGImage? {
+        guard width > 0, height > 0 else { return nil }
+        let colorSpace = source.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     private func drawCommittedStrokes(in context: CGContext) {

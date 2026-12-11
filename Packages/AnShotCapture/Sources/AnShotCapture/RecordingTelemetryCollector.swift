@@ -38,6 +38,7 @@ public final class RecordingTelemetryCollector: Sendable {
         var timer: DispatchSourceTimer?
         var cursorKindTimer: DispatchSourceTimer?
         var isTimerSuspended = false
+        var isCursorKindTimerSuspended = false
         var globalClickToken: Any?
         var localClickToken: Any?
         var globalKeyToken: Any?
@@ -104,7 +105,12 @@ public final class RecordingTelemetryCollector: Sendable {
                 self.stateLock.withLock { $0.currentCursorKind = detected }
             }
             self.monitors.cursorKindTimer = kindTimer
-            kindTimer.resume()
+            if self.stateLock.withLock({ $0.isPaused }) {
+                self.monitors.isCursorKindTimerSuspended = true
+            } else {
+                self.monitors.isCursorKindTimerSuspended = false
+                kindTimer.resume()
+            }
 
             let clickMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
             self.monitors.globalClickToken = NSEvent.addGlobalMonitorForEvents(matching: clickMask) { [weak self] event in
@@ -145,7 +151,7 @@ public final class RecordingTelemetryCollector: Sendable {
         sampleCursorTick()
     }
 
-    /// 录制进入暂停：同时挂起 60Hz 光标采样定时器，暂停期间 0% CPU 唤醒。
+    /// 录制进入暂停：同时挂起 60Hz 光标采样与 15Hz 光标形态定时器，暂停期间 0% CPU 唤醒。
     public func notePaused(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let shouldSuspend = stateLock.withLock { state -> Bool in
             guard !state.isPaused else { return false }
@@ -159,10 +165,15 @@ public final class RecordingTelemetryCollector: Sendable {
                 self.monitors.isTimerSuspended = true
                 timer.suspend()
             }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let kindTimer = self.monitors.cursorKindTimer, !self.monitors.isCursorKindTimerSuspended else { return }
+                self.monitors.isCursorKindTimerSuspended = true
+                kindTimer.suspend()
+            }
         }
     }
 
-    /// 录制从暂停恢复：恢复 60Hz 光标采样定时器。
+    /// 录制从暂停恢复：恢复 60Hz 光标采样与 15Hz 光标形态定时器。
     public func noteResumed(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let shouldResume = stateLock.withLock { state -> Bool in
             guard state.isPaused else { return false }
@@ -178,6 +189,11 @@ public final class RecordingTelemetryCollector: Sendable {
                 guard let self, let timer = self.monitors.timer, self.monitors.isTimerSuspended else { return }
                 self.monitors.isTimerSuspended = false
                 timer.resume()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let kindTimer = self.monitors.cursorKindTimer, self.monitors.isCursorKindTimerSuspended else { return }
+                self.monitors.isCursorKindTimerSuspended = false
+                kindTimer.resume()
             }
         }
     }
@@ -268,6 +284,10 @@ public final class RecordingTelemetryCollector: Sendable {
 
         let removeTokens: @Sendable () -> Void = { [monitors = self.monitors] in
             if let kindTimer = monitors.cursorKindTimer {
+                if monitors.isCursorKindTimerSuspended {
+                    monitors.isCursorKindTimerSuspended = false
+                    kindTimer.resume()
+                }
                 kindTimer.cancel()
                 monitors.cursorKindTimer = nil
             }
@@ -420,7 +440,7 @@ public final class RecordingTelemetryCollector: Sendable {
     }
 }
 
-/// 轻量系统光标形态指纹识别器（主线程独占，零私有 API：图像签名 + 热区几何双重识别，兼容 Chromium/Electron/VSCode 自定义小手）。
+/// 轻量系统光标形态指纹识别器（主线程独占，零私有 API：引用/图像身份缓存 + 图像签名 + 热区几何双重识别）。
 @MainActor
 private enum SystemCursorKindProbe {
     private static let iBeamSignature: Data? = signature(for: .iBeam)
@@ -430,17 +450,53 @@ private enum SystemCursorKindProbe {
     private static let crosshairSignature: Data? = signature(for: .crosshair)
     private static let arrowSignature: Data? = signature(for: .arrow)
 
+    private static weak var lastCursorRef: NSCursor?
+    private static weak var lastImageRef: NSImage?
+    private static var lastHotSpot: CGPoint = .zero
+    private static var lastSize: CGSize = .zero
+    private static var lastResolvedKind: CursorIconKind = .arrow
+
     static func currentKind() -> CursorIconKind {
         guard let current = NSCursor.currentSystem else { return .arrow }
-        if let sig = signature(for: current) {
-            if sig == arrowSignature { return .arrow }
-            if sig == iBeamSignature { return .iBeam }
-            if sig == pointingHandSignature || sig == openHandSignature || sig == closedHandSignature {
-                return .pointingHand
-            }
-            if sig == crosshairSignature { return .crosshair }
+        if current === lastCursorRef {
+            return lastResolvedKind
         }
-        return inferKindFromGeometry(size: current.image.size, hotSpot: current.hotSpot)
+        // 标准系统光标引用快路径（0 TIFF 编码）
+        if current === NSCursor.arrow {
+            return cache(current, kind: .arrow)
+        }
+        if current === NSCursor.iBeam {
+            return cache(current, kind: .iBeam)
+        }
+        if current === NSCursor.pointingHand || current === NSCursor.openHand || current === NSCursor.closedHand {
+            return cache(current, kind: .pointingHand)
+        }
+        if current === NSCursor.crosshair {
+            return cache(current, kind: .crosshair)
+        }
+        let img = current.image
+        if img === lastImageRef && current.hotSpot == lastHotSpot && img.size == lastSize {
+            lastCursorRef = current
+            return lastResolvedKind
+        }
+        if let sig = signature(for: current) {
+            if sig == arrowSignature { return cache(current, kind: .arrow) }
+            if sig == iBeamSignature { return cache(current, kind: .iBeam) }
+            if sig == pointingHandSignature || sig == openHandSignature || sig == closedHandSignature {
+                return cache(current, kind: .pointingHand)
+            }
+            if sig == crosshairSignature { return cache(current, kind: .crosshair) }
+        }
+        return cache(current, kind: inferKindFromGeometry(size: img.size, hotSpot: current.hotSpot))
+    }
+
+    private static func cache(_ cursor: NSCursor, kind: CursorIconKind) -> CursorIconKind {
+        lastCursorRef = cursor
+        lastImageRef = cursor.image
+        lastHotSpot = cursor.hotSpot
+        lastSize = cursor.image.size
+        lastResolvedKind = kind
+        return kind
     }
 
     /// 通用热区几何特征推断（覆盖浏览器及常见桌面应用自定义小手、缩放指针及高分屏变体）。

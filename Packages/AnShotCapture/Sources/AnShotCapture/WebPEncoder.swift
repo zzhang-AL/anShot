@@ -106,23 +106,33 @@ public enum WebPEncoder {
             throw WebPEncodingError.pixelExtractionFailed
         }
 
+        // 源图本身无透明通道（opaque）时，绘制到 premultipliedLast 后所有像素 Alpha 恒为 255，
+        // 直接跳过逐像素反预乘扫描（5K 截图省去 1,470 万次循环）。
+        let alphaInfo = image.alphaInfo
+        if alphaInfo == .none || alphaInfo == .noneSkipLast || alphaInfo == .noneSkipFirst {
+            return (buffer, false)
+        }
+
         var hasAlpha = false
         let pixelCount = width * height
-        for idx in 0..<pixelCount {
-            let offset = idx * 4
-            let a = buffer[offset + 3]
-            if a < 255 {
-                hasAlpha = true
-                if a == 0 {
-                    buffer[offset] = 0
-                    buffer[offset + 1] = 0
-                    buffer[offset + 2] = 0
-                } else {
-                    let alphaInt = Int(a)
-                    let half = alphaInt / 2
-                    buffer[offset] = UInt8(min(255, (Int(buffer[offset]) * 255 + half) / alphaInt))
-                    buffer[offset + 1] = UInt8(min(255, (Int(buffer[offset + 1]) * 255 + half) / alphaInt))
-                    buffer[offset + 2] = UInt8(min(255, (Int(buffer[offset + 2]) * 255 + half) / alphaInt))
+        buffer.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for idx in 0..<pixelCount {
+                let offset = idx * 4
+                let a = ptr[offset + 3]
+                if a < 255 {
+                    hasAlpha = true
+                    if a == 0 {
+                        ptr[offset] = 0
+                        ptr[offset + 1] = 0
+                        ptr[offset + 2] = 0
+                    } else {
+                        let alphaInt = Int(a)
+                        let half = alphaInt / 2
+                        ptr[offset] = UInt8(min(255, (Int(ptr[offset]) * 255 + half) / alphaInt))
+                        ptr[offset + 1] = UInt8(min(255, (Int(ptr[offset + 1]) * 255 + half) / alphaInt))
+                        ptr[offset + 2] = UInt8(min(255, (Int(ptr[offset + 2]) * 255 + half) / alphaInt))
+                    }
                 }
             }
         }
@@ -131,10 +141,31 @@ public enum WebPEncoder {
 
     // MARK: - VP8L 比特流编码
 
-    /// VP8L 编码符号单元：普通 ARGB 字面量，或基于前像素/上一行的反向引用拷贝。
-    private enum Token {
-        case literal(r: UInt8, g: UInt8, b: UInt8, a: UInt8)
-        case copy(length: Int, distanceCode: Int, extraBits: Int, extraValue: Int)
+    /// 紧凑 8 字节 VP8L Token（较原 40 字节 enum 降低 80% 峰值内存）：
+    /// - bit 63 = 0: literal（低 32 bit 存 R|G|B|A）
+    /// - bit 63 = 1: copy（bits 0..15 存 length，bit 16 存 isAbove：1=上邻 plane 1/code 0，0=左邻 plane 2/code 1）
+    private struct PackedToken {
+        let raw: UInt64
+
+        @inline(__always)
+        static func literal(r: UInt8, g: UInt8, b: UInt8, a: UInt8) -> PackedToken {
+            let v = UInt64(r) | (UInt64(g) << 8) | (UInt64(b) << 16) | (UInt64(a) << 24)
+            return PackedToken(raw: v)
+        }
+
+        @inline(__always)
+        static func copy(length: Int, isAbove: Bool) -> PackedToken {
+            let v = (UInt64(1) << 63) | UInt64(length & 0xFFFF) | (isAbove ? (UInt64(1) << 16) : 0)
+            return PackedToken(raw: v)
+        }
+
+        @inline(__always) var isCopy: Bool { (raw >> 63) != 0 }
+        @inline(__always) var r: Int { Int(raw & 0xFF) }
+        @inline(__always) var g: Int { Int((raw >> 8) & 0xFF) }
+        @inline(__always) var b: Int { Int((raw >> 16) & 0xFF) }
+        @inline(__always) var a: Int { Int((raw >> 24) & 0xFF) }
+        @inline(__always) var copyLength: Int { Int(raw & 0xFFFF) }
+        @inline(__always) var distanceCode: Int { ((raw >> 16) & 1) != 0 ? 0 : 1 }
     }
 
     private static func encodeVP8LPayload(
@@ -153,16 +184,15 @@ public enum WebPEncoder {
         var distFreq = [Int](repeating: 0, count: 40)
 
         for token in tokens {
-            switch token {
-            case .literal(let r, let g, let b, let a):
-                greenFreq[Int(g)] += 1
-                redFreq[Int(r)] += 1
-                blueFreq[Int(b)] += 1
-                alphaFreq[Int(a)] += 1
-            case .copy(let length, let distanceCode, _, _):
-                let lenCode = prefixCode(forValue: length).code
+            if token.isCopy {
+                let lenCode = prefixCode(forValue: token.copyLength).code
                 greenFreq[256 + lenCode] += 1
-                distFreq[distanceCode] += 1
+                distFreq[token.distanceCode] += 1
+            } else {
+                greenFreq[token.g] += 1
+                redFreq[token.r] += 1
+                blueFreq[token.b] += 1
+                alphaFreq[token.a] += 1
             }
         }
 
@@ -193,24 +223,20 @@ public enum WebPEncoder {
         alphaTree.writeHeader(to: &writer)
         distTree.writeHeader(to: &writer)
 
-        // 4. 逐 Token 写入数据流
+        // 4. 逐 Token 写入数据流（左邻 plane 2/code 1 与上邻 plane 1/code 0 均无 extraBits）
         for token in tokens {
-            switch token {
-            case .literal(let r, let g, let b, let a):
-                greenTree.writeSymbol(Int(g), to: &writer)
-                redTree.writeSymbol(Int(r), to: &writer)
-                blueTree.writeSymbol(Int(b), to: &writer)
-                alphaTree.writeSymbol(Int(a), to: &writer)
-            case .copy(let length, let distanceCode, let distExtraBits, let distExtraValue):
-                let lenEncoded = prefixCode(forValue: length)
+            if token.isCopy {
+                let lenEncoded = prefixCode(forValue: token.copyLength)
                 greenTree.writeSymbol(256 + lenEncoded.code, to: &writer)
                 if lenEncoded.extraBits > 0 {
                     writer.writeBits(UInt64(lenEncoded.extraValue), count: lenEncoded.extraBits)
                 }
-                distTree.writeSymbol(distanceCode, to: &writer)
-                if distExtraBits > 0 {
-                    writer.writeBits(UInt64(distExtraValue), count: distExtraBits)
-                }
+                distTree.writeSymbol(token.distanceCode, to: &writer)
+            } else {
+                greenTree.writeSymbol(token.g, to: &writer)
+                redTree.writeSymbol(token.r, to: &writer)
+                blueTree.writeSymbol(token.b, to: &writer)
+                alphaTree.writeSymbol(token.a, to: &writer)
             }
         }
 
@@ -218,84 +244,65 @@ public enum WebPEncoder {
     }
 
     /// 轻量快速 LZ77：检查紧邻左像素（scanline distance=1）与紧邻上像素（distance=width），
-    /// 对 UI 纯色块与垂直重复列压缩极快且不引入高内存哈希表开销。
-    private static func tokenizeWithFastLZ77(rgba: [UInt8], width: Int, height: Int) -> [Token] {
+    /// 使用 32-bit 整像素比较，兼顾高压缩率与极速吞吐。
+    private static func tokenizeWithFastLZ77(rgba: [UInt8], width: Int, height: Int) -> [PackedToken] {
         let totalPixels = width * height
-        var tokens: [Token] = []
+        var tokens: [PackedToken] = []
         tokens.reserveCapacity(totalPixels / 2 + 16)
-
-        // 预计算 scanline distance=1 与 distance=width 对应的 VP8L 2D 距离码：
-        // 在 VP8L 中，1...120 保留给 2D 邻域表：
-        //   - (dx=1, dy=0) 左邻像素在 2D 邻域表中的平面码为 2（对应 distance_plane = 2）；
-        //   - (dx=0, dy=1) 上邻像素在 2D 邻域表中的平面码为 1（对应 distance_plane = 1）；
-        // 因此无需转换复杂大距离，左邻=2、上邻=1 就是最短 0-extra-bit 编码！
-        let leftDist = prefixCode(forValue: 2)   // 2D plane code 2 -> (dx=1, dy=0)
-        let aboveDist = prefixCode(forValue: 1)  // 2D plane code 1 -> (dx=0, dy=1)
         let maxMatchLen = 4096
 
-        var i = 0
-        while i < totalPixels {
-            let curOffset = i * 4
-            var bestLen = 0
-            var bestIsAbove = false
+        rgba.withUnsafeBytes { raw in
+            let pixels = raw.bindMemory(to: UInt32.self)
+            guard let pxBase = pixels.baseAddress,
+                  let byteBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            else { return }
 
-            // 1. 测试左邻像素重复（水平游程）
-            if i > 0 {
-                var len = 0
+            var i = 0
+            while i < totalPixels {
+                var bestLen = 0
+                var bestIsAbove = false
                 let limit = min(maxMatchLen, totalPixels - i)
-                while len < limit {
-                    let a = (i + len) * 4
-                    let b = (i + len - 1) * 4
-                    if rgba[a] == rgba[b] && rgba[a + 1] == rgba[b + 1]
-                        && rgba[a + 2] == rgba[b + 2] && rgba[a + 3] == rgba[b + 3] {
+
+                // 1. 测试左邻像素重复（水平游程）
+                if i > 0 {
+                    let ref = pxBase[i - 1]
+                    var len = 0
+                    while len < limit && pxBase[i + len] == ref {
                         len += 1
-                    } else {
-                        break
+                    }
+                    if len >= 2 {
+                        bestLen = len
+                        bestIsAbove = false
                     }
                 }
-                if len >= 2 {
-                    bestLen = len
-                    bestIsAbove = false
-                }
-            }
 
-            // 2. 测试正上方像素重复（垂直拷贝）
-            if i >= width {
-                var len = 0
-                let limit = min(maxMatchLen, totalPixels - i)
-                while len < limit {
-                    let a = (i + len) * 4
-                    let b = (i + len - width) * 4
-                    if rgba[a] == rgba[b] && rgba[a + 1] == rgba[b + 1]
-                        && rgba[a + 2] == rgba[b + 2] && rgba[a + 3] == rgba[b + 3] {
+                // 2. 测试正上方像素重复（垂直拷贝）
+                if i >= width {
+                    var len = 0
+                    let curPtr = pxBase.advanced(by: i)
+                    let abovePtr = pxBase.advanced(by: i - width)
+                    while len < limit && curPtr[len] == abovePtr[len] {
                         len += 1
-                    } else {
-                        break
+                    }
+                    if len > bestLen && len >= 2 {
+                        bestLen = len
+                        bestIsAbove = true
                     }
                 }
-                if len > bestLen && len >= 2 {
-                    bestLen = len
-                    bestIsAbove = true
-                }
-            }
 
-            if bestLen >= 2 {
-                let d = bestIsAbove ? aboveDist : leftDist
-                tokens.append(.copy(
-                    length: bestLen,
-                    distanceCode: d.code,
-                    extraBits: d.extraBits,
-                    extraValue: d.extraValue
-                ))
-                i += bestLen
-            } else {
-                tokens.append(.literal(
-                    r: rgba[curOffset],
-                    g: rgba[curOffset + 1],
-                    b: rgba[curOffset + 2],
-                    a: rgba[curOffset + 3]
-                ))
-                i += 1
+                if bestLen >= 2 {
+                    tokens.append(.copy(length: bestLen, isAbove: bestIsAbove))
+                    i += bestLen
+                } else {
+                    let curOffset = i * 4
+                    tokens.append(.literal(
+                        r: byteBase[curOffset],
+                        g: byteBase[curOffset + 1],
+                        b: byteBase[curOffset + 2],
+                        a: byteBase[curOffset + 3]
+                    ))
+                    i += 1
+                }
             }
         }
         return tokens
@@ -651,20 +658,50 @@ private struct PrefixCode {
         var heap: [Int] = []
         heap.reserveCapacity(active.count)
 
-        for sym in active {
-            let idx = nodes.count
-            nodes.append(Node(weight: frequencies[sym], symbol: sym, left: -1, right: -1))
-            heap.append(idx)
+        func heapPush(_ nodeIdx: Int) {
+            heap.append(nodeIdx)
+            var child = heap.count - 1
+            while child > 0 {
+                let parent = (child - 1) >> 1
+                if nodes[heap[child]].weight < nodes[heap[parent]].weight {
+                    heap.swapAt(child, parent)
+                    child = parent
+                } else {
+                    break
+                }
+            }
         }
 
         func popMin() -> Int {
-            var bestPos = 0
-            for pos in 1..<heap.count {
-                if nodes[heap[pos]].weight < nodes[heap[bestPos]].weight {
-                    bestPos = pos
+            let result = heap[0]
+            let last = heap.removeLast()
+            if !heap.isEmpty {
+                heap[0] = last
+                var i = 0
+                let count = heap.count
+                while true {
+                    let left = (i << 1) + 1
+                    if left >= count { break }
+                    let right = left + 1
+                    var smallest = left
+                    if right < count && nodes[heap[right]].weight < nodes[heap[left]].weight {
+                        smallest = right
+                    }
+                    if nodes[heap[smallest]].weight < nodes[heap[i]].weight {
+                        heap.swapAt(i, smallest)
+                        i = smallest
+                    } else {
+                        break
+                    }
                 }
             }
-            return heap.remove(at: bestPos)
+            return result
+        }
+
+        for sym in active {
+            let idx = nodes.count
+            nodes.append(Node(weight: frequencies[sym], symbol: sym, left: -1, right: -1))
+            heapPush(idx)
         }
 
         while heap.count > 1 {
@@ -672,7 +709,7 @@ private struct PrefixCode {
             let b = popMin()
             let parent = nodes.count
             nodes.append(Node(weight: nodes[a].weight + nodes[b].weight, symbol: -1, left: a, right: b))
-            heap.append(parent)
+            heapPush(parent)
         }
 
         // 递归计算每个叶节点深度

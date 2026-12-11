@@ -1013,6 +1013,19 @@ public final class ClipboardHistoryStore {
     /// 上次读到的 `changeCount`；写入剪贴板后立即对齐，切断自触发回路。
     public private(set) var lastChangeCount: Int = 0
 
+    /// 数据变更单调递增版本号（供 UI 视图 O(1) 判断是否需要重建卡片树，替代全量拼接 contentSignature）。
+    public private(set) var revision: UInt64 = 0
+
+    /// 单条文本内容持久化体积上限（512 KiB），防止复制超大日志导致 index.json 膨胀。
+    public static let maximumStoredTextBytes = 512 * 1024
+
+    /// 受管图片目录字节数与索引体积的增量缓存（nil 表示尚未扫描或已失效）。
+    private var cachedManagedImageBytes: Int64?
+    private var cachedIndexBytes: Int64?
+
+    /// 复制图片回剪贴板时的零内存按需 TIFF 提供器。
+    private var lazyTIFFProvider: ClipboardLazyTIFFProvider?
+
     private var pollTimer: Timer?
     private var silentPasteboardObserver: NSObjectProtocol?
 
@@ -1068,6 +1081,7 @@ public final class ClipboardHistoryStore {
 
     isolated deinit {
         pollTimer?.invalidate()
+        lazyTIFFProvider = nil
         if let silentPasteboardObserver {
             NotificationCenter.default.removeObserver(silentPasteboardObserver)
         }
@@ -1184,7 +1198,9 @@ public final class ClipboardHistoryStore {
 
         // 1) 文件 URL 优先：从访达复制文件时剪贴板往往同时带图标位图，
         //    但用户意图是「这个文件」，记录路径才能保留原文件引用。
-        let urls = fileURLs(from: pasteboard)
+        //    先检查 types 中是否含 .fileURL，避免每次纯文本/图片复制都触发 NSPasteboard.readObjects IPC。
+        let hasFileURLType = pasteboard.types?.contains(.fileURL) ?? false
+        let urls = hasFileURLType ? fileURLs(from: pasteboard) : []
         if !urls.isEmpty {
             let paths = urls.map { $0.standardizedFileURL.path }
             let title: String
@@ -1256,6 +1272,16 @@ public final class ClipboardHistoryStore {
 
     // MARK: 写入条目
 
+    private static func clampedTextContent(_ text: String) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > maximumStoredTextBytes else { return text }
+        var end = utf8.index(utf8.startIndex, offsetBy: maximumStoredTextBytes)
+        while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
+            end = utf8.index(before: end)
+        }
+        return String(decoding: utf8[utf8.startIndex..<end], as: UTF8.self)
+    }
+
     /// 分类并追加一段文本。
     @discardableResult
     public func addText(
@@ -1263,7 +1289,7 @@ public final class ClipboardHistoryStore {
         sourceAppName: String? = nil,
         tags: [String] = []
     ) -> ShelfClipboardItem? {
-        let trimmed = ShelfClipboardItem.normalizedText(text)
+        let trimmed = Self.clampedTextContent(ShelfClipboardItem.normalizedText(text))
         guard !trimmed.isEmpty else { return nil }
 
         if let color = ClipboardColorParser.parse(trimmed) {
@@ -1308,7 +1334,7 @@ public final class ClipboardHistoryStore {
     /// 新增一条手写便签（便签不受容量上限淘汰）。
     @discardableResult
     public func addNote(_ text: String, tags: [String] = []) -> ShelfClipboardItem? {
-        let trimmed = ShelfClipboardItem.normalizedText(text)
+        let trimmed = Self.clampedTextContent(ShelfClipboardItem.normalizedText(text))
         guard !trimmed.isEmpty else { return nil }
         let item = ShelfClipboardItem(
             kind: .note,
@@ -1577,6 +1603,9 @@ public final class ClipboardHistoryStore {
             try fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
             let url = imagesDirectory.appendingPathComponent("sync-\(UUID().uuidString).\(safeExt)")
             try data.write(to: url, options: .atomic)
+            if let existing = cachedManagedImageBytes {
+                cachedManagedImageBytes = existing + Int64(data.count)
+            }
             return url
         } catch {
             lastError = "同步图片落盘失败：\(error.localizedDescription)"
@@ -1594,8 +1623,48 @@ public final class ClipboardHistoryStore {
         _ item: ShelfClipboardItem,
         copyToPasteboard: Bool = false
     ) -> ShelfClipboardItem {
+        let result = upsertRemoteSyncedItemWithoutCommit(item)
+        enforceCapacity()
+        persist()
+        if copyToPasteboard, !result.shouldSkipAutoCopy {
+            _ = copyItemToPasteboard(result.saved)
+        }
+        notifyChange()
+        return result.saved
+    }
+
+    /// 批量静默写入远端同步条目（一次容量检查、一次落盘、一次 UI 通知，消除 hello/reconcile 时的 N 次主线程全量重写）。
+    @discardableResult
+    public func applyRemoteSyncedItems(
+        _ batch: [ShelfClipboardItem],
+        copyLatestToPasteboard: Bool = false
+    ) -> [ShelfClipboardItem] {
+        guard !batch.isEmpty else { return [] }
+        var savedList: [ShelfClipboardItem] = []
+        savedList.reserveCapacity(batch.count)
+        var lastResult: (saved: ShelfClipboardItem, shouldSkipAutoCopy: Bool)?
+        for item in batch {
+            let res = upsertRemoteSyncedItemWithoutCommit(item)
+            savedList.append(res.saved)
+            lastResult = res
+        }
+        enforceCapacity()
+        persist()
+        if copyLatestToPasteboard, let last = lastResult, !last.shouldSkipAutoCopy {
+            _ = copyItemToPasteboard(last.saved)
+        }
+        notifyChange()
+        return savedList
+    }
+
+    private func upsertRemoteSyncedItemWithoutCommit(
+        _ item: ShelfClipboardItem
+    ) -> (saved: ShelfClipboardItem, shouldSkipAutoCopy: Bool) {
         var incoming = item
         incoming.isTrash = false
+        if let rawText = incoming.textContent, rawText.utf8.count > Self.maximumStoredTextBytes {
+            incoming.textContent = Self.clampedTextContent(rawText)
+        }
         if incoming.kind == .image, incoming.imageContentHash == nil, let path = incoming.imagePath, !path.isEmpty {
             if let fp = Self.computeImageFingerprint(fileURL: URL(fileURLWithPath: path)) {
                 incoming.imageContentHash = fp.sha256
@@ -1713,13 +1782,7 @@ public final class ClipboardHistoryStore {
             saved = incoming
         }
 
-        enforceCapacity()
-        persist()
-        if copyToPasteboard, !shouldSkipAutoCopy {
-            _ = copyItemToPasteboard(saved)
-        }
-        notifyChange()
-        return saved
+        return (saved, shouldSkipAutoCopy)
     }
 
     /// 静默响应远端设备发起的删除事件（不回发 `onLocalItemDeleted`）。
@@ -2224,6 +2287,7 @@ public final class ClipboardHistoryStore {
         }
 
         persist()
+        cachedManagedImageBytes = nil
         notifyChange()
 
         let bytesAfter = storageStats().totalBytes
@@ -2288,6 +2352,7 @@ public final class ClipboardHistoryStore {
         lastOrganizeUndoSnapshot = nil
 
         persist()
+        cachedManagedImageBytes = nil
         notifyChange()
         return true
     }
@@ -2331,6 +2396,8 @@ public final class ClipboardHistoryStore {
         directory = targetDir
         items = migratedItems
         trash = migratedTrash
+        cachedManagedImageBytes = nil
+        cachedIndexBytes = nil
         persist()
         notifyChange()
     }
@@ -2439,35 +2506,38 @@ public final class ClipboardHistoryStore {
 
         switch item.kind {
         case .image:
-            if let path = item.imagePath,
-                let data = try? Data(contentsOf: URL(fileURLWithPath: path))
-            {
-                let pasteboardItem = NSPasteboardItem()
-                let isPNGHeader = data.count >= 8
-                    && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
-                if isPNGHeader {
-                    pasteboardItem.setData(data, forType: .png)
-                    if let rep = NSBitmapImageRep(data: data),
-                        let tiff = rep.tiffRepresentation
-                    {
-                        pasteboardItem.setData(tiff, forType: .tiff)
+            if let path = item.imagePath {
+                let fileURL = URL(fileURLWithPath: path)
+                if let data = try? Data(contentsOf: fileURL) {
+                    let pasteboardItem = NSPasteboardItem()
+                    let isPNGHeader = data.count >= 8
+                        && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+                    var newLazyProvider: ClipboardLazyTIFFProvider?
+                    if isPNGHeader {
+                        pasteboardItem.setData(data, forType: .png)
+                        let provider = ClipboardLazyTIFFProvider(fileURL: fileURL)
+                        pasteboardItem.setDataProvider(provider, forTypes: [.tiff])
+                        newLazyProvider = provider
+                    } else if let rep = NSBitmapImageRep(data: data) {
+                        if let png = rep.representation(using: .png, properties: [:]) {
+                            pasteboardItem.setData(png, forType: .png)
+                        }
+                        let provider = ClipboardLazyTIFFProvider(fileURL: fileURL)
+                        pasteboardItem.setDataProvider(provider, forTypes: [.tiff])
+                        newLazyProvider = provider
+                    } else {
+                        pasteboardItem.setData(data, forType: .png)
                     }
-                } else if let rep = NSBitmapImageRep(data: data) {
-                    if let png = rep.representation(using: .png, properties: [:]) {
-                        pasteboardItem.setData(png, forType: .png)
+                    pasteboardItem.setString(
+                        fileURL.absoluteString,
+                        forType: .fileURL
+                    )
+                    pasteboard.clearContents()
+                    didWrite = pasteboard.writeObjects([pasteboardItem])
+                    if didWrite {
+                        lazyTIFFProvider = newLazyProvider
                     }
-                    if let tiff = rep.tiffRepresentation {
-                        pasteboardItem.setData(tiff, forType: .tiff)
-                    }
-                } else {
-                    pasteboardItem.setData(data, forType: .png)
                 }
-                pasteboardItem.setString(
-                    URL(fileURLWithPath: path).absoluteString,
-                    forType: .fileURL
-                )
-                pasteboard.clearContents()
-                didWrite = pasteboard.writeObjects([pasteboardItem])
             }
 
         case .file:
@@ -2648,6 +2718,9 @@ public final class ClipboardHistoryStore {
     /// 损坏文件改名保留，避免静默丢弃用户数据。
     public func reloadFromDisk() {
         lastError = nil
+        cachedManagedImageBytes = nil
+        cachedIndexBytes = nil
+        defer { revision &+= 1 }
         guard fileManager.fileExists(atPath: indexURL.path) else {
             items = []
             trash = []
@@ -2700,6 +2773,7 @@ public final class ClipboardHistoryStore {
             )
             let data = try Self.makeEncoder().encode(archive)
             try data.write(to: indexURL, options: .atomic)
+            cachedIndexBytes = Int64(data.count)
             lastError = nil
         } catch {
             lastError = "剪贴板历史写入失败：\(error.localizedDescription)"
@@ -3124,10 +3198,14 @@ public final class ClipboardHistoryStore {
             return URL(fileURLWithPath: p).standardizedFileURL.path == target.path
         }
         guard !stillReferenced else { return }
+        if let existing = cachedManagedImageBytes, let bytes = fileSize(at: target) {
+            cachedManagedImageBytes = max(0, existing - bytes)
+        }
         try? fileManager.removeItem(at: target)
     }
 
     private func notifyChange() {
+        revision &+= 1
         onChange?()
     }
 
@@ -3151,6 +3229,8 @@ public final class ClipboardHistoryStore {
 
     /// 淘汰策略：按保留时长、条目上限与空间上限依次淘汰最旧的非保护普通条目。
     private func enforceCapacity() {
+        var didMutateBackingFiles = false
+
         // 1) 保留时长淘汰
         if policy.retentionDays > 0 {
             let cutoff = clock().addingTimeInterval(-Double(policy.retentionDays) * 86_400)
@@ -3182,35 +3262,50 @@ public final class ClipboardHistoryStore {
                 trash.insert(item, at: 0)
             }
         }
+        let trashCountBeforeTrim = trash.count
         trimTrash()
+        if trash.count < trashCountBeforeTrim {
+            didMutateBackingFiles = true
+        }
 
         // 3) 空间上限淘汰（优先清孤儿缓存 → 回收站受管图片 → 最旧非保护活跃图片，绝不误删刚刚入库的唯一新图）
         if policy.maximumStorageBytes > 0, currentManagedStorageBytes() > policy.maximumStorageBytes {
-            let referencedPaths = Set((items + trash).compactMap { ownedImagePath(for: $0) })
-            for fileURL in listManagedImageFiles() where !referencedPaths.contains(fileURL.standardizedFileURL.path) {
-                try? fileManager.removeItem(at: fileURL)
-                if currentManagedStorageBytes() <= policy.maximumStorageBytes { break }
-            }
-            while currentManagedStorageBytes() > policy.maximumStorageBytes {
-                if let trashIdx = trash.lastIndex(where: { ownedImageURL(for: $0) != nil }) {
-                    let removed = trash.remove(at: trashIdx)
+            cachedManagedImageBytes = nil
+            if currentManagedStorageBytes() > policy.maximumStorageBytes {
+                let referencedPaths = Set((items + trash).compactMap { ownedImagePath(for: $0) })
+                for fileURL in listManagedImageFiles() where !referencedPaths.contains(fileURL.standardizedFileURL.path) {
+                    if let existing = cachedManagedImageBytes, let bytes = fileSize(at: fileURL) {
+                        cachedManagedImageBytes = max(0, existing - bytes)
+                    }
+                    try? fileManager.removeItem(at: fileURL)
+                    didMutateBackingFiles = true
+                    if currentManagedStorageBytes() <= policy.maximumStorageBytes { break }
+                }
+                while currentManagedStorageBytes() > policy.maximumStorageBytes {
+                    if let trashIdx = trash.lastIndex(where: { ownedImageURL(for: $0) != nil }) {
+                        let removed = trash.remove(at: trashIdx)
+                        deleteOwnedImageIfNeeded(removed)
+                        didMutateBackingFiles = true
+                        continue
+                    }
+                    let candidates = items.enumerated().filter {
+                        !isProtectedFromAutoEviction($0.element) && ownedImageURL(for: $0.element) != nil
+                    }
+                    guard candidates.count > 1,
+                          let victim = candidates.min(by: { $0.element.lastActivityAt < $1.element.lastActivityAt })
+                    else {
+                        break
+                    }
+                    let removed = items.remove(at: victim.offset)
                     deleteOwnedImageIfNeeded(removed)
-                    continue
+                    didMutateBackingFiles = true
                 }
-                let candidates = items.enumerated().filter {
-                    !isProtectedFromAutoEviction($0.element) && ownedImageURL(for: $0.element) != nil
-                }
-                guard candidates.count > 1,
-                      let victim = candidates.min(by: { $0.element.lastActivityAt < $1.element.lastActivityAt })
-                else {
-                    break
-                }
-                let removed = items.remove(at: victim.offset)
-                deleteOwnedImageIfNeeded(removed)
             }
         }
-        // 同步清理不再被任何条目引用的孤儿磁盘缩略图。
-        pruneOrphanDiskThumbnails()
+        // 仅在实际发生文件淘汰时清理孤儿磁盘缩略图，避免每次普通复制都全目录扫描。
+        if didMutateBackingFiles {
+            pruneOrphanDiskThumbnails()
+        }
     }
 
     private func pruneOrphanDiskThumbnails() {
@@ -3278,11 +3373,26 @@ public final class ClipboardHistoryStore {
     }
 
     private func currentManagedStorageBytes() -> Int64 {
-        var total: Int64 = fileSize(at: indexURL) ?? 0
-        for fileURL in listManagedImageFiles() {
-            total += fileSize(at: fileURL) ?? 0
+        let indexBytes: Int64
+        if let cached = cachedIndexBytes {
+            indexBytes = cached
+        } else {
+            let measured = fileSize(at: indexURL) ?? 0
+            cachedIndexBytes = measured
+            indexBytes = measured
         }
-        return total
+        let imagesBytes: Int64
+        if let cached = cachedManagedImageBytes {
+            imagesBytes = cached
+        } else {
+            var sum: Int64 = 0
+            for fileURL in listManagedImageFiles() {
+                sum += fileSize(at: fileURL) ?? 0
+            }
+            cachedManagedImageBytes = sum
+            imagesBytes = sum
+        }
+        return indexBytes + imagesBytes
     }
 
     private func cleanupExpiredUndoSnapshots() {
@@ -3300,6 +3410,9 @@ public final class ClipboardHistoryStore {
     private func deleteOwnedImageIfNeeded(_ item: ShelfClipboardItem) {
         try? fileManager.removeItem(at: diskThumbnailURL(for: item.id))
         guard let target = ownedImageURL(for: item) else { return }
+        if let existing = cachedManagedImageBytes, let bytes = fileSize(at: target) {
+            cachedManagedImageBytes = max(0, existing - bytes)
+        }
         try? fileManager.removeItem(at: target)
     }
 
@@ -3308,6 +3421,9 @@ public final class ClipboardHistoryStore {
             try fileManager.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
             let url = imagesDirectory.appendingPathComponent("\(UUID().uuidString).png")
             try data.write(to: url, options: .atomic)
+            if let existing = cachedManagedImageBytes {
+                cachedManagedImageBytes = existing + Int64(data.count)
+            }
             return url
         } catch {
             lastError = "剪贴板图片缓存失败：\(error.localizedDescription)"
@@ -3321,12 +3437,9 @@ public final class ClipboardHistoryStore {
         let pixelHeight: Int
     }
 
-    /// 读取剪贴板图片（PNG 优先，TIFF 转码为 PNG 后落盘）。
+    /// 读取剪贴板图片（PNG 优先，零解码直接透传原始字节，尺寸由后续 ImageIO 元数据头读取；仅 TIFF 转码为 PNG）。
     private func imagePayload(from pasteboard: NSPasteboard) -> ImagePayload? {
         if let png = pasteboard.data(forType: .png) {
-            if let rep = NSBitmapImageRep(data: png) {
-                return ImagePayload(data: png, pixelWidth: rep.pixelsWide, pixelHeight: rep.pixelsHigh)
-            }
             return ImagePayload(data: png, pixelWidth: 0, pixelHeight: 0)
         }
         if let tiff = pasteboard.data(forType: .tiff),
@@ -3416,5 +3529,26 @@ public final class ClipboardHistoryStore {
             knownTags = try container.decodeIfPresent([String].self, forKey: .knownTags) ?? []
             collections = try container.decodeIfPresent([ShelfCollection].self, forKey: .collections) ?? []
         }
+    }
+}
+
+/// 零内存占用的按需 TIFF 剪贴板提供器：仅保留磁盘路径引用，仅在老应用显式请求 `.tiff` 时才按需转码。
+private final class ClipboardLazyTIFFProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+    private let fileURL: URL
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    nonisolated func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        guard type == .tiff,
+              let data = try? Data(contentsOf: fileURL),
+              let tiff = NSBitmapImageRep(data: data)?.tiffRepresentation
+        else { return }
+        item.setData(tiff, forType: .tiff)
     }
 }

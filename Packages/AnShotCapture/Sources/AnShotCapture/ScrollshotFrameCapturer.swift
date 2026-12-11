@@ -19,6 +19,8 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
     private var waiter: (id: UUID, continuation: CheckedContinuation<CapturedFrame, any Error>)?
     private var producer: Task<Void, Never>?
     private var streamRelay: ScrollshotStreamRelay?
+    private var streamInFlightCounter: OSAllocatedUnfairLock<Int>?
+    private var streamEarlyDroppedCounter: OSAllocatedUnfairLock<Int>?
     private var hasStarted = false
     private var stopped = false
     private var failure: (any Error)?
@@ -65,7 +67,9 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
             startBackend(scope: requestedScope)
         }
         if !frames.isEmpty {
-            return frames.removeFirst()
+            let next = frames.removeFirst()
+            streamInFlightCounter?.withLock { $0 = max(0, $0 - 1) }
+            return next
         }
         guard waiter == nil else {
             throw CaptureError.underlying("长截图帧必须按顺序读取")
@@ -79,7 +83,9 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
                     return
                 }
                 if !frames.isEmpty {
-                    continuation.resume(returning: frames.removeFirst())
+                    let next = frames.removeFirst()
+                    streamInFlightCounter?.withLock { $0 = max(0, $0 - 1) }
+                    continuation.resume(returning: next)
                     return
                 }
                 if Task.isCancelled {
@@ -127,11 +133,18 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
 
         do {
             let seconds = max(1.0 / 120.0, Self.seconds(from: interval))
-            let bufferCapacity = max(capacity, 8)
+            // 持续流模式严格限制最多 2 帧在途解码，超出时在 CMSampleBuffer 阶段直接丢弃避免无谓 CIContext 像素拷贝。
+            let streamMaxInFlight = max(1, min(capacity, 2))
+            let inFlight = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let earlyDropped = OSAllocatedUnfairLock<Int>(initialState: 0)
+            streamInFlightCounter = inFlight
+            streamEarlyDroppedCounter = earlyDropped
             let (relay, eventStream) = try await Self.prepareContinuousStream(
                 scope: scope,
                 frameIntervalSeconds: seconds,
-                bufferCapacity: bufferCapacity,
+                bufferCapacity: streamMaxInFlight,
+                inFlightCounter: inFlight,
+                earlyDroppedCounter: earlyDropped,
                 excludedWindowIDs: excludedWindowIDs
             )
             guard !stopped, !Task.isCancelled else {
@@ -145,9 +158,17 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
 
             for await event in eventStream {
                 guard !stopped, !Task.isCancelled else { break }
+                let newlyDropped = earlyDropped.withLock { count -> Int in
+                    let value = count
+                    count = 0
+                    return value
+                }
+                if newlyDropped > 0 {
+                    droppedFrames += newlyDropped
+                }
                 switch event {
                 case .success(let frame):
-                    acceptProducedFrame(frame)
+                    acceptProducedFrame(frame, fromContinuousStream: true)
                 case .failure(let error):
                     failProducer(with: error)
                     return
@@ -193,15 +214,21 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
 
     // MARK: - 帧分发与清理
 
-    private func acceptProducedFrame(_ frame: CapturedFrame) {
+    private func acceptProducedFrame(_ frame: CapturedFrame, fromContinuousStream: Bool = false) {
         if let currentWaiter = waiter {
             waiter = nil
+            if fromContinuousStream {
+                streamInFlightCounter?.withLock { $0 = max(0, $0 - 1) }
+            }
             currentWaiter.continuation.resume(returning: frame)
         } else if frames.count < capacity {
             frames.append(frame)
             peakBufferedFrames = max(peakBufferedFrames, frames.count)
         } else {
             // 保留队列中的连续旧帧，不能静默用最新画面覆盖尚未匹配的中间帧。
+            if fromContinuousStream {
+                streamInFlightCounter?.withLock { $0 = max(0, $0 - 1) }
+            }
             droppedFrames += 1
         }
     }
@@ -235,6 +262,17 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
         producer = nil
         streamRelay?.stop()
         streamRelay = nil
+        if let earlyDropped = streamEarlyDroppedCounter {
+            let remaining = earlyDropped.withLock { count -> Int in
+                let value = count
+                count = 0
+                return value
+            }
+            droppedFrames += remaining
+        }
+        streamInFlightCounter?.withLock { $0 = 0 }
+        streamInFlightCounter = nil
+        streamEarlyDroppedCounter = nil
         if let currentWaiter = waiter {
             waiter = nil
             currentWaiter.continuation.resume(throwing: failure ?? CancellationError())
@@ -249,6 +287,8 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
         scope: CaptureScope,
         frameIntervalSeconds: TimeInterval,
         bufferCapacity: Int,
+        inFlightCounter: OSAllocatedUnfairLock<Int>,
+        earlyDroppedCounter: OSAllocatedUnfairLock<Int>,
         excludedWindowIDs: Set<CGWindowID>
     ) async throws -> (relay: ScrollshotStreamRelay, eventStream: AsyncStream<Result<CapturedFrame, Error>>) {
         try CaptureSetup.requirePermission()
@@ -274,6 +314,9 @@ public actor ScrollshotFrameCapturer: ScreenCapturing {
             displayID: setup.displayID,
             scaleFactor: setup.scaleFactor,
             windowInfo: setup.windowInfo,
+            maxInFlight: bufferCapacity,
+            inFlightCounter: inFlightCounter,
+            earlyDroppedCounter: earlyDroppedCounter,
             continuation: continuation
         )
         let stream = SCStream(filter: setup.filter, configuration: streamConfig, delegate: relay)
@@ -294,6 +337,9 @@ private final class ScrollshotStreamRelay: NSObject, SCStreamOutput, SCStreamDel
     private let displayID: CGDirectDisplayID
     private let scaleFactor: CGFloat
     private let windowInfo: WindowCaptureInfo?
+    private let maxInFlight: Int
+    private let inFlightCounter: OSAllocatedUnfairLock<Int>
+    private let earlyDroppedCounter: OSAllocatedUnfairLock<Int>
     private let lock = NSLock()
     private var continuation: AsyncStream<Result<CapturedFrame, Error>>.Continuation?
     private var stream: SCStream?
@@ -302,11 +348,17 @@ private final class ScrollshotStreamRelay: NSObject, SCStreamOutput, SCStreamDel
         displayID: CGDirectDisplayID,
         scaleFactor: CGFloat,
         windowInfo: WindowCaptureInfo?,
+        maxInFlight: Int,
+        inFlightCounter: OSAllocatedUnfairLock<Int>,
+        earlyDroppedCounter: OSAllocatedUnfairLock<Int>,
         continuation: AsyncStream<Result<CapturedFrame, Error>>.Continuation
     ) {
         self.displayID = displayID
         self.scaleFactor = scaleFactor
         self.windowInfo = windowInfo
+        self.maxInFlight = max(1, maxInFlight)
+        self.inFlightCounter = inFlightCounter
+        self.earlyDroppedCounter = earlyDroppedCounter
         self.continuation = continuation
     }
 
@@ -349,15 +401,37 @@ private final class ScrollshotStreamRelay: NSObject, SCStreamOutput, SCStreamDel
     ) {
         guard type == .screen else { return }
         guard CaptureSetup.isCompleteFrame(sampleBuffer) else { return }
-        guard let image = StreamCapturer.makeImage(from: sampleBuffer) else { return }
+        let cont = lock.withLock { continuation }
+        guard let cont else { return }
+        // 在触发昂贵的 CIContext.createCGImage 像素转换之前先做背压准入：队列已满直接丢弃裸 CMSampleBuffer。
+        let admitted = inFlightCounter.withLock { count -> Bool in
+            if count >= maxInFlight { return false }
+            count += 1
+            return true
+        }
+        guard admitted else {
+            earlyDroppedCounter.withLock { $0 += 1 }
+            return
+        }
+        guard let image = StreamCapturer.makeImage(from: sampleBuffer) else {
+            inFlightCounter.withLock { $0 = max(0, $0 - 1) }
+            return
+        }
         let frame = CapturedFrame(
             image: image,
             displayID: displayID,
             scaleFactor: scaleFactor,
             window: windowInfo
         )
-        let cont = lock.withLock { continuation }
-        cont?.yield(.success(frame))
+        switch cont.yield(.success(frame)) {
+        case .enqueued:
+            break
+        case .dropped, .terminated:
+            inFlightCounter.withLock { $0 = max(0, $0 - 1) }
+            earlyDroppedCounter.withLock { $0 += 1 }
+        @unknown default:
+            break
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

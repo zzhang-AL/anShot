@@ -165,8 +165,20 @@
   ]);
   const RCON = new Uint8Array([0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40]);
 
-  function xtime(x) {
-    return ((x << 1) ^ ((x & 0x80) ? 0x1b : 0)) & 0xff;
+  const XTIME = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    XTIME[i] = ((i << 1) ^ ((i & 0x80) ? 0x1b : 0)) & 0xff;
+  }
+
+  // GHASH 4-bit Shoup 约简表（大端位反射多项式 x^128 + x^7 + x^2 + x + 1，对应 0xe1000000）
+  const GHASH_R = new Uint32Array(16);
+  for (let i = 0; i < 16; i++) {
+    let r = 0;
+    if (i & 1) r ^= 0x1c200000;
+    if (i & 2) r ^= 0x38400000;
+    if (i & 4) r ^= 0x70800000;
+    if (i & 8) r ^= 0xe1000000;
+    GHASH_R[i] = r >>> 0;
   }
 
   function aes256ExpandKey(key) {
@@ -192,125 +204,205 @@
     return rk;
   }
 
+  // 零堆分配纯标量 AES-256 块加密（旧实现每 16B 块分配 65 个 JS Array，5MB 图高达 2100 万次分配）
   function aes256EncryptBlock(rk, input, out) {
-    const s = new Uint8Array(16);
-    for (let i = 0; i < 16; i++) s[i] = input[i] ^ rk[i];
-    for (let r = 1; r <= 14; r++) {
-      // SubBytes + ShiftRows
-      const b0 = SBOX[s[0]],  b4 = SBOX[s[4]],  b8  = SBOX[s[8]],  b12 = SBOX[s[12]];
-      const b1 = SBOX[s[5]],  b5 = SBOX[s[9]],  b9  = SBOX[s[13]], b13 = SBOX[s[1]];
-      const b2 = SBOX[s[10]], b6 = SBOX[s[14]], b10 = SBOX[s[2]],  b14 = SBOX[s[6]];
-      const b3 = SBOX[s[15]], b7 = SBOX[s[3]],  b11 = SBOX[s[7]],  b15 = SBOX[s[11]];
-      const off = r * 16;
-      if (r < 14) {
-        const cols = [[b0,b1,b2,b3],[b4,b5,b6,b7],[b8,b9,b10,b11],[b12,b13,b14,b15]];
-        for (let c = 0; c < 4; c++) {
-          const [a0, a1, a2, a3] = cols[c];
-          const t = a0 ^ a1 ^ a2 ^ a3;
-          const idx = c * 4;
-          s[idx]     = a0 ^ t ^ xtime(a0 ^ a1) ^ rk[off + idx];
-          s[idx + 1] = a1 ^ t ^ xtime(a1 ^ a2) ^ rk[off + idx + 1];
-          s[idx + 2] = a2 ^ t ^ xtime(a2 ^ a3) ^ rk[off + idx + 2];
-          s[idx + 3] = a3 ^ t ^ xtime(a3 ^ a0) ^ rk[off + idx + 3];
+    let s0  = input[0]  ^ rk[0],  s1  = input[1]  ^ rk[1],  s2  = input[2]  ^ rk[2],  s3  = input[3]  ^ rk[3];
+    let s4  = input[4]  ^ rk[4],  s5  = input[5]  ^ rk[5],  s6  = input[6]  ^ rk[6],  s7  = input[7]  ^ rk[7];
+    let s8  = input[8]  ^ rk[8],  s9  = input[9]  ^ rk[9],  s10 = input[10] ^ rk[10], s11 = input[11] ^ rk[11];
+    let s12 = input[12] ^ rk[12], s13 = input[13] ^ rk[13], s14 = input[14] ^ rk[14], s15 = input[15] ^ rk[15];
+
+    for (let r = 1; r <= 13; r++) {
+      const b0 = SBOX[s0],  b4 = SBOX[s4],  b8  = SBOX[s8],  b12 = SBOX[s12];
+      const b1 = SBOX[s5],  b5 = SBOX[s9],  b9  = SBOX[s13], b13 = SBOX[s1];
+      const b2 = SBOX[s10], b6 = SBOX[s14], b10 = SBOX[s2],  b14 = SBOX[s6];
+      const b3 = SBOX[s15], b7 = SBOX[s3],  b11 = SBOX[s7],  b15 = SBOX[s11];
+      const off = r << 4;
+
+      let t = b0 ^ b1 ^ b2 ^ b3;
+      s0  = b0 ^ t ^ XTIME[b0 ^ b1] ^ rk[off];
+      s1  = b1 ^ t ^ XTIME[b1 ^ b2] ^ rk[off + 1];
+      s2  = b2 ^ t ^ XTIME[b2 ^ b3] ^ rk[off + 2];
+      s3  = b3 ^ t ^ XTIME[b3 ^ b0] ^ rk[off + 3];
+
+      t = b4 ^ b5 ^ b6 ^ b7;
+      s4  = b4 ^ t ^ XTIME[b4 ^ b5] ^ rk[off + 4];
+      s5  = b5 ^ t ^ XTIME[b5 ^ b6] ^ rk[off + 5];
+      s6  = b6 ^ t ^ XTIME[b6 ^ b7] ^ rk[off + 6];
+      s7  = b7 ^ t ^ XTIME[b7 ^ b4] ^ rk[off + 7];
+
+      t = b8 ^ b9 ^ b10 ^ b11;
+      s8  = b8  ^ t ^ XTIME[b8  ^ b9]  ^ rk[off + 8];
+      s9  = b9  ^ t ^ XTIME[b9  ^ b10] ^ rk[off + 9];
+      s10 = b10 ^ t ^ XTIME[b10 ^ b11] ^ rk[off + 10];
+      s11 = b11 ^ t ^ XTIME[b11 ^ b8]  ^ rk[off + 11];
+
+      t = b12 ^ b13 ^ b14 ^ b15;
+      s12 = b12 ^ t ^ XTIME[b12 ^ b13] ^ rk[off + 12];
+      s13 = b13 ^ t ^ XTIME[b13 ^ b14] ^ rk[off + 13];
+      s14 = b14 ^ t ^ XTIME[b14 ^ b15] ^ rk[off + 14];
+      s15 = b15 ^ t ^ XTIME[b15 ^ b12] ^ rk[off + 15];
+    }
+
+    out[0]  = SBOX[s0]  ^ rk[224]; out[1]  = SBOX[s5]  ^ rk[225]; out[2]  = SBOX[s10] ^ rk[226]; out[3]  = SBOX[s15] ^ rk[227];
+    out[4]  = SBOX[s4]  ^ rk[228]; out[5]  = SBOX[s9]  ^ rk[229]; out[6]  = SBOX[s14] ^ rk[230]; out[7]  = SBOX[s3]  ^ rk[231];
+    out[8]  = SBOX[s8]  ^ rk[232]; out[9]  = SBOX[s13] ^ rk[233]; out[10] = SBOX[s2]  ^ rk[234]; out[11] = SBOX[s7]  ^ rk[235];
+    out[12] = SBOX[s12] ^ rk[236]; out[13] = SBOX[s1]  ^ rk[237]; out[14] = SBOX[s6]  ^ rk[238]; out[15] = SBOX[s11] ^ rk[239];
+  }
+
+  function buildGhashTable4(H) {
+    // 16 项 × 4 个 Uint32（大端 128-bit），用于 4-bit 查表法零分配加速 GF(2^128) 乘法
+    const tbl = new Uint32Array(64);
+    const dv = new DataView(H.buffer, H.byteOffset, 16);
+    let h0 = dv.getUint32(0, false);
+    let h1 = dv.getUint32(4, false);
+    let h2 = dv.getUint32(8, false);
+    let h3 = dv.getUint32(12, false);
+    // M[8] = H, M[4] = H*x, M[2] = H*x^2, M[1] = H*x^3
+    for (let bit = 8; bit >= 1; bit >>>= 1) {
+      const idx = bit << 2;
+      tbl[idx] = h0; tbl[idx + 1] = h1; tbl[idx + 2] = h2; tbl[idx + 3] = h3;
+      const lsb = h3 & 1;
+      h3 = ((h3 >>> 1) | (h2 << 31)) >>> 0;
+      h2 = ((h2 >>> 1) | (h1 << 31)) >>> 0;
+      h1 = ((h1 >>> 1) | (h0 << 31)) >>> 0;
+      h0 = (h0 >>> 1) >>> 0;
+      if (lsb) h0 = (h0 ^ 0xe1000000) >>> 0;
+    }
+    for (let i = 1; i < 16; i++) {
+      const lowBit = i & -i;
+      const rest = i ^ lowBit;
+      if (rest === 0) continue;
+      const dst = i << 2, a = rest << 2, b = lowBit << 2;
+      tbl[dst]     = (tbl[a]     ^ tbl[b])     >>> 0;
+      tbl[dst + 1] = (tbl[a + 1] ^ tbl[b + 1]) >>> 0;
+      tbl[dst + 2] = (tbl[a + 2] ^ tbl[b + 2]) >>> 0;
+      tbl[dst + 3] = (tbl[a + 3] ^ tbl[b + 3]) >>> 0;
+    }
+    return tbl;
+  }
+
+  function prepareJSKeyState(keyBytes) {
+    const rk = aes256ExpandKey(keyBytes);
+    const H = new Uint8Array(16);
+    aes256EncryptBlock(rk, new Uint8Array(16), H);
+    const ghashTbl = buildGhashTable4(H);
+    return { rk, ghashTbl };
+  }
+
+  function ghashFast(tbl, ct) {
+    let y0 = 0, y1 = 0, y2 = 0, y3 = 0;
+
+    function mulH() {
+      let z0 = 0, z1 = 0, z2 = 0, z3 = 0;
+      // 按 LSB -> MSB（y3 低 4 位 → y0 高 4 位）共 32 个半字节执行 Horner 迭代，零堆分配
+      let word = y3;
+      for (let w = 3; w >= 0; w--) {
+        word = w === 3 ? y3 : (w === 2 ? y2 : (w === 1 ? y1 : y0));
+        for (let shift = 0; shift < 32; shift += 4) {
+          const nib = (word >>> shift) & 0xf;
+          const rem = z3 & 0xf;
+          z3 = ((z3 >>> 4) | (z2 << 28)) >>> 0;
+          z2 = ((z2 >>> 4) | (z1 << 28)) >>> 0;
+          z1 = ((z1 >>> 4) | (z0 << 28)) >>> 0;
+          z0 = ((z0 >>> 4) ^ GHASH_R[rem]) >>> 0;
+          if (nib !== 0) {
+            const idx = nib << 2;
+            z0 = (z0 ^ tbl[idx]) >>> 0;
+            z1 = (z1 ^ tbl[idx + 1]) >>> 0;
+            z2 = (z2 ^ tbl[idx + 2]) >>> 0;
+            z3 = (z3 ^ tbl[idx + 3]) >>> 0;
+          }
         }
-      } else {
-        const fin = [b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,b10,b11,b12,b13,b14,b15];
-        for (let i = 0; i < 16; i++) out[i] = fin[i] ^ rk[off + i];
       }
+      y0 = z0; y1 = z1; y2 = z2; y3 = z3;
     }
-  }
 
-  function gf128Mul(x, y) {
-    const z = new Uint8Array(16);
-    const v = new Uint8Array(y);
-    for (let i = 0; i < 128; i++) {
-      if ((x[i >> 3] & (0x80 >> (i & 7))) !== 0) {
-        for (let j = 0; j < 16; j++) z[j] ^= v[j];
-      }
-      const lsb = v[15] & 1;
-      for (let j = 15; j > 0; j--) {
-        v[j] = (v[j] >>> 1) | ((v[j - 1] & 1) << 7);
-      }
-      v[0] = v[0] >>> 1;
-      if (lsb) v[0] ^= 0xe1;
+    const fullEnd = ct.length & ~15;
+    for (let off = 0; off < fullEnd; off += 16) {
+      y0 = (y0 ^ (((ct[off] << 24) | (ct[off + 1] << 16) | (ct[off + 2] << 8) | ct[off + 3]) >>> 0)) >>> 0;
+      y1 = (y1 ^ (((ct[off + 4] << 24) | (ct[off + 5] << 16) | (ct[off + 6] << 8) | ct[off + 7]) >>> 0)) >>> 0;
+      y2 = (y2 ^ (((ct[off + 8] << 24) | (ct[off + 9] << 16) | (ct[off + 10] << 8) | ct[off + 11]) >>> 0)) >>> 0;
+      y3 = (y3 ^ (((ct[off + 12] << 24) | (ct[off + 13] << 16) | (ct[off + 14] << 8) | ct[off + 15]) >>> 0)) >>> 0;
+      mulH();
     }
-    return z;
-  }
-
-  function ghash(H, ct) {
-    let y = new Uint8Array(16);
-    const block = new Uint8Array(16);
-    for (let off = 0; off < ct.length; off += 16) {
-      block.fill(0);
-      const len = Math.min(16, ct.length - off);
-      block.set(ct.subarray(off, off + len), 0);
-      for (let j = 0; j < 16; j++) y[j] ^= block[j];
-      y = gf128Mul(y, H);
+    if (fullEnd < ct.length) {
+      const remBytes = ct.length - fullEnd;
+      const tail = new Uint8Array(16);
+      tail.set(ct.subarray(fullEnd, fullEnd + remBytes), 0);
+      y0 = (y0 ^ (((tail[0] << 24) | (tail[1] << 16) | (tail[2] << 8) | tail[3]) >>> 0)) >>> 0;
+      y1 = (y1 ^ (((tail[4] << 24) | (tail[5] << 16) | (tail[6] << 8) | tail[7]) >>> 0)) >>> 0;
+      y2 = (y2 ^ (((tail[8] << 24) | (tail[9] << 16) | (tail[10] << 8) | tail[11]) >>> 0)) >>> 0;
+      y3 = (y3 ^ (((tail[12] << 24) | (tail[13] << 16) | (tail[14] << 8) | tail[15]) >>> 0)) >>> 0;
+      mulH();
     }
     // len(AAD)=0 (64-bit), len(C)=ct.length*8 (64-bit big-endian)
-    block.fill(0);
-    const dv = new DataView(block.buffer);
-    const bitLenHi = Math.floor(ct.length / 0x20000000);
+    const bitLenHi = Math.floor(ct.length / 0x20000000) >>> 0;
     const bitLenLo = (ct.length * 8) >>> 0;
-    dv.setUint32(8, bitLenHi, false);
-    dv.setUint32(12, bitLenLo, false);
-    for (let j = 0; j < 16; j++) y[j] ^= block[j];
-    return gf128Mul(y, H);
+    y2 = (y2 ^ bitLenHi) >>> 0;
+    y3 = (y3 ^ bitLenLo) >>> 0;
+    mulH();
+
+    const out = new Uint8Array(16);
+    const odv = new DataView(out.buffer);
+    odv.setUint32(0, y0, false);
+    odv.setUint32(4, y1, false);
+    odv.setUint32(8, y2, false);
+    odv.setUint32(12, y3, false);
+    return out;
   }
 
-  function gctr(rk, iv12, data) {
-    const out = new Uint8Array(data.length);
+  function gctr(rk, iv12, data, out, outOff) {
     const ctr = new Uint8Array(16);
     ctr.set(iv12, 0);
     const dv = new DataView(ctr.buffer);
     let counter = 2; // J0 用 1，加密从 2 开始
     const ks = new Uint8Array(16);
-    for (let off = 0; off < data.length; off += 16) {
+    const n = data.length;
+    for (let off = 0; off < n; off += 16) {
       dv.setUint32(12, counter >>> 0, false);
       counter = (counter + 1) >>> 0;
       aes256EncryptBlock(rk, ctr, ks);
-      const take = Math.min(16, data.length - off);
-      for (let i = 0; i < take; i++) out[off + i] = data[off + i] ^ ks[i];
+      const take = n - off < 16 ? n - off : 16;
+      const dstOff = outOff + off;
+      for (let i = 0; i < take; i++) out[dstOff + i] = data[off + i] ^ ks[i];
     }
-    return out;
   }
 
-  function aesGcmEncryptJS(keyBytes, plaintext, iv12) {
-    const rk = aes256ExpandKey(keyBytes);
-    const H = new Uint8Array(16);
-    aes256EncryptBlock(rk, new Uint8Array(16), H);
-    const ct = gctr(rk, iv12, plaintext);
-    const s = ghash(H, ct);
+  function aesGcmEncryptJS(keyBytes, plaintext, iv12, cachedState) {
+    const st = cachedState || prepareJSKeyState(keyBytes);
+    const combined = new Uint8Array(12 + plaintext.length + 16);
+    combined.set(iv12, 0);
+    gctr(st.rk, iv12, plaintext, combined, 12);
+    const ctView = combined.subarray(12, 12 + plaintext.length);
+    const s = ghashFast(st.ghashTbl, ctView);
     const j0 = new Uint8Array(16);
     j0.set(iv12, 0);
     j0[15] = 1;
     const tagMask = new Uint8Array(16);
-    aes256EncryptBlock(rk, j0, tagMask);
-    const combined = new Uint8Array(12 + ct.length + 16);
-    combined.set(iv12, 0);
-    combined.set(ct, 12);
-    for (let i = 0; i < 16; i++) combined[12 + ct.length + i] = s[i] ^ tagMask[i];
+    aes256EncryptBlock(st.rk, j0, tagMask);
+    const tagOff = 12 + plaintext.length;
+    for (let i = 0; i < 16; i++) combined[tagOff + i] = s[i] ^ tagMask[i];
     return combined;
   }
 
-  function aesGcmDecryptJS(keyBytes, combined) {
+  function aesGcmDecryptJS(keyBytes, combined, cachedState) {
     if (combined.length < 28) throw new Error('密文格式无效');
     const iv12 = combined.subarray(0, 12);
     const ct = combined.subarray(12, combined.length - 16);
     const tag = combined.subarray(combined.length - 16);
-    const rk = aes256ExpandKey(keyBytes);
-    const H = new Uint8Array(16);
-    aes256EncryptBlock(rk, new Uint8Array(16), H);
-    const s = ghash(H, ct);
+    const st = cachedState || prepareJSKeyState(keyBytes);
+    const s = ghashFast(st.ghashTbl, ct);
     const j0 = new Uint8Array(16);
     j0.set(iv12, 0);
     j0[15] = 1;
     const tagMask = new Uint8Array(16);
-    aes256EncryptBlock(rk, j0, tagMask);
+    aes256EncryptBlock(st.rk, j0, tagMask);
     let diff = 0;
     for (let i = 0; i < 16; i++) diff |= (s[i] ^ tagMask[i]) ^ tag[i];
     if (diff !== 0) throw new Error('解密校验失败（口令不匹配或数据被篡改）');
-    return gctr(rk, iv12, ct);
+    const plain = new Uint8Array(ct.length);
+    gctr(st.rk, iv12, ct, plain, 0);
+    return plain;
   }
 
   // ==================== 统一公开 API（优先 WebCrypto，自动回退纯 JS） ====================
@@ -351,6 +443,7 @@
       authToken: toHex(authBytes),
       aesKeyBytes,
       webKey: null,
+      jsState: prepareJSKeyState(aesKeyBytes),
       engine: 'js-fallback'
     };
   }
@@ -365,7 +458,8 @@
       combined.set(ctAndTag, 12);
       return combined;
     }
-    return aesGcmEncryptJS(keys.aesKeyBytes, plainBytes, iv);
+    if (!keys.jsState) keys.jsState = prepareJSKeyState(keys.aesKeyBytes);
+    return aesGcmEncryptJS(keys.aesKeyBytes, plainBytes, iv, keys.jsState);
   }
 
   async function decryptBytes(keys, combined) {
@@ -376,7 +470,8 @@
       const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, keys.webKey, ctAndTag);
       return new Uint8Array(plain);
     }
-    return aesGcmDecryptJS(keys.aesKeyBytes, combined);
+    if (!keys.jsState) keys.jsState = prepareJSKeyState(keys.aesKeyBytes);
+    return aesGcmDecryptJS(keys.aesKeyBytes, combined, keys.jsState);
   }
 
   async function encryptJSON(keys, obj) {

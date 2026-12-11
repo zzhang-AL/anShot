@@ -175,6 +175,15 @@ public enum InPlaceOCRLayoutEngine {
         var blocks: [InPlaceTextOverlayBlock] = []
         blocks.reserveCapacity(lines.count)
 
+        // 批量场景：一次性提取所有行并集区域的共享 sRGB 像素表面，避免 100 行 × 4 环带创建 400 次 CGContext。
+        let sharedSurface: InPlaceImageSampler.PixelSurface?
+        if let image, lines.count >= 2 {
+            let rects = lines.map { clipped($0.boundingBox, to: canvasSize) }.filter(\.isNonEmpty)
+            sharedSurface = InPlaceImageSampler.makeSharedSurface(for: image, covering: rects, margin: 6)
+        } else {
+            sharedSurface = nil
+        }
+
         for (index, line) in lines.enumerated() {
             let sourceText = line.text
             let translation = normalizedTranslation(at: index, in: translations)
@@ -198,6 +207,7 @@ public enum InPlaceOCRLayoutEngine {
 
             let background = sampledBackground(
                 from: image,
+                surface: sharedSurface,
                 around: clippedRect
             ) ?? fallbackBackground
             let foreground = contrastingForegroundColor(for: background)
@@ -243,6 +253,14 @@ public enum InPlaceOCRLayoutEngine {
         var blocks: [InPlaceTextOverlayBlock] = []
         blocks.reserveCapacity(groups.count)
 
+        let sharedSurface: InPlaceImageSampler.PixelSurface?
+        if let image, groups.count >= 2 {
+            let rects = groups.map { clipped($0.unionBoundingBox, to: canvasSize) }.filter(\.isNonEmpty)
+            sharedSurface = InPlaceImageSampler.makeSharedSurface(for: image, covering: rects, margin: 6)
+        } else {
+            sharedSurface = nil
+        }
+
         for (index, group) in groups.enumerated() {
             let sourceText = group.mergedText
             let translation = normalizedTranslation(at: index, in: translations)
@@ -277,6 +295,7 @@ public enum InPlaceOCRLayoutEngine {
 
             let background = sampledBackground(
                 from: image,
+                surface: sharedSurface,
                 around: clippedRect
             ) ?? fallbackBackground
             let foreground = contrastingForegroundColor(for: background)
@@ -898,6 +917,7 @@ public enum InPlaceOCRLayoutEngine {
     /// 再不行就采样整框。中位数对偶发的文字/图形干扰更稳健。
     private static func sampledBackground(
         from image: CGImage?,
+        surface: InPlaceImageSampler.PixelSurface? = nil,
         around rect: PixelRect
     ) -> RGBAColor? {
         guard let image, image.width > 0, image.height > 0 else { return nil }
@@ -908,11 +928,21 @@ public enum InPlaceOCRLayoutEngine {
         let shortSide = min(rect.size.width, rect.size.height)
         let ringThickness = max(1, min(4, Int(min(shortSide * 0.12, 4).rounded())))
 
-        guard let sampled = InPlaceImageSampler.borderRingMedianColor(
-            of: image,
-            around: rect,
-            ringThickness: ringThickness
-        ) else {
+        let sampled: InPlaceImageSampler.SampledColor?
+        if let surface {
+            sampled = InPlaceImageSampler.borderRingMedianColor(
+                in: surface,
+                around: rect,
+                ringThickness: ringThickness
+            )
+        } else {
+            sampled = InPlaceImageSampler.borderRingMedianColor(
+                of: image,
+                around: rect,
+                ringThickness: ringThickness
+            )
+        }
+        guard let sampled else {
             return nil
         }
         // 采样值已反预乘；覆盖层必须不透明才能真正盖住原文字。
@@ -933,6 +963,196 @@ internal enum InPlaceImageSampler {
         let red: Double
         let green: Double
         let blue: Double
+    }
+
+    /// 一次性提取的共享 sRGB 预乘 RGBA 像素区域，供多行批量环带采样复用（1 次 CGContext 替代 4×N 次）。
+    struct PixelSurface {
+        let imageWidth: Int
+        let imageHeight: Int
+        let originX: Int
+        let originY: Int
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
+    }
+
+    /// 为一批文字矩形构造覆盖其并集（外扩 margin 像素）的共享像素表面；若总面积超过 16M 像素则退回逐带裁剪以保护峰值内存。
+    static func makeSharedSurface(
+        for image: CGImage,
+        covering rects: [PixelRect],
+        margin: Int = 6
+    ) -> PixelSurface? {
+        let imageWidth = image.width
+        let imageHeight = image.height
+        guard imageWidth > 0, imageHeight > 0, !rects.isEmpty else { return nil }
+
+        var minX = imageWidth
+        var minY = imageHeight
+        var maxX = 0
+        var maxY = 0
+        for rect in rects {
+            guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.size.width.isFinite, rect.size.height.isFinite,
+                  rect.size.width > 0, rect.size.height > 0 else { continue }
+            let x0 = max(0, Int(min(max(rect.origin.x, 0), Double(imageWidth)).rounded(.down)) - margin)
+            let y0 = max(0, Int(min(max(rect.origin.y, 0), Double(imageHeight)).rounded(.down)) - margin)
+            let x1 = min(imageWidth, Int(min(max(rect.origin.x + rect.size.width, 0), Double(imageWidth)).rounded(.up)) + margin)
+            let y1 = min(imageHeight, Int(min(max(rect.origin.y + rect.size.height, 0), Double(imageHeight)).rounded(.up)) + margin)
+            if x0 < minX { minX = x0 }
+            if y0 < minY { minY = y0 }
+            if x1 > maxX { maxX = x1 }
+            if y1 > maxY { maxY = y1 }
+        }
+        let width = maxX - minX
+        let height = maxY - minY
+        guard width > 0, height > 0, width * height <= 16_000_000 else { return nil }
+        let cropRect = CGRect(x: minX, y: minY, width: width, height: height)
+        guard let cropped = image.cropping(to: cropRect),
+              let pixels = readPixels(of: cropped, width: width, height: height)
+        else { return nil }
+        return PixelSurface(
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            originX: minX,
+            originY: minY,
+            width: width,
+            height: height,
+            pixels: pixels
+        )
+    }
+
+    static func borderRingMedianColor(
+        in surface: PixelSurface,
+        around rect: PixelRect,
+        ringThickness: Int
+    ) -> SampledColor? {
+        let imageWidth = surface.imageWidth
+        let imageHeight = surface.imageHeight
+        guard imageWidth > 0, imageHeight > 0,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite,
+              rect.size.width > 0, rect.size.height > 0 else {
+            return nil
+        }
+
+        let rawRight = rect.origin.x + rect.size.width
+        let rawBottom = rect.origin.y + rect.size.height
+        let innerX0 = min(max(Int(min(max(rect.origin.x, 0), Double(imageWidth)).rounded(.down)), 0), imageWidth - 1)
+        let innerY0 = min(max(Int(min(max(rect.origin.y, 0), Double(imageHeight)).rounded(.down)), 0), imageHeight - 1)
+        let innerX1 = min(max(Int(min(max(rawRight, 0), Double(imageWidth)).rounded(.up)), innerX0 + 1), imageWidth)
+        let innerY1 = min(max(Int(min(max(rawBottom, 0), Double(imageHeight)).rounded(.up)), innerY0 + 1), imageHeight)
+
+        let ring = max(1, ringThickness)
+        let outerX0 = max(0, innerX0 - ring)
+        let outerY0 = max(0, innerY0 - ring)
+        let outerX1 = min(imageWidth, innerX1 + ring)
+        let outerY1 = min(imageHeight, innerY1 + ring)
+
+        var reds: [Int] = []
+        var greens: [Int] = []
+        var blues: [Int] = []
+        let estimated = max(32, ((outerX1 - outerX0) + (outerY1 - outerY0)) * 2 * ring)
+        reds.reserveCapacity(estimated)
+        greens.reserveCapacity(estimated)
+        blues.reserveCapacity(estimated)
+
+        let surfX0 = surface.originX
+        let surfY0 = surface.originY
+        let surfX1 = surfX0 + surface.width
+        let surfY1 = surfY0 + surface.height
+        let surfW = surface.width
+
+        func sampleBandFromSurface(x0: Int, y0: Int, x1: Int, y1: Int) {
+            let cx0 = max(x0, surfX0)
+            let cy0 = max(y0, surfY0)
+            let cx1 = min(x1, surfX1)
+            let cy1 = min(y1, surfY1)
+            guard cx0 < cx1, cy0 < cy1 else { return }
+            surface.pixels.withUnsafeBufferPointer { buf in
+                for y in cy0..<cy1 {
+                    let rowBase = (y - surfY0) * surfW
+                    for x in cx0..<cx1 {
+                        let offset = (rowBase + (x - surfX0)) * 4
+                        if let color = unpremultipliedRGB(
+                            red: buf[offset],
+                            green: buf[offset + 1],
+                            blue: buf[offset + 2],
+                            alpha: buf[offset + 3]
+                        ) {
+                            reds.append(color.0)
+                            greens.append(color.1)
+                            blues.append(color.2)
+                        }
+                    }
+                }
+            }
+        }
+
+        let outerBands: [(x0: Int, y0: Int, x1: Int, y1: Int)] = [
+            (outerX0, outerY0, outerX1, innerY0),
+            (outerX0, innerY1, outerX1, outerY1),
+            (outerX0, innerY0, innerX0, innerY1),
+            (innerX1, innerY0, outerX1, innerY1),
+        ]
+        for band in outerBands {
+            sampleBandFromSurface(x0: band.x0, y0: band.y0, x1: band.x1, y1: band.y1)
+        }
+
+        if reds.isEmpty {
+            let innerBands: [(x0: Int, y0: Int, x1: Int, y1: Int)] = [
+                (innerX0, innerY0, innerX1, min(innerY1, innerY0 + ring)),
+                (innerX0, max(innerY0, innerY1 - ring), innerX1, innerY1),
+                (innerX0, innerY0, min(innerX1, innerX0 + ring), innerY1),
+                (max(innerX0, innerX1 - ring), innerY0, innerX1, innerY1),
+            ]
+            for band in innerBands {
+                sampleBandFromSurface(x0: band.x0, y0: band.y0, x1: band.x1, y1: band.y1)
+            }
+        }
+
+        if reds.isEmpty {
+            let stepX = max(1, (innerX1 - innerX0) / 64)
+            let stepY = max(1, (innerY1 - innerY0) / 64)
+            let cx0 = max(innerX0, surfX0)
+            let cy0 = max(innerY0, surfY0)
+            let cx1 = min(innerX1, surfX1)
+            let cy1 = min(innerY1, surfY1)
+            if cx0 < cx1, cy0 < cy1 {
+                surface.pixels.withUnsafeBufferPointer { buf in
+                    var y = cy0
+                    while y < cy1 {
+                        let rowBase = (y - surfY0) * surfW
+                        var x = cx0
+                        while x < cx1 {
+                            let offset = (rowBase + (x - surfX0)) * 4
+                            if let color = unpremultipliedRGB(
+                                red: buf[offset],
+                                green: buf[offset + 1],
+                                blue: buf[offset + 2],
+                                alpha: buf[offset + 3]
+                            ) {
+                                reds.append(color.0)
+                                greens.append(color.1)
+                                blues.append(color.2)
+                            }
+                            x += stepX
+                        }
+                        y += stepY
+                    }
+                }
+            }
+        }
+
+        guard !reds.isEmpty else { return nil }
+        reds.sort()
+        greens.sort()
+        blues.sort()
+        let middle = reds.count / 2
+        return SampledColor(
+            red: Double(reds[middle]) / 255,
+            green: Double(greens[middle]) / 255,
+            blue: Double(blues[middle]) / 255
+        )
     }
 
     /// 采样矩形外围环带的中位色。
@@ -1197,8 +1417,11 @@ internal enum InPlaceImageSampler {
         blue: UInt8,
         alpha: UInt8
     ) -> (Int, Int, Int)? {
+        if alpha == 255 {
+            return (Int(red), Int(green), Int(blue))
+        }
+        guard alpha > 1 else { return nil }
         let alphaUnit = Double(alpha) / 255
-        guard alphaUnit > 0.004 else { return nil }
         let resolvedRed = min(255, Int((Double(red) / alphaUnit).rounded()))
         let resolvedGreen = min(255, Int((Double(green) / alphaUnit).rounded()))
         let resolvedBlue = min(255, Int((Double(blue) / alphaUnit).rounded()))

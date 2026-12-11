@@ -158,20 +158,21 @@ final class ScrollshotController {
     var currentAutoScrollSpeed: AutoScrollSpeed { autoScrollSpeed }
 
     /// 当前是否可撤销上一段拼接。
-    var canUndoSegment: Bool { sessionSnapshot.canUndoSegment }
+    var canUndoSegment: Bool { hudMetrics.canUndoSegment }
 
     /// 当前已覆盖长图在屏幕朝向下的实时像素尺寸（`W × H`）。
     var currentOutputPixelSize: (width: Int, height: Int) {
         let rawWidth = Int(selection.size.width.rounded())
-        let rawHeight = max(1, sessionSnapshot.coveredWorldHeight)
+        let rawHeight = max(1, hudMetrics.coveredWorldHeight)
         if axis == .horizontal {
             return (width: rawHeight, height: Int(selection.size.height.rounded()))
         }
         return (width: rawWidth, height: rawHeight)
     }
 
-    /// 世界坐标追踪与采纳决策最新快照（供主线程同步读取进度、切片与诊断字节数）。
+    /// 世界坐标追踪与采纳决策最新快照（仅首帧、采纳新段、撤销或收尾时同步，拒绝/重复帧仅更新轻量 hudMetrics 避免破坏后台数组 CoW）。
     private var sessionSnapshot: ScrollshotSession
+    private var hudMetrics: ScrollshotSessionWorker.HUDMetrics
     /// 后台串行配准执行器：把像素转置、抽样对比与 `ScrollshotSession.submit` / `result` 移出主线程。
     private var worker: ScrollshotSessionWorker
     private var captureTask: Task<Void, Never>?
@@ -260,7 +261,9 @@ final class ScrollshotController {
             detectBottomWindowCorners: true
         )
         self.options = resolved
-        self.sessionSnapshot = ScrollshotSession(options: resolved)
+        let initialSession = ScrollshotSession(options: resolved)
+        self.sessionSnapshot = initialSession
+        self.hudMetrics = ScrollshotSessionWorker.HUDMetrics(from: initialSession)
         self.worker = ScrollshotSessionWorker(options: resolved, axis: axis)
     }
 
@@ -295,10 +298,11 @@ final class ScrollshotController {
         let result = await worker.undoLastSegment()
         guard result.didUndo, sessionGeneration == generation else { return false }
         sessionSnapshot = result.snapshot
+        hudMetrics = result.hud
         emitDimensionsUpdate()
         lastPreviewAt = .distantPast
         emitPreviewIfDue()
-        ScrollshotLogStore.shared.appendEvent("session-undo 撤销上一段，当前覆盖高=\(sessionSnapshot.coveredWorldHeight)")
+        ScrollshotLogStore.shared.appendEvent("session-undo 撤销上一段，当前覆盖高=\(hudMetrics.coveredWorldHeight)")
         return true
     }
 
@@ -363,7 +367,7 @@ final class ScrollshotController {
 
     private func emitDimensionsUpdate() {
         let size = currentOutputPixelSize
-        onDimensionsChanged?(size.width, size.height, sessionSnapshot.canUndoSegment)
+        onDimensionsChanged?(size.width, size.height, hudMetrics.canUndoSegment)
     }
 
     /// 开始会话：先注册瞬态热键并抓首帧，随后启动自动翻页（若开启）并按间隔采样。
@@ -427,7 +431,7 @@ final class ScrollshotController {
             guard sessionGeneration == generation else { return }
             let frames = (returnedWhileFinishing.map { [$0] } ?? []) + pending
             returnedWhileFinishing = nil
-            let observedNow = sessionSnapshot.decisions.count
+            let observedNow = hudMetrics.observedFrameCount
             let remainingSlots = max(0, Self.maxObservedFrames - observedNow)
             for frame in frames.prefix(remainingSlots) {
                 await processCapturedFrame(frame, began: Date(), generation: generation)
@@ -448,6 +452,7 @@ final class ScrollshotController {
         let finished = await worker.finishAndReset()
         guard sessionGeneration == generation else { return }
         sessionSnapshot = finished.freshSnapshot
+        hudMetrics = ScrollshotSessionWorker.HUDMetrics(from: finished.freshSnapshot)
         ScrollshotLogStore.shared.appendEvent(
             "session-finish 采纳=\(finished.capturedFrames) 观察=\(finished.observedFrames) 输出高=\(finished.outputHeight) 跟丢=\(finished.stalled)"
         )
@@ -506,7 +511,9 @@ final class ScrollshotController {
             Task { _ = await buffered.stopAndDrain() }
         }
         ScrollshotLogStore.shared.appendEvent("session-cancel 用户取消")
-        sessionSnapshot = ScrollshotSession(options: options)
+        let fresh = ScrollshotSession(options: options)
+        sessionSnapshot = fresh
+        hudMetrics = ScrollshotSessionWorker.HUDMetrics(from: fresh)
         worker = ScrollshotSessionWorker(options: options, axis: axis)
     }
 
@@ -556,12 +563,13 @@ final class ScrollshotController {
         }
         guard isRunning, sessionGeneration == generation, !Task.isCancelled else { return }
         sessionSnapshot = submitted.snapshot
+        hudMetrics = submitted.hud
         lastSubmittedAt = .now
         ScrollshotFrameRecorder.begin()
         recordFrame(submitted.image, index: submitted.decision.inputIndex, decision: submitted.decision)
         onReady?()
         emitDimensionsUpdate()
-        onProgress?(sessionSnapshot.acceptedFrameCount, sessionSnapshot.coveredWorldHeight)
+        onProgress?(hudMetrics.acceptedFrameCount, hudMetrics.coveredWorldHeight)
         emitPreviewIfDue()
 
         // 首帧建好后再启动自动翻页，避免冷启动首帧尚未落定就被提前滚偏。
@@ -585,12 +593,12 @@ final class ScrollshotController {
         let generation = sessionGeneration
         let began = Date()
 
-        guard sessionSnapshot.acceptedFrameCount < Self.maxFrames,
-              sessionSnapshot.decisions.count < Self.maxObservedFrames else {
+        guard hudMetrics.acceptedFrameCount < Self.maxFrames,
+              hudMetrics.observedFrameCount < Self.maxObservedFrames else {
             // 「帧数到顶」不是跟丢：已经采够了，该收尾而不是重来。
             if !hasReportedFrameLimit {
                 hasReportedFrameLimit = true
-                onLimitReached?(.frameCount(sessionSnapshot.acceptedFrameCount >= Self.maxFrames
+                onLimitReached?(.frameCount(hudMetrics.acceptedFrameCount >= Self.maxFrames
                     ? Self.maxFrames : Self.maxObservedFrames))
             }
             await finish(waitForCaptureTask: false)
@@ -630,8 +638,11 @@ final class ScrollshotController {
             autoScrollDriver?.observeFrameFeedback(didAdvance: false, isUnresolved: false)
             emitPreviewIfDue()
             return
-        case let .processed(image, decision, snapshot):
-            sessionSnapshot = snapshot
+        case let .processed(image, decision, hud, snapshot):
+            hudMetrics = hud
+            if let snapshot {
+                sessionSnapshot = snapshot
+            }
             autoScrollDriver?.observeFrameFeedback(
                 didAdvance: decision.isAccepted,
                 isUnresolved: decision.verdict == .unresolved
@@ -659,26 +670,26 @@ final class ScrollshotController {
             if decision.stalled, !hasReportedStall {
                 hasReportedStall = true
                 onStall?()
-            } else if hasReportedStall, !sessionSnapshot.isStalled {
+            } else if hasReportedStall, !hudMetrics.isStalled {
                 hasReportedStall = false
                 onRecovery?()
             }
             // 高度到顶单独判：帧被拒收但配准成功，所以它不会表现为 `stalled`。
             // 比较与上报都用宽度感知的有效上限（`session.outputHeightLimit`），
             // 否则窄窗口下内存已经吃紧、回调却还说没到顶。
-            if sessionSnapshot.coveredWorldHeight >= sessionSnapshot.outputHeightLimit, !hasReportedHeightLimit {
+            if hudMetrics.coveredWorldHeight >= hudMetrics.outputHeightLimit, !hasReportedHeightLimit {
                 hasReportedHeightLimit = true
                 autoScrollDriver?.stop()
-                onLimitReached?(.outputHeight(sessionSnapshot.outputHeightLimit))
+                onLimitReached?(.outputHeight(hudMetrics.outputHeightLimit))
             }
             guard decision.isAccepted else { return }
             emitDimensionsUpdate()
-            onProgress?(sessionSnapshot.acceptedFrameCount, sessionSnapshot.coveredWorldHeight)
+            onProgress?(hudMetrics.acceptedFrameCount, hudMetrics.coveredWorldHeight)
             emitPreviewIfDue()
         }
     }
 
-    var retainedPixelBytesForDiagnostics: Int { sessionSnapshot.retainedPixelBytes }
+    var retainedPixelBytesForDiagnostics: Int { hudMetrics.retainedPixelBytes }
 
     /// 诊断：把本帧的结论写成一行，并在「可疑帧」时把画面也落盘。
     ///
@@ -703,7 +714,7 @@ final class ScrollshotController {
         ScrollshotLogStore.shared.appendFrame(
             index: index,
             decision: decision,
-            coveredHeight: sessionSnapshot.coveredWorldHeight,
+            coveredHeight: hudMetrics.coveredWorldHeight,
             suspicious: suspicious
         )
 
@@ -711,7 +722,7 @@ final class ScrollshotController {
         // 拆成多个短表达式：拼成一个长串会让类型检查器超时。
         let confidence = String(format: "%.3f", decision.confidence)
         let sourceY = decision.sourceY.map(String.init) ?? "-"
-        let coveredHeight = sessionSnapshot.coveredWorldHeight
+        let coveredHeight = hudMetrics.coveredWorldHeight
         let warnings = decision.warnings.joined(separator: " | ")
         let parts = [
             "verdict=\(decision.verdict)",
@@ -721,8 +732,8 @@ final class ScrollshotController {
             "sourceY=\(sourceY)",
             "rows=\(decision.acceptedRows)",
             "sticky=\(decision.stickyRows)",
-            "coveredStart=\(sessionSnapshot.coveredWorldStart)",
-            "coveredEnd=\(sessionSnapshot.coveredWorldEnd)",
+            "coveredStart=\(hudMetrics.coveredWorldStart)",
+            "coveredEnd=\(hudMetrics.coveredWorldEnd)",
             "coveredHeight=\(coveredHeight)",
             "vision=\(decision.visionArbitrated)",
             "src=\(decision.matchSource?.rawValue ?? "-")",
@@ -847,16 +858,41 @@ final class ScrollshotController {
 /// 将像素转置、抽样对比、`ScrollshotSession.submit` 配准及收尾拼接从 `@MainActor` 移至
 /// 独立 Actor 串行执行，彻底避免长截图滚屏期间卡死主线程交互与进度浮层。
 private actor ScrollshotSessionWorker {
+    struct HUDMetrics: Sendable {
+        let acceptedFrameCount: Int
+        let observedFrameCount: Int
+        let coveredWorldStart: Int
+        let coveredWorldEnd: Int
+        let coveredWorldHeight: Int
+        let outputHeightLimit: Int
+        let canUndoSegment: Bool
+        let isStalled: Bool
+        let retainedPixelBytes: Int
+
+        init(from session: ScrollshotSession) {
+            self.acceptedFrameCount = session.acceptedFrameCount
+            self.observedFrameCount = session.decisions.count
+            self.coveredWorldStart = session.coveredWorldStart
+            self.coveredWorldEnd = session.coveredWorldEnd
+            self.coveredWorldHeight = session.coveredWorldHeight
+            self.outputHeightLimit = session.outputHeightLimit
+            self.canUndoSegment = session.canUndoSegment
+            self.isStalled = session.isStalled
+            self.retainedPixelBytes = session.retainedPixelBytes
+        }
+    }
+
     struct InitialSubmitResult: Sendable {
         let image: ScrollshotImage
         let decision: ScrollshotSession.Decision
+        let hud: HUDMetrics
         let snapshot: ScrollshotSession
     }
 
     enum FrameProcessResult: Sendable {
         case invalidImage
         case unchanged
-        case processed(image: ScrollshotImage, decision: ScrollshotSession.Decision, snapshot: ScrollshotSession)
+        case processed(image: ScrollshotImage, decision: ScrollshotSession.Decision, hud: HUDMetrics, snapshot: ScrollshotSession?)
     }
 
     struct FinishResult: Sendable {
@@ -888,7 +924,7 @@ private actor ScrollshotSessionWorker {
         }
         lastSubmitted = image
         let decision = session.submit(image)
-        return InitialSubmitResult(image: image, decision: decision, snapshot: session)
+        return InitialSubmitResult(image: image, decision: decision, hud: HUDMetrics(from: session), snapshot: session)
     }
 
     func processFrame(cgImage: CGImage) -> FrameProcessResult {
@@ -901,16 +937,22 @@ private actor ScrollshotSessionWorker {
         }
         lastSubmitted = image
         let decision = session.submit(image)
-        return .processed(image: image, decision: decision, snapshot: session)
+        // 仅在真正采纳新段时回传 ScrollshotSession 快照，拒绝/未对齐帧仅回传轻量 HUD 标量避免破坏内部数组 CoW。
+        return .processed(
+            image: image,
+            decision: decision,
+            hud: HUDMetrics(from: session),
+            snapshot: decision.isAccepted ? session : nil
+        )
     }
 
-    func undoLastSegment() -> (didUndo: Bool, snapshot: ScrollshotSession) {
+    func undoLastSegment() -> (didUndo: Bool, hud: HUDMetrics, snapshot: ScrollshotSession) {
         let didUndo = session.undoLastSegment()
         if didUndo {
             // 清空去重基准，确保撤销后用户继续微滚仍会被立刻采纳。
             lastSubmitted = nil
         }
-        return (didUndo, session)
+        return (didUndo, HUDMetrics(from: session), session)
     }
 
     func finishAndReset() -> FinishResult {

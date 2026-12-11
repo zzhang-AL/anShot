@@ -7291,7 +7291,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         reloadContent(preserveScroll: false)
     }
 
-    func applyTheme(_ newTheme: TopDockShelfTheme) {
+    func applyTheme(_ newTheme: TopDockShelfTheme, reload: Bool = true) {
         let shouldAnimate =
             newTheme != theme
             && window != nil
@@ -7318,7 +7318,9 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         statsBadge.theme = newTheme
         statsBadge.isHidden = true
         updateChromeInk()
-        reloadContent(preserveScroll: false)
+        if reload {
+            reloadContent(preserveScroll: false)
+        }
         needsLayout = true
         needsDisplay = true
     }
@@ -8013,7 +8015,7 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             (collection: $0, count: controller.store.itemCount(inCollection: $0.id))
         }
 
-        // 计算轻量内容指纹：再次展开时若数据、筛选、形态与外观状态未变化，直接零重建复用现有卡片树（首帧 < 0.5ms）。
+        // 计算 O(1) 轻量状态指纹：直接复用 store.revision 单调版本号，避免每次悬停/展开全量拼接多 MB 的 item.contentSignature。
         let scopeDigest: String
         switch controller.selectedScope {
         case .all: scopeDigest = "all"
@@ -8021,26 +8023,17 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         case .pinned: scopeDigest = "pin"
         case .collection(let id): scopeDigest = "col:\(id.uuidString)"
         }
-        let collectionDigest = collectionsWithCount.map {
-            "\($0.collection.id.uuidString)|\($0.collection.name)|\($0.collection.colorHex)|\($0.count)"
-        }.joined(separator: ",")
-        let itemDigest = items.map { item in
-            let colStr = item.collectionIDs.map(\.uuidString).joined(separator: ".")
-            let usedStamp = Int((item.lastUsedAt?.timeIntervalSinceReferenceDate ?? 0).rounded())
-            return "\(item.id.uuidString)|\(item.isPinned ? 1 : 0)|\(item.isFavorite ? 1 : 0)|\(colStr)|\(usedStamp)|\(item.title)|\(item.tags.joined(separator: ","))|\(item.contentSignature)"
-        }.joined(separator: ";")
         let snapshotKey = [
             placement.rawValue,
             theme.rawValue,
             scopeDigest,
-            collectionDigest,
             controller.selectedKind?.rawValue ?? "all",
             controller.searchQuery,
+            "\(controller.store.revision):\(items.count):\(items.first?.id.uuidString ?? "")",
             "\(totalCount):\(pinnedCount):\(favoritesCount)",
             controller.isPinnedOpen ? "1" : "0",
             controller.preferences.antiAccidentalTouch ? "1" : "0",
             controller.preferences.antiAccidentalModifier.rawValue,
-            itemDigest,
         ].joined(separator: "#")
 
         if !animateFilterChange, snapshotKey == lastRenderedSnapshotKey {
@@ -8731,7 +8724,8 @@ public final class TopDockShelfController {
         installWorkspaceActivationObserverIfNeeded()
         syncTriggerWindow()
         if let rootView {
-            rootView.applyTheme(preferences.theme)
+            let willReloadVisible = (panelWindow != nil && isShelfVisible)
+            rootView.applyTheme(preferences.theme, reload: !willReloadVisible)
             let placement = preferences.placement
             let geometry = TopDockNotchGeometry.resolve(for: Self.targetScreen())
             activeNotchGeometry = geometry

@@ -165,6 +165,11 @@ final class StudioInspectorView: NSView {
     private let saveAsButton = StudioPillButton(title: "", symbol: "folder.badge.plus", style: .secondary, height: 36, horizontalPad: 10)
 
     private var isSyncing = false
+    /// 按 Tab 惰性构建并复用页面视图，避免每次切换 Tab 反复创建卡片/按钮并向持久控件叠加重复 AutoLayout 约束。
+    private var cachedTabPages: [StudioInspectorTab: NSView] = [:]
+    private var mountedTab: StudioInspectorTab?
+    /// 缓存摄像头文件存在性检查，避免拖拽滑块 60Hz 调用 syncFromModel 时反复 stat 磁盘。
+    private var cachedCameraFileCheck: (url: URL?, exists: Bool) = (nil, false)
 
     // MARK: - 初始化
 
@@ -198,6 +203,8 @@ final class StudioInspectorView: NSView {
         let tabIndex = StudioInspectorTab.allCases.firstIndex(of: viewModel.activeTab) ?? 0
         if tabControl.selectedIndex != tabIndex {
             tabControl.setSelectedIndex(tabIndex, animated: false)
+        }
+        if mountedTab != viewModel.activeTab {
             rebuildActiveTabPage()
         }
 
@@ -349,8 +356,16 @@ final class StudioInspectorView: NSView {
         }
         micStatusHint.isHidden = false
 
-        // 镜头页（未录摄像头或关闭画中画时折叠子控件，清爽无干扰）
-        let hasCamera = project.cameraVideoURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        // 镜头页（未录摄像头或关闭画中画时折叠子控件，清爽无干扰；缓存 fileExists 避免 60Hz 拖拽滑块重复 stat）
+        let cameraURL = project.cameraVideoURL
+        let hasCamera: Bool
+        if cameraURL == cachedCameraFileCheck.url {
+            hasCamera = cachedCameraFileCheck.exists
+        } else {
+            let exists = cameraURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            cachedCameraFileCheck = (cameraURL, exists)
+            hasCamera = exists
+        }
         let camOn = hasCamera && project.cameraOverlay.isEnabled
         cameraEnabledToggle.isHidden = !hasCamera
         cameraEnabledToggle.isOn = camOn
@@ -453,8 +468,9 @@ final class StudioInspectorView: NSView {
 
         tabControl.onSelectionChanged = { [weak self] idx in
             guard let self, !self.isSyncing, StudioInspectorTab.allCases.indices.contains(idx) else { return }
-            self.viewModel.setActiveTab(StudioInspectorTab.allCases[idx])
-            self.rebuildActiveTabPage()
+            let target = StudioInspectorTab.allCases[idx]
+            guard target != self.viewModel.activeTab else { return }
+            self.viewModel.setActiveTab(target)
             self.syncFromModel()
         }
         addSubview(tabControl)
@@ -759,15 +775,23 @@ final class StudioInspectorView: NSView {
     }
 
     private func rebuildActiveTabPage() {
+        let tab = viewModel.activeTab
+        guard mountedTab != tab || pageContainer.subviews.isEmpty else { return }
         pageContainer.subviews.forEach { $0.removeFromSuperview() }
         let content: NSView
-        switch viewModel.activeTab {
-        case .canvas:          content = makeCanvasPage()
-        case .motionAndCursor: content = makeMotionAndCursorPage()
-        case .camera:          content = makeCameraPage()
-        case .audio:           content = makeAudioPage()
+        if let cached = cachedTabPages[tab] {
+            content = cached
+        } else {
+            switch tab {
+            case .canvas:          content = makeCanvasPage()
+            case .motionAndCursor: content = makeMotionAndCursorPage()
+            case .camera:          content = makeCameraPage()
+            case .audio:           content = makeAudioPage()
+            }
+            content.translatesAutoresizingMaskIntoConstraints = false
+            cachedTabPages[tab] = content
         }
-        content.translatesAutoresizingMaskIntoConstraints = false
+        mountedTab = tab
         pageContainer.addSubview(content)
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: pageContainer.leadingAnchor),

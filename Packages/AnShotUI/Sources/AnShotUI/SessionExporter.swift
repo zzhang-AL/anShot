@@ -132,7 +132,7 @@ enum SessionExporter {
         item.setData(png, forType: .png)
         var provider: LazyTIFFProvider?
         if includeLazyTIFF {
-            let lazy = LazyTIFFProvider(png: png)
+            let lazy = LazyTIFFProvider(png: png, pasteboard: pasteboard)
             item.setDataProvider(lazy, forTypes: [.tiff])
             provider = lazy
         }
@@ -141,7 +141,8 @@ enum SessionExporter {
         guard pasteboard.writeObjects([item]) else {
             return PasteboardCopyResult(pngData: png, didCopy: false)
         }
-        LazyTIFFProvider.current = provider
+        provider?.arm(changeCount: pasteboard.changeCount)
+        LazyTIFFProvider.installCurrent(provider)
 
         // Phase 1：后台两阶段精压（仅当剪贴板期间未被用户改写才静默替换为更小无损 PNG）。
         if enableLosslessOptimization, PNGOptimizer.locateExecutable() != nil {
@@ -149,7 +150,7 @@ enum SessionExporter {
             let isGeneral = (pasteboard === NSPasteboard.general)
             if isGeneral {
                 Task.detached(priority: .utility) {
-                    guard let optimized = PNGOptimizer.optimizeData(png) else { return }
+                    guard let optimized = await PNGOptimizer.optimizeDataAsync(png) else { return }
                     await MainActor.run {
                         let pb = NSPasteboard.general
                         guard pb.changeCount == expectedChangeCount else { return }
@@ -157,13 +158,14 @@ enum SessionExporter {
                         replacement.setData(optimized, forType: .png)
                         var replacementProvider: LazyTIFFProvider?
                         if includeLazyTIFF {
-                            let lazy = LazyTIFFProvider(png: optimized)
+                            let lazy = LazyTIFFProvider(png: optimized, pasteboard: pb)
                             replacement.setDataProvider(lazy, forTypes: [.tiff])
                             replacementProvider = lazy
                         }
                         pb.clearContents()
                         if pb.writeObjects([replacement]) {
-                            LazyTIFFProvider.current = replacementProvider
+                            replacementProvider?.arm(changeCount: pb.changeCount)
+                            LazyTIFFProvider.installCurrent(replacementProvider)
                             // 通知暂存坞对齐剪贴板计数，避免后台无损精压替换触发二次采集制造重复图片卡片。
                             NotificationCenter.default.post(
                                 name: ClipboardHistoryStore.didSilentlyReplacePasteboardNotification,
@@ -769,11 +771,39 @@ private final class SavePanelFormatAccessoryView: NSView {
 private final class LazyTIFFProvider: NSObject, NSPasteboardItemDataProvider {
 
     static var current: LazyTIFFProvider?
+    private static var expiryTask: Task<Void, Never>?
 
     private let png: Data
+    private weak var pasteboard: NSPasteboard?
+    private var expectedChangeCount: Int = -1
 
-    init(png: Data) {
+    init(png: Data, pasteboard: NSPasteboard) {
         self.png = png
+        self.pasteboard = pasteboard
+    }
+
+    func arm(changeCount: Int) {
+        self.expectedChangeCount = changeCount
+    }
+
+    static func installCurrent(_ provider: LazyTIFFProvider?) {
+        current = provider
+        expiryTask?.cancel()
+        expiryTask = nil
+        guard let provider else { return }
+        // 兜底防泄漏：若剪贴板被外部应用覆盖但 macOS 未触发 pasteboardFinishedWithDataProvider，
+        // 定期检查 changeCount 变化并在失效后立即释放数十 MB 的 PNG 字节。
+        expiryTask = Task { @MainActor [weak provider] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let provider, Self.current === provider else { return }
+                if let pb = provider.pasteboard, pb.changeCount != provider.expectedChangeCount {
+                    Self.current = nil
+                    Self.expiryTask = nil
+                    return
+                }
+            }
+        }
     }
 
     nonisolated func pasteboard(
@@ -791,7 +821,7 @@ private final class LazyTIFFProvider: NSObject, NSPasteboardItemDataProvider {
     nonisolated func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
         Task { @MainActor in
             if Self.current === self {
-                Self.current = nil
+                Self.installCurrent(nil)
             }
         }
     }

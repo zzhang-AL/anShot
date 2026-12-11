@@ -541,6 +541,7 @@ public final class RecordingCameraEngine: Sendable {
 
     private let duration: TimeInterval
     private let zoomSegments: [ZoomSegment]
+    private let computesCameraVelocity: Bool
     private let cursorStyle: StudioCursorStyle
     private let cameraOverlayStyle: StudioCameraOverlayStyle
     private let cameraSpotlightRanges: [StudioTimeRange]
@@ -560,6 +561,7 @@ public final class RecordingCameraEngine: Sendable {
     public init(project: RecordingStudioProject) {
         self.duration = max(0, project.telemetry.duration)
         self.zoomSegments = project.zoomSegments.sorted { $0.startTime < $1.startTime }
+        self.computesCameraVelocity = project.canvas.motionBlurIntensity > 0.01
         self.cursorStyle = project.cursor
         self.cameraOverlayStyle = project.cameraOverlay
         self.cameraSpotlightRanges = project.cameraSpotlightRanges
@@ -671,7 +673,7 @@ public final class RecordingCameraEngine: Sendable {
         let span = nextT - prevT
         var camVel = CGVector.zero
         var zoomVel = 0.0
-        if span > 0.002 && (!zoomSegments.isEmpty) {
+        if computesCameraVelocity && span > 0.002 && (!zoomSegments.isEmpty) {
             let (zPrev, rectPrev) = evaluateCameraViewport(at: prevT, cursorPos: sampleGrid(smoothedCursorGrid, at: prevT))
             let (zNext, rectNext) = evaluateCameraViewport(at: nextT, cursorPos: sampleGrid(smoothedCursorGrid, at: nextT))
             // 视口相对平移速度（换算到当前视口尺度，高倍放大下同样移动速度在画面上更快）

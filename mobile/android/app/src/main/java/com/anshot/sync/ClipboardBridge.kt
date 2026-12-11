@@ -176,14 +176,10 @@ object ClipboardBridge {
                 if (uri.authority == "${appCtx.packageName}.fileprovider" && !forceIgnoreDedup) {
                     return null
                 }
-                val bytes = runCatching {
-                    appCtx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }.getOrNull()
-                val digest = if (bytes != null && bytes.isNotEmpty()) {
-                    SyncDeduplicator.imageBytesDigest(bytes)
-                } else {
-                    SyncDeduplicator.textDigest("uri:$uri")
-                }
+                val streamDigest = runCatching {
+                    appCtx.contentResolver.openInputStream(uri)?.use { SyncDeduplicator.imageStreamDigest(it) }
+                }.getOrNull().orEmpty()
+                val digest = streamDigest.ifEmpty { SyncDeduplicator.textDigest("uri:$uri") }
                 if (!forceIgnoreDedup && !SyncDeduplicator.shouldAutoPushClipboard(digest, clipTs)) {
                     return null
                 }

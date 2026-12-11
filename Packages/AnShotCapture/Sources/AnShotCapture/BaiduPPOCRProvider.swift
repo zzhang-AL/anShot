@@ -21,6 +21,7 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 // MARK: - access_token
@@ -45,21 +46,41 @@ struct BaiduAccessTokenStore: Sendable {
     /// token 失效时百度返回的错误码：110 = 无效，111 = 已过期。
     static let invalidTokenCodes: Set<Int> = [110, 111]
 
+    private struct CachedToken: Sendable {
+        let owner: String
+        let token: String
+        let expiry: Date
+    }
+
+    private static let memoryCache = OSAllocatedUnfairLock<CachedToken?>(initialState: nil)
+
+    static func invalidateMemoryCache() {
+        memoryCache.withLock { $0 = nil }
+    }
+
     let settings: OCRProviderSettings
 
-    /// 取一个可用 token；缓存仍有效时直接用。
+    /// 取一个可用 token；优先命中进程内内存缓存，未命中时再读持久化密钥库。
     ///
     /// - Parameter forceRefresh: 忽略缓存强制换取，用于「服务端说 token 失效」之后的重试。
     func token(apiKey: String, secretKey: String, forceRefresh: Bool = false) async throws -> String {
         let owner = Self.fingerprint(apiKey: apiKey, secretKey: secretKey)
+        let now = Date()
         if !forceRefresh {
+            if let hit = Self.memoryCache.withLock({ cached -> String? in
+                guard let cached, cached.owner == owner, cached.expiry > now else { return nil }
+                return cached.token
+            }) {
+                return hit
+            }
             let cached = settings.storedSecret(for: Self.tokenAccount) ?? ""
             let expiryText = settings.storedSecret(for: Self.expiryAccount) ?? ""
             let cachedOwner = settings.storedSecret(for: Self.ownerAccount) ?? ""
             if !cached.isEmpty,
                cachedOwner == owner,
-               let expiry = ISO8601DateFormatter().date(from: expiryText),
-               expiry > Date() {
+               let expiry = try? Date(expiryText, strategy: .iso8601),
+               expiry > now {
+                Self.memoryCache.withLock { $0 = CachedToken(owner: owner, token: cached, expiry: expiry) }
                 return cached
             }
         }
@@ -67,14 +88,16 @@ struct BaiduAccessTokenStore: Sendable {
         let fetched = try await fetch(apiKey: apiKey, secretKey: secretKey)
         // 提前 1 小时当作过期：否则容易卡在边界上换回一个莫名其妙的 110。
         let expiry = Date().addingTimeInterval(max(fetched.expiresIn - 3600, 60))
+        Self.memoryCache.withLock { $0 = CachedToken(owner: owner, token: fetched.value, expiry: expiry) }
         try? settings.storeSecret(fetched.value, for: Self.tokenAccount)
-        try? settings.storeSecret(ISO8601DateFormatter().string(from: expiry), for: Self.expiryAccount)
+        try? settings.storeSecret(expiry.formatted(.iso8601), for: Self.expiryAccount)
         try? settings.storeSecret(owner, for: Self.ownerAccount)
         return fetched.value
     }
 
     /// 丢掉缓存。token 被服务端拒绝时调用。
     func invalidate() {
+        Self.invalidateMemoryCache()
         try? settings.storeSecret(nil, for: Self.tokenAccount)
         try? settings.storeSecret(nil, for: Self.expiryAccount)
         try? settings.storeSecret(nil, for: Self.ownerAccount)
@@ -207,9 +230,12 @@ public struct BaiduPPOCRProvider: OCRProvider {
         try encodeWithScale(image: image).base64
     }
 
-    /// 编码图片并返回相对于原图的实际缩放比（用于把服务端返回的 `rec_boxes` 还原回原图坐标）。
+    /// 编码图片并返回相对于原图的实际缩放比（优先高质量 JPEG q=0.88 缩减 4–8× 上传体积，失败回退 PNG）。
     static func encodeWithScale(image: CGImage) throws -> (base64: String, scaleX: Double, scaleY: Double) {
         let resized = resizeWithScaleIfNeeded(image, maxSide: maxSide)
+        if let jpeg = OCRImageEncoder.jpegData(from: resized.image, maxSide: maxSide, quality: 0.88) {
+            return (jpeg.base64EncodedString(), resized.scaleX, resized.scaleY)
+        }
         let buffer = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
             buffer as CFMutableData,

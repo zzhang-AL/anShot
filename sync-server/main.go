@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -176,7 +177,7 @@ type presenceTarget struct {
 	peerInfos []PeerLanInfo
 }
 
-func (h *SyncHub) PresenceSnapshot(roomID string) (int, []presenceTarget) {
+func (h *SyncHub) PresenceSnapshot(roomID string, exclude *wsClient) (int, []presenceTarget) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	set := h.rooms[roomID]
@@ -184,11 +185,57 @@ func (h *SyncHub) PresenceSnapshot(roomID string) (int, []presenceTarget) {
 	if peers == 0 {
 		return 0, nil
 	}
+	// 先 O(P) 单次收集本房间全部按 deviceId 去重后的最新 LAN 端点表，
+	// 避免原实现外层 P 次调用 peerLanInfosLocked 造成 O(P²) 分配与遍历。
+	type bestEntry struct {
+		info        PeerLanInfo
+		announcedAt int64
+		owner       *wsClient
+	}
+	byDevice := make(map[string]bestEntry, peers)
+	anon := make([]bestEntry, 0)
+	for client := range set {
+		if len(client.lanEndpoints) == 0 {
+			continue
+		}
+		info := PeerLanInfo{
+			DeviceID:   client.deviceID,
+			DeviceName: client.deviceName,
+			Platform:   client.platform,
+			Endpoints:  client.lanEndpoints,
+		}
+		if client.deviceID == "" {
+			anon = append(anon, bestEntry{info: info, announcedAt: client.lanAnnouncedAt, owner: client})
+			continue
+		}
+		if prev, ok := byDevice[client.deviceID]; !ok || client.lanAnnouncedAt >= prev.announcedAt {
+			byDevice[client.deviceID] = bestEntry{info: info, announcedAt: client.lanAnnouncedAt, owner: client}
+		}
+	}
+	allEntries := make([]bestEntry, 0, len(byDevice)+len(anon))
+	for _, entry := range byDevice {
+		allEntries = append(allEntries, entry)
+	}
+	allEntries = append(allEntries, anon...)
+
 	targets := make([]presenceTarget, 0, peers)
 	for client := range set {
+		if client == exclude {
+			continue
+		}
+		infos := make([]PeerLanInfo, 0, len(allEntries))
+		for _, entry := range allEntries {
+			if entry.owner == client {
+				continue
+			}
+			if client.deviceID != "" && entry.info.DeviceID == client.deviceID {
+				continue
+			}
+			infos = append(infos, entry.info)
+		}
 		targets = append(targets, presenceTarget{
 			client:    client,
-			peerInfos: h.peerLanInfosLocked(roomID, client),
+			peerInfos: infos,
 		})
 	}
 	return peers, targets
@@ -297,9 +344,12 @@ type wsInboundMessage struct {
 }
 
 const (
-	defaultAndroidAPKURL      = "https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk"
-	defaultAndroidReleasesURL = "https://github.com/zzhang-AL/anShot/releases"
-	shortcutSyncedSentinel    = "__ANSHOT_SYNCED__"
+	defaultAndroidAPKURL       = "https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk"
+	defaultAndroidReleasesURL  = "https://github.com/zzhang-AL/anShot/releases"
+	shortcutSyncedSentinel     = "__ANSHOT_SYNCED__"
+	maxShortcutCacheTotalBytes = 64 * 1024 * 1024 // 全服快捷指令内存热槽硬上限 64 MiB，防多房间 OOM
+	maxShortcutCacheRooms      = 64
+	shortcutSnapshotTTLMs      = int64(30 * time.Minute / time.Millisecond)
 )
 
 // shortcutFingerprint 用于智能双向同步判定内容是否变化（图片额外带 8×8 感知哈希抵御 iOS 重编码）。
@@ -348,18 +398,29 @@ type shortcutLastPush struct {
 	UpdatedAt   int64
 }
 
+type cachedWebAsset struct {
+	raw                []byte
+	gzipped            []byte
+	contentType        string
+	contentDisposition string
+	cacheControl       string
+	etag               string
+}
+
 // SyncServer 封装 HTTP + WebSocket 同步服务，便于独立运行与单元测试复用。
 type SyncServer struct {
-	store              *SyncStore
-	hub                *SyncHub
-	mux                *http.ServeMux
-	accessKey          string // 可选全局服务器访问密钥（ANSHOT_SERVER_ACCESS_KEY）
-	androidAPKURL      string // Android APK 下载地址（默认 GitHub Releases，可用 ANSHOT_ANDROID_APK_URL 覆盖）
-	startedAt          time.Time
-	shortcutMu         sync.RWMutex
-	shortcutLatest     map[string]shortcutSnapshot
-	shortcutLastSynced map[string]shortcutFingerprint
-	shortcutLastPushed map[string]shortcutLastPush
+	store                   *SyncStore
+	hub                     *SyncHub
+	mux                     *http.ServeMux
+	accessKey               string // 可选全局服务器访问密钥（ANSHOT_SERVER_ACCESS_KEY）
+	androidAPKURL           string // Android APK 下载地址（默认 GitHub Releases，可用 ANSHOT_ANDROID_APK_URL 覆盖）
+	startedAt               time.Time
+	staticAssets            map[string]cachedWebAsset
+	shortcutMu              sync.RWMutex
+	shortcutLatest          map[string]shortcutSnapshot
+	shortcutLatestTotalSize int64
+	shortcutLastSynced      map[string]shortcutFingerprint
+	shortcutLastPushed      map[string]shortcutLastPush
 }
 
 func NewSyncServer(store *SyncStore, accessKey string) *SyncServer {
@@ -370,12 +431,70 @@ func NewSyncServer(store *SyncStore, accessKey string) *SyncServer {
 		accessKey:          strings.TrimSpace(accessKey),
 		androidAPKURL:      envOrDefault("ANSHOT_ANDROID_APK_URL", defaultAndroidAPKURL),
 		startedAt:          time.Now(),
+		staticAssets:       preloadEmbeddedWebAssets(),
 		shortcutLatest:     make(map[string]shortcutSnapshot),
 		shortcutLastSynced: make(map[string]shortcutFingerprint),
 		shortcutLastPushed: make(map[string]shortcutLastPush),
 	}
 	srv.registerRoutes()
 	return srv
+}
+
+func preloadEmbeddedWebAssets() map[string]cachedWebAsset {
+	assets := make(map[string]cachedWebAsset, 8)
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		return assets
+	}
+	_ = fs.WalkDir(sub, ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		data, err := fs.ReadFile(sub, rel)
+		if err != nil {
+			return nil
+		}
+		ext := strings.ToLower(path.Ext(rel))
+		entry := cachedWebAsset{
+			raw:          data,
+			cacheControl: "public, max-age=300",
+		}
+		compressible := false
+		switch ext {
+		case ".html":
+			entry.contentType = "text/html; charset=utf-8"
+			compressible = true
+		case ".js":
+			entry.contentType = "application/javascript; charset=utf-8"
+			compressible = true
+		case ".svg":
+			entry.contentType = "image/svg+xml"
+			compressible = true
+		case ".css":
+			entry.contentType = "text/css; charset=utf-8"
+			compressible = true
+		case ".shortcut":
+			entry.contentType = "application/x-apple-shortcut"
+			entry.contentDisposition = `attachment; filename="` + path.Base(rel) + `"`
+			entry.cacheControl = "no-store"
+		default:
+			entry.contentType = "application/octet-stream"
+		}
+		sum := sha256.Sum256(data)
+		entry.etag = `"` + hex.EncodeToString(sum[:8]) + `"`
+		if compressible && len(data) >= 512 {
+			var gzBuf bytes.Buffer
+			if zw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression); err == nil {
+				_, _ = zw.Write(data)
+				if zw.Close() == nil && gzBuf.Len() < len(data) {
+					entry.gzipped = gzBuf.Bytes()
+				}
+			}
+		}
+		assets[rel] = entry
+		return nil
+	})
+	return assets
 }
 
 func (s *SyncServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -564,10 +683,11 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		close(client.stopCh)
 		_ = conn.Close()
 		<-done
-		s.broadcastPresence(roomID)
+		s.broadcastPresence(roomID, nil)
 	}()
 
-	s.broadcastPresence(roomID)
+	// 新连入客户端首帧 hello 已包含最新 peers 与 peerLanEndpoints，广播 presence 时排除其自身消除冗余双发。
+	s.broadcastPresence(roomID, client)
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -626,7 +746,7 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		case "announce":
 			sanitized := sanitizePrivateLanEndpoints(in.LanEndpoints)
 			if s.hub.SetLanEndpoints(client, sanitized) {
-				s.broadcastPresence(roomID)
+				s.broadcastPresence(roomID, nil)
 			}
 		case "push":
 			createdAt := in.CreatedAt
@@ -688,9 +808,9 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *SyncServer) broadcastPresence(roomID string) {
+func (s *SyncServer) broadcastPresence(roomID string, exclude *wsClient) {
 	nowMs := time.Now().UnixMilli()
-	peers, targets := s.hub.PresenceSnapshot(roomID)
+	peers, targets := s.hub.PresenceSnapshot(roomID, exclude)
 	for _, entry := range targets {
 		infos := entry.peerInfos
 		if infos == nil {
@@ -840,7 +960,7 @@ func (s *SyncServer) handleShortcutProfile(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (s *SyncServer) serveEmbeddedWebAsset(webRoot fs.FS, w http.ResponseWriter, r *http.Request) {
+func (s *SyncServer) serveEmbeddedWebAsset(_ fs.FS, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -849,33 +969,37 @@ func (s *SyncServer) serveEmbeddedWebAsset(webRoot fs.FS, w http.ResponseWriter,
 	if rel == "" || rel == "pair" {
 		rel = "pair.html"
 	}
-	data, err := fs.ReadFile(webRoot, rel)
-	if err != nil {
+	asset, ok := s.staticAssets[rel]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	switch strings.ToLower(path.Ext(rel)) {
-	case ".html":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	case ".js":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
-	case ".css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case ".shortcut":
-		w.Header().Set("Content-Type", "application/x-apple-shortcut")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+path.Base(rel)+`"`)
-		w.Header().Set("Cache-Control", "no-store")
-	default:
-		w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Type", asset.contentType)
+	if asset.contentDisposition != "" {
+		w.Header().Set("Content-Disposition", asset.contentDisposition)
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	if asset.cacheControl != "" {
+		w.Header().Set("Cache-Control", asset.cacheControl)
+	}
+	if asset.etag != "" && asset.cacheControl != "no-store" {
+		w.Header().Set("ETag", asset.etag)
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == asset.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	body := asset.raw
+	if len(asset.gzipped) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+		body = asset.gzipped
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = w.Write(data)
+	_, _ = w.Write(body)
 }
 
 func sniffImageContentType(data []byte) string {
@@ -953,19 +1077,78 @@ func computeShortcutFingerprint(contentType string, data []byte) shortcutFingerp
 	}
 }
 
-func (s *SyncServer) setShortcutLatestSnapshot(roomID, contentType string, data []byte) shortcutFingerprint {
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	fp := computeShortcutFingerprint(contentType, cp)
+func (s *SyncServer) setShortcutLatestSnapshot(
+	roomID, contentType string,
+	data []byte,
+	precomputedFP *shortcutFingerprint,
+	owned bool,
+) shortcutFingerprint {
+	buf := data
+	if !owned {
+		buf = make([]byte, len(data))
+		copy(buf, data)
+	}
+	var fp shortcutFingerprint
+	if precomputedFP != nil {
+		fp = *precomputedFP
+	} else {
+		fp = computeShortcutFingerprint(contentType, buf)
+	}
+	nowMs := time.Now().UnixMilli()
 	s.shortcutMu.Lock()
+	if prev, exists := s.shortcutLatest[roomID]; exists {
+		s.shortcutLatestTotalSize -= int64(len(prev.Data))
+	}
 	s.shortcutLatest[roomID] = shortcutSnapshot{
 		ContentType: contentType,
-		Data:        cp,
-		UpdatedAt:   time.Now().UnixMilli(),
+		Data:        buf,
+		UpdatedAt:   nowMs,
 		Fingerprint: fp,
 	}
+	s.shortcutLatestTotalSize += int64(len(buf))
+	s.pruneShortcutCachesLocked(nowMs, roomID)
 	s.shortcutMu.Unlock()
 	return fp
+}
+
+func (s *SyncServer) pruneShortcutCachesLocked(nowMs int64, keepRoomID string) {
+	// 1. 清理过期快照（默认 30 分钟 TTL）
+	for id, snap := range s.shortcutLatest {
+		if id == keepRoomID {
+			continue
+		}
+		if nowMs-snap.UpdatedAt > shortcutSnapshotTTLMs {
+			s.shortcutLatestTotalSize -= int64(len(snap.Data))
+			delete(s.shortcutLatest, id)
+			delete(s.shortcutLastSynced, id)
+			delete(s.shortcutLastPushed, id)
+		}
+	}
+	// 2. 按最旧 UpdatedAt 执行 LRU 淘汰，确保全服内存热槽永不突破房间数与 64 MiB 硬上限
+	for len(s.shortcutLatest) > maxShortcutCacheRooms ||
+		(s.shortcutLatestTotalSize > maxShortcutCacheTotalBytes && len(s.shortcutLatest) > 1) {
+		var oldestID string
+		var oldestTs int64 = math.MaxInt64
+		for id, snap := range s.shortcutLatest {
+			if id == keepRoomID {
+				continue
+			}
+			if snap.UpdatedAt < oldestTs {
+				oldestTs = snap.UpdatedAt
+				oldestID = id
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		s.shortcutLatestTotalSize -= int64(len(s.shortcutLatest[oldestID].Data))
+		delete(s.shortcutLatest, oldestID)
+		delete(s.shortcutLastSynced, oldestID)
+		delete(s.shortcutLastPushed, oldestID)
+	}
+	if s.shortcutLatestTotalSize < 0 {
+		s.shortcutLatestTotalSize = 0
+	}
 }
 
 func (s *SyncServer) setShortcutLastSynced(roomID string, fp shortcutFingerprint) {
@@ -1090,7 +1273,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 		if err != nil {
 			return SyncEnvelope{}, err
 		}
-		s.setShortcutLatestSnapshot(roomID, item.ContentType, item.Data)
+		s.setShortcutLatestSnapshot(roomID, item.ContentType, item.Data, &item.Fingerprint, true)
 		payloadObj, _ := json.Marshal(map[string]any{
 			"kind":          "image",
 			"title":         item.DeviceName + " 图片",
@@ -1121,7 +1304,7 @@ func (s *SyncServer) persistShortcutInbound(roomID, authToken string, item *pars
 		return saved, nil
 	}
 
-	s.setShortcutLatestSnapshot(roomID, "text/plain; charset=utf-8", item.Data)
+	s.setShortcutLatestSnapshot(roomID, "text/plain; charset=utf-8", item.Data, &item.Fingerprint, true)
 	payloadObj, _ := json.Marshal(map[string]any{
 		"kind":          "text",
 		"title":         truncateTitle(item.Text, 80),
@@ -1336,7 +1519,7 @@ func (s *SyncServer) handleShortcutLatest(w http.ResponseWriter, r *http.Request
 			return
 		}
 		ct := sanitizeShortcutLatestContentType(r.Header.Get("Content-Type"), data)
-		s.setShortcutLatestSnapshot(roomID, ct, data)
+		s.setShortcutLatestSnapshot(roomID, ct, data, nil, true)
 		w.WriteHeader(http.StatusNoContent)
 		return
 
@@ -1491,5 +1674,6 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	store.Close()
 	log.Println("anShot 多端同步服务端已优雅退出")
 }

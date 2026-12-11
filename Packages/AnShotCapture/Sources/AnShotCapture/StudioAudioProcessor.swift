@@ -793,7 +793,8 @@ public final class StudioVoiceEnhancer {
         loudnessNormalize: Bool,
         sampleRate: Double = 48_000,
         channelCount: Int = 2,
-        profile: StudioVoiceProfile? = nil
+        profile: StudioVoiceProfile? = nil,
+        preallocateMaxFrames: Int = 0
     ) {
         let sr = max(8_000, sampleRate)
         let ch = max(1, min(8, channelCount))
@@ -828,6 +829,9 @@ public final class StudioVoiceEnhancer {
         } else {
             self.fixedStaticGain = nil
         }
+        if preallocateMaxFrames > 0 {
+            self.scratchInterleaved = [Float](repeating: 0, count: preallocateMaxFrames * ch)
+        }
     }
 
     static func makeSecondOrderHighPass(cutoffHz: Double, sampleRate: Double) -> (b0: Double, b1: Double, b2: Double, a1: Double, a2: Double) {
@@ -847,9 +851,13 @@ public final class StudioVoiceEnhancer {
 
     /// 对一段线性交错 Float 样本进行就地处理（核心纯数学入口，同时供实时 AudioTap 与单元测试调用）。
     public func processInterleavedFloats(_ samples: inout [Float]) {
+        processInterleavedFloats(&samples, sampleCount: samples.count)
+    }
+
+    private func processInterleavedFloats(_ samples: inout [Float], sampleCount: Int) {
         guard noiseReduction || loudnessNormalize else { return }
         let ch = channelCount
-        let frameCount = samples.count / ch
+        let frameCount = min(samples.count, sampleCount) / ch
         guard frameCount > 0 else { return }
 
         // 柔和向下峰值压缩包络（仅压 >-16 dBFS 大声段，绝不放大安静段）
@@ -959,7 +967,7 @@ public final class StudioVoiceEnhancer {
         guard byteLength >= 2, byteLength % 2 == 0 else { return sampleBuffer }
         let sampleCount = byteLength / 2
 
-        if scratchInt16.count != sampleCount {
+        if scratchInt16.count < sampleCount {
             scratchInt16 = [Int16](repeating: 0, count: sampleCount)
         }
         let copyStatus = scratchInt16.withUnsafeMutableBytes { raw -> OSStatus in
@@ -968,14 +976,14 @@ public final class StudioVoiceEnhancer {
         }
         guard copyStatus == kCMBlockBufferNoErr else { return sampleBuffer }
 
-        if scratchInterleaved.count != sampleCount {
+        if scratchInterleaved.count < sampleCount {
             scratchInterleaved = [Float](repeating: 0, count: sampleCount)
         }
-        // Apple Accelerate vDSP 硬件向量化 Int16 ↔ Float32 转换（零额外堆分配，提速 ~8×）
+        // Apple Accelerate vDSP 硬件向量化 Int16 ↔ Float32 转换（预分配复用缓冲，零额外堆分配）
         vDSP_vflt16(scratchInt16, 1, &scratchInterleaved, 1, vDSP_Length(sampleCount))
         var invScale: Float = 1.0 / 32768.0
         vDSP_vsmul(scratchInterleaved, 1, &invScale, &scratchInterleaved, 1, vDSP_Length(sampleCount))
-        processInterleavedFloats(&scratchInterleaved)
+        processInterleavedFloats(&scratchInterleaved, sampleCount: sampleCount)
         var outScale: Float = 32767.0
         vDSP_vsmul(scratchInterleaved, 1, &outScale, &scratchInterleaved, 1, vDSP_Length(sampleCount))
         var lowClip: Float = -32768.0
@@ -1039,26 +1047,36 @@ public final class StudioVoiceEnhancer {
             let channels = min(channelCount, bufferList.count)
             guard channels > 0 else { return }
             let needed = frameCount * channels
-            if scratchInterleaved.count != needed {
+            if scratchInterleaved.count < needed {
                 scratchInterleaved = [Float](repeating: 0, count: needed)
             }
-            for c in 0..<channels {
-                guard let mData = bufferList[c].mData else { continue }
-                let byteCount = Int(bufferList[c].mDataByteSize)
-                let availFrames = min(frameCount, byteCount / MemoryLayout<Float>.size)
-                let ptr = mData.assumingMemoryBound(to: Float.self)
-                for f in 0..<availFrames {
-                    scratchInterleaved[f * channels + c] = ptr[f]
+            scratchInterleaved.withUnsafeMutableBufferPointer { scratch in
+                guard let dst = scratch.baseAddress else { return }
+                for c in 0..<channels {
+                    guard let mData = bufferList[c].mData else { continue }
+                    let byteCount = Int(bufferList[c].mDataByteSize)
+                    let availFrames = min(frameCount, byteCount / MemoryLayout<Float>.size)
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    var dstIdx = c
+                    for f in 0..<availFrames {
+                        dst[dstIdx] = ptr[f]
+                        dstIdx += channels
+                    }
                 }
             }
-            processInterleavedFloats(&scratchInterleaved)
-            for c in 0..<channels {
-                guard let mData = bufferList[c].mData else { continue }
-                let byteCount = Int(bufferList[c].mDataByteSize)
-                let availFrames = min(frameCount, byteCount / MemoryLayout<Float>.size)
-                let ptr = mData.assumingMemoryBound(to: Float.self)
-                for f in 0..<availFrames {
-                    ptr[f] = scratchInterleaved[f * channels + c]
+            processInterleavedFloats(&scratchInterleaved, sampleCount: needed)
+            scratchInterleaved.withUnsafeBufferPointer { scratch in
+                guard let src = scratch.baseAddress else { return }
+                for c in 0..<channels {
+                    guard let mData = bufferList[c].mData else { continue }
+                    let byteCount = Int(bufferList[c].mDataByteSize)
+                    let availFrames = min(frameCount, byteCount / MemoryLayout<Float>.size)
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    var srcIdx = c
+                    for f in 0..<availFrames {
+                        ptr[f] = src[srcIdx]
+                        srcIdx += channels
+                    }
                 }
             }
         } else {
@@ -1068,16 +1086,18 @@ public final class StudioVoiceEnhancer {
                 Int(bufferList[0].mDataByteSize) / MemoryLayout<Float>.size
             )
             guard totalFloats > 0 else { return }
-            if scratchInterleaved.count != totalFloats {
+            if scratchInterleaved.count < totalFloats {
                 scratchInterleaved = [Float](repeating: 0, count: totalFloats)
             }
-            let ptr = mData.assumingMemoryBound(to: Float.self)
-            for i in 0..<totalFloats {
-                scratchInterleaved[i] = ptr[i]
+            let byteSize = totalFloats * MemoryLayout<Float>.size
+            scratchInterleaved.withUnsafeMutableBytes { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                memcpy(dstBase, mData, byteSize)
             }
-            processInterleavedFloats(&scratchInterleaved)
-            for i in 0..<totalFloats {
-                ptr[i] = scratchInterleaved[i]
+            processInterleavedFloats(&scratchInterleaved, sampleCount: totalFloats)
+            scratchInterleaved.withUnsafeBytes { src in
+                guard let srcBase = src.baseAddress else { return }
+                memcpy(mData, srcBase, byteSize)
             }
         }
     }
@@ -1106,7 +1126,7 @@ public final class StudioVoiceEnhancer {
                 let storage = MTAudioProcessingTapGetStorage(tap)
                 Unmanaged<VoiceEnhancerTapContext>.fromOpaque(storage).release()
             },
-            prepare: { tap, _, processingFormat in
+            prepare: { tap, maxFrames, processingFormat in
                 let storage = MTAudioProcessingTapGetStorage(tap)
                 let ctx = Unmanaged<VoiceEnhancerTapContext>.fromOpaque(storage).takeUnretainedValue()
                 let asbd = processingFormat.pointee
@@ -1120,7 +1140,8 @@ public final class StudioVoiceEnhancer {
                         loudnessNormalize: ctx.loudnessNormalize,
                         sampleRate: max(8_000, asbd.mSampleRate),
                         channelCount: max(1, Int(asbd.mChannelsPerFrame)),
-                        profile: ctx.profile
+                        profile: ctx.profile,
+                        preallocateMaxFrames: max(4096, Int(maxFrames))
                     )
                 } else {
                     ctx.enhancer = nil

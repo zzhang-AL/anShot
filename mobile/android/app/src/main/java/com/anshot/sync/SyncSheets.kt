@@ -1120,7 +1120,7 @@ internal object SyncSheets {
                         liveRefreshExecutor.execute {
                             if (sheetClosed.get()) return@execute
                             val fresh = runCatching {
-                                SyncBridgeClient.fetchSnapshot(activity, forceRefreshIp = true)
+                                SyncBridgeClient.fetchSnapshot(activity, forceRefreshIp = false)
                             }.getOrNull() ?: return@execute
                             mainHandler.post {
                                 if (sheetClosed.get() || !dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post

@@ -11,6 +11,7 @@
 
 import CryptoKit
 import Foundation
+import zlib
 
 // MARK: - 局域网共享与接收数据模型
 
@@ -533,26 +534,21 @@ public final class LANStreamingZipWriter {
         let isDirectory: Bool
     }
 
-    private static let crc32Table: [UInt32] = {
-        (0..<256).map { i -> UInt32 in
-            var c = UInt32(i)
-            for _ in 0..<8 {
-                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
-            }
-            return c
-        }
-    }()
-
     public static func updateCRC32(_ crc: UInt32, data: Data) -> UInt32 {
-        var c = crc
+        guard !data.isEmpty else { return crc }
+        var running = uLong(crc ^ 0xFFFF_FFFF)
         data.withUnsafeBytes { raw in
-            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-            for i in 0..<raw.count {
-                let idx = Int((c ^ UInt32(ptr[i])) & 0xFF)
-                c = crc32Table[idx] ^ (c >> 8)
+            guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return }
+            var offset = 0
+            let total = raw.count
+            let maxChunk = Int(Int32.max)
+            while offset < total {
+                let chunk = min(maxChunk, total - offset)
+                running = zlib.crc32(running, base.advanced(by: offset), uInt(chunk))
+                offset += chunk
             }
         }
-        return c
+        return UInt32(truncatingIfNeeded: running) ^ 0xFFFF_FFFF
     }
 
     private var writtenOffset: UInt64 = 0

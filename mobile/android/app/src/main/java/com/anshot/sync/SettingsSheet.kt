@@ -278,15 +278,27 @@ internal object SettingsSheet {
                     pendingRefreshTask = null
                     if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@Runnable
                     val fresh = cb.onRefreshSnapshot()
+                    val prevRtt = snap.status.rttMs
                     snap = fresh
                     val sig = rootRenderSignature(fresh, cb.isAccessibilityEnabled())
+                    val host = activeStatusHost
                     if (sig != lastRootSignature) {
                         lastRootSignature = sig
-                        val host = activeStatusHost
                         if (host != null && (twoPane || currentGroup == null)) {
                             host.removeAllViews()
                             host.addView(buildStatusCard(activity, fresh, cb))
                             syncNavSummaries()
+                        }
+                    } else if (fresh.status.rttMs != prevRtt && host != null && (twoPane || currentGroup == null)) {
+                        // 仅 RTT 延迟数值变动时就地更新文本，避免每 25s 心跳整卡销毁重建。
+                        val pres = StatusPresenter.present(fresh.status, fresh.isEnabled, fresh.isConfigured)
+                        host.findViewWithTag<TextView>("anshot_status_title")?.let { tv ->
+                            val nextTitle = StatusPresenter.resolve(activity, pres.title)
+                            if (tv.text?.toString() != nextTitle) tv.text = nextTitle
+                        }
+                        host.findViewWithTag<TextView>("anshot_status_detail")?.let { tv ->
+                            val nextDetail = StatusPresenter.resolve(activity, pres.detail)
+                            if (tv.text?.toString() != nextDetail) tv.text = nextDetail
                         }
                     }
                 }
@@ -481,8 +493,7 @@ internal object SettingsSheet {
             snap.status.errorCode,
             snap.status.retryInSec,
             snap.status.channel,
-            snap.status.peers,
-            snap.status.rttMs
+            snap.status.peers
         ).joinToString("|")
 
     private fun backgroundSummary(activity: AppCompatActivity, snap: SyncBridgeClient.Snapshot): String = when {
@@ -532,6 +543,7 @@ internal object SettingsSheet {
             background = UiKit.roundedBg(activity, toneColor, 4f)
         })
         titleRow.addView(TextView(activity).apply {
+            tag = "anshot_status_title"
             text = StatusPresenter.resolve(activity, pres.title)
             textSize = 15f
             fontFeatureSettings = "tnum"
@@ -542,6 +554,7 @@ internal object SettingsSheet {
         card.addView(titleRow)
 
         card.addView(TextView(activity).apply {
+            tag = "anshot_status_detail"
             text = StatusPresenter.resolve(activity, pres.detail)
             textSize = 12.5f
             setLineSpacing(UiKit.dpF(activity, 3f), 1f)

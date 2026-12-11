@@ -1271,6 +1271,72 @@ public enum AnnotationRenderer {
         drawCenteredText(label, center: labelCenter, font: font, color: stroke.color, in: context)
     }
 
+    /// 从位图上下文中仅拷贝放大镜采样半径内的局部像素 ROI，将 5K 画布内存开销从 ~59 MB 降至数十 KB。
+    private static func makeMagnifierROIImage(
+        in context: CGContext,
+        center: PixelPoint,
+        radius: Double,
+        zoom: Double,
+        canvasOrigin: PixelPoint
+    ) -> (image: CGImage, drawRect: CGRect)? {
+        guard let rawData = context.data,
+              context.bitsPerComponent == 8,
+              context.bitsPerPixel == 32,
+              let colorSpace = context.colorSpace
+        else { return nil }
+        let ctxW = context.width
+        let ctxH = context.height
+        let srcBytesPerRow = context.bytesPerRow
+        guard ctxW > 0, ctxH > 0, srcBytesPerRow >= ctxW * 4 else { return nil }
+
+        let cx = center.x - canvasOrigin.x
+        let cy = center.y - canvasOrigin.y
+        let halfSpan = (radius / zoom) + 4.0
+        let x0 = max(0, Int(floor(cx - halfSpan)))
+        let y0 = max(0, Int(floor(cy - halfSpan)))
+        let x1 = min(ctxW, Int(ceil(cx + halfSpan)))
+        let y1 = min(ctxH, Int(ceil(cy + halfSpan)))
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        guard roiW > 0, roiH > 0 else { return nil }
+
+        let dstBytesPerRow = roiW * 4
+        var roiData = Data(count: dstBytesPerRow * roiH)
+        let srcBase = rawData.assumingMemoryBound(to: UInt8.self)
+        roiData.withUnsafeMutableBytes { dstRaw in
+            guard let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let xByteOffset = x0 * 4
+            for row in 0..<roiH {
+                let srcRow = srcBase.advanced(by: (y0 + row) * srcBytesPerRow + xByteOffset)
+                let dstRow = dstBase.advanced(by: row * dstBytesPerRow)
+                memcpy(dstRow, srcRow, dstBytesPerRow)
+            }
+        }
+        guard let provider = CGDataProvider(data: roiData as CFData),
+              let roiImage = CGImage(
+                  width: roiW,
+                  height: roiH,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: dstBytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: context.bitmapInfo,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              )
+        else { return nil }
+
+        let drawRect = CGRect(
+            x: (canvasOrigin.x + Double(x0) - center.x) * zoom,
+            y: (center.y - (canvasOrigin.y + Double(y0) + Double(roiH))) * zoom,
+            width: Double(roiW) * zoom,
+            height: Double(roiH) * zoom
+        )
+        return (roiImage, drawRect)
+    }
+
     /// 放大镜：把圆心处底图高精度放大后画回圆形镜片，并配光学玻璃双环与顶部镀膜反光弧。
     private static func drawMagnifier(
         center: PixelPoint,
@@ -1314,9 +1380,22 @@ public enum AnnotationRenderer {
         context.strokePath()
         context.restoreGState()
 
-        // 2. 光学高精度放大底图采样。
+        // 2. 光学高精度放大底图采样（优先仅裁取镜片覆盖的局部 ROI 像素，避免 5K 画布每次 `makeImage()` 全量拷贝 59 MB）。
         context.saveGState()
-        if let snapshot = context.makeImage() {
+        if let roi = makeMagnifierROIImage(
+            in: context,
+            center: center,
+            radius: radius,
+            zoom: zoom,
+            canvasOrigin: canvasOrigin
+        ) {
+            context.addPath(path)
+            context.clip()
+            context.translateBy(x: center.x, y: center.y)
+            context.scaleBy(x: 1, y: -1)
+            context.interpolationQuality = .high
+            context.draw(roi.image, in: roi.drawRect)
+        } else if let snapshot = context.makeImage() {
             context.addPath(path)
             context.clip()
 

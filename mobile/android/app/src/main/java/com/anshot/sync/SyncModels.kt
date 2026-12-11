@@ -61,6 +61,29 @@ object SyncRepository {
     private val itemsMap = LinkedHashMap<String, SyncedItem>()
     private var cachedSortedSnapshot: List<SyncedItem>? = null
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private var activeBatchDepth: Int = 0
+    private var batchMutated: Boolean = false
+
+    /** 合并批量写入（如 hello/reconcile 历史追平），仅在最外层批次结束时触发一次持久化与监听通知。 */
+    fun <T> runBatch(block: () -> T): T {
+        synchronized(lock) { activeBatchDepth += 1 }
+        try {
+            return block()
+        } finally {
+            var shouldNotify = false
+            synchronized(lock) {
+                activeBatchDepth = maxOf(0, activeBatchDepth - 1)
+                if (activeBatchDepth == 0 && batchMutated) {
+                    batchMutated = false
+                    schedulePersistLocked()
+                    shouldNotify = true
+                }
+            }
+            if (shouldNotify) {
+                notifyAllListeners()
+            }
+        }
+    }
 
     @Volatile
     var itemsVersion: Long = 1L
@@ -341,9 +364,18 @@ object SyncRepository {
                     markItemsMutatedLocked()
                 }
             }
-            schedulePersistLocked()
+            val shouldNotify: Boolean
+            if (activeBatchDepth > 0) {
+                batchMutated = true
+                shouldNotify = false
+            } else {
+                schedulePersistLocked()
+                shouldNotify = true
+            }
+            shouldNotify
+        }.let { notifyNow ->
+            if (notifyNow) notifyAllListeners()
         }
-        notifyAllListeners()
     }
 
     fun attachLocalImage(itemId: String, localPath: String, contentDigest: String = "", secondaryDigest: String = "") {
@@ -376,9 +408,18 @@ object SyncRepository {
             }
             itemsMap[key] = updated
             markItemsMutatedLocked()
-            schedulePersistLocked()
+            val shouldNotify: Boolean
+            if (activeBatchDepth > 0) {
+                batchMutated = true
+                shouldNotify = false
+            } else {
+                schedulePersistLocked()
+                shouldNotify = true
+            }
+            shouldNotify
+        }.let { notifyNow ->
+            if (notifyNow) notifyAllListeners()
         }
-        notifyAllListeners()
     }
 
     fun remove(id: String) {

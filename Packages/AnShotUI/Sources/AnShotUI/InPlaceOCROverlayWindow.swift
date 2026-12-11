@@ -161,10 +161,29 @@ final class InPlaceOCRCanvasView: NSView {
     private var isPanningCanvas = false
     private var lastPanViewPoint: CGPoint?
 
+    private struct CachedTextKitEngine {
+        let width: CGFloat
+        let textStorage: NSTextStorage
+        let layoutManager: NSLayoutManager
+        let textContainer: NSTextContainer
+    }
+
+    private struct MultiLineSelectionKey: Equatable {
+        let blocksVersion: UInt64
+        let scaleBucket: Int
+        let mode: InPlaceOCROverlayWindow.Mode
+        let startX: Double
+        let startY: Double
+        let endX: Double
+        let endY: Double
+    }
+
     // 排版缓存
     private var cachedLayoutVersion: UInt64 = 0
     private var cachedLayoutScaleBucket: Int = -1
     private var cachedBlockLayouts: [Int: CachedBlockLayout] = [:]
+    private var cachedTextKitEngines: [Int: CachedTextKitEngine] = [:]
+    private var lastMultiLineSelectionCache: (key: MultiLineSelectionKey, result: (text: String, highlightRects: [CGRect])?)?
 
     /// 缩放倍率（1.0 = 完整适应画布，最大 4.0×）。
     private(set) var zoomFactor: CGFloat = 1.0
@@ -280,6 +299,8 @@ final class InPlaceOCRCanvasView: NSView {
     private func invalidateLayoutCache() {
         cachedLayoutScaleBucket = -1
         cachedBlockLayouts.removeAll(keepingCapacity: false)
+        cachedTextKitEngines.removeAll(keepingCapacity: false)
+        lastMultiLineSelectionCache = nil
     }
 
     // MARK: 缩放与平移
@@ -720,6 +741,8 @@ final class InPlaceOCRCanvasView: NSView {
             cachedLayoutVersion = blocksVersion
             cachedLayoutScaleBucket = scaleBucket
             cachedBlockLayouts.removeAll(keepingCapacity: true)
+            cachedTextKitEngines.removeAll(keepingCapacity: true)
+            lastMultiLineSelectionCache = nil
         }
 
         for (index, block) in blocks.enumerated() {
@@ -1067,6 +1090,27 @@ final class InPlaceOCRCanvasView: NSView {
         }
         let scale = displayScale
         guard scale > 0 else { return nil }
+        let scaleBucket = Int((scale * 40).rounded())
+        if cachedLayoutVersion != blocksVersion || cachedLayoutScaleBucket != scaleBucket {
+            cachedLayoutVersion = blocksVersion
+            cachedLayoutScaleBucket = scaleBucket
+            cachedBlockLayouts.removeAll(keepingCapacity: true)
+            cachedTextKitEngines.removeAll(keepingCapacity: true)
+            lastMultiLineSelectionCache = nil
+        }
+
+        let cacheKey = MultiLineSelectionKey(
+            blocksVersion: blocksVersion,
+            scaleBucket: scaleBucket,
+            mode: mode,
+            startX: startPixel.x,
+            startY: startPixel.y,
+            endX: endPixel.x,
+            endY: endPixel.y
+        )
+        if let cached = lastMultiLineSelectionCache, cached.key == cacheKey {
+            return cached.result
+        }
 
         // 仅当存在多行整段译文块且选区端点命中或全覆盖它时启用 2D 排版选区。
         let startView = viewPoint(for: startPixel)
@@ -1086,7 +1130,10 @@ final class InPlaceOCRCanvasView: NSView {
         let hasAnyParagraphBlock = touchedBlocks.contains { idx in
             blockDrawingGeometry(for: blocks[idx], scale: scale).isParagraphBlock
         }
-        guard hasAnyParagraphBlock else { return nil }
+        guard hasAnyParagraphBlock else {
+            lastMultiLineSelectionCache = (cacheKey, nil)
+            return nil
+        }
 
         // 若单块内全选（如双击整段或 ⌘A），直接用完整多行高亮矩形返回。
         let isForward: Bool
@@ -1136,14 +1183,30 @@ final class InPlaceOCRCanvasView: NSView {
                 let totalLen = nsText.length
                 guard totalLen > 0 else { continue }
 
-                let textStorage = NSTextStorage(attributedString: layout.attributed)
-                let layoutManager = NSLayoutManager()
-                let textContainer = NSTextContainer(size: CGSize(width: max(1, drawRect.width), height: .greatestFiniteMagnitude))
-                textContainer.lineFragmentPadding = 0
-                textContainer.lineBreakMode = .byWordWrapping
-                layoutManager.addTextContainer(textContainer)
-                textStorage.addLayoutManager(layoutManager)
-                layoutManager.ensureLayout(for: textContainer)
+                let containerWidth = max(1, drawRect.width)
+                let engine: CachedTextKitEngine
+                if let cachedEngine = cachedTextKitEngines[blockIndex], abs(cachedEngine.width - containerWidth) <= 0.5 {
+                    engine = cachedEngine
+                } else {
+                    let textStorage = NSTextStorage(attributedString: layout.attributed)
+                    let layoutManager = NSLayoutManager()
+                    let textContainer = NSTextContainer(size: CGSize(width: containerWidth, height: .greatestFiniteMagnitude))
+                    textContainer.lineFragmentPadding = 0
+                    textContainer.lineBreakMode = .byWordWrapping
+                    layoutManager.addTextContainer(textContainer)
+                    textStorage.addLayoutManager(layoutManager)
+                    layoutManager.ensureLayout(for: textContainer)
+                    let created = CachedTextKitEngine(
+                        width: containerWidth,
+                        textStorage: textStorage,
+                        layoutManager: layoutManager,
+                        textContainer: textContainer
+                    )
+                    cachedTextKitEngines[blockIndex] = created
+                    engine = created
+                }
+                let layoutManager = engine.layoutManager
+                let textContainer = engine.textContainer
 
                 let rangeStart: Int
                 let rangeEnd: Int
@@ -1239,7 +1302,9 @@ final class InPlaceOCRCanvasView: NSView {
             }
         }
 
-        return (selectedPieces.joined(separator: "\n"), highlightRects)
+        let resolved = (selectedPieces.joined(separator: "\n"), highlightRects)
+        lastMultiLineSelectionCache = (cacheKey, resolved)
+        return resolved
     }
 
     private func nearestBlockIndex(for point: PixelPoint) -> Int? {
@@ -2276,10 +2341,11 @@ final class InPlaceOCROverlayWindow: NSObject, NSWindowDelegate {
             return
         }
 
+        // 原文模式直接透视原图，不绘制覆盖底色，传 image: nil 彻底跳过逐块背景环带像素采样。
         let blocks = InPlaceOCRLayoutEngine.buildBlocks(
             from: result.lines,
             translations: nil,
-            image: sourceImage,
+            image: nil,
             imagePixelSize: effectivePixelSize
         )
         canvas.update(image: sourceImage, blocks: blocks, pixelSize: effectivePixelSize)

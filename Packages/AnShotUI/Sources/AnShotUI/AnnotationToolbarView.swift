@@ -78,11 +78,17 @@ final class AnnotationToolbarView: NSView {
     }
 
     var canUndo = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard canUndo != oldValue else { return }
+            needsDisplay = true
+        }
     }
 
     var canRedo = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard canRedo != oldValue else { return }
+            needsDisplay = true
+        }
     }
 
     /// 是否显示「录制 / 长截图 / OCR」三个抓屏动作。
@@ -546,6 +552,10 @@ final class AnnotationToolbarView: NSView {
     }
 
     private func syncBackdropBlurViews() {
+        guard !isHidden, !bounds.isEmpty else {
+            syncBackdropBlurState()
+            return
+        }
         let input = layoutInput
         let barRect = CGRect(origin: CGPoint(x: 0, y: input.barOriginY), size: input.barSize)
         let panelRect = input.panelFrame
