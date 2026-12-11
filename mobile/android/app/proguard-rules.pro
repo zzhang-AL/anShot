@@ -13,14 +13,21 @@
     public <init>(android.content.Context, android.util.AttributeSet, int);
 }
 
-# OkHttp / Okio 可选平台依赖不触发 R8 告警
+# OkHttp / Okio / Ktor CIO 可选 JVM/平台依赖不触发 R8 告警
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-dontwarn io.ktor.**
+-dontwarn org.slf4j.**
+-dontwarn kotlinx.coroutines.**
+-dontwarn java.lang.management.**
+-dontwarn sun.misc.**
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+-keep class io.ktor.server.cio.** { *; }
 
 # 彻底移除生产环境冗余调试日志调用
 -assumenosideeffects class android.util.Log {

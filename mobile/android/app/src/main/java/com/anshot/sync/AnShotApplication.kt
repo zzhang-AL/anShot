@@ -1,46 +1,44 @@
 package com.anshot.sync
 
-import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
-import android.os.Build
-import android.os.Process
+import android.os.Handler
+import android.os.Looper
+import java.io.File
 
 /**
- * 全局应用入口与按进程隔离的内存管家：
- * - :sync 纯后台进程仅维护轻量同步引擎，绝不触碰任何 UI / Bitmap / RenderThread 类；
- * - 主 UI 进程退到后台第一时间清空缩略图缓存并通知 :sync 进程清理闲置连接。
+ * 单进程应用入口与内存管家：
+ * - 进程冷启动第一时间挂载同步历史持久化文件并按配置静默恢复后台连接；
+ * - 应用退后台或系统内存紧张时统一清理缩略图位图、QR 缓存与闲置连接池，彻底消除 4 进程常驻与 Binder IPC 开销。
  */
 class AnShotApplication : Application() {
 
-    private val isSyncProcess: Boolean by lazy { currentProcessName().endsWith(":sync") }
-
-    private fun currentProcessName(): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            return getProcessName() ?: packageName
+    override fun onCreate() {
+        super.onCreate()
+        val appCtx = applicationContext
+        SyncRepository.attachStorage(File(appCtx.filesDir, "sync_history.json"))
+        SyncController.ensureAttached()
+        Handler(Looper.getMainLooper()).post {
+            val prefs = SyncPrefs(appCtx)
+            if (prefs.isEnabled && prefs.isConfigured) {
+                SyncRuntime.startIfNeeded(appCtx)
+            }
         }
-        val pid = Process.myPid()
-        val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager
-        return am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName ?: packageName
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            if (isSyncProcess) {
-                SyncRuntime.trimBackgroundMemory()
-            } else {
-                ThumbnailLoader.clearMemory()
-            }
+            ThumbnailLoader.clearMemory()
+            QRCodeGenerator.clearCache()
+            SyncRuntime.trimBackgroundMemory()
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        if (isSyncProcess) {
-            SyncRuntime.trimBackgroundMemory()
-        } else {
-            ThumbnailLoader.clearMemory()
-        }
+        ThumbnailLoader.clearMemory()
+        QRCodeGenerator.clearCache()
+        SyncRuntime.trimBackgroundMemory()
     }
 }

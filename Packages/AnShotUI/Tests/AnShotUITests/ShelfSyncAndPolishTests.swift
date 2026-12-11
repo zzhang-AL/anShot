@@ -560,6 +560,8 @@ struct ShelfSyncAndPolishTests {
         let lanPort = serviceMac.activeLANPort
         #expect(lanPort > 0, "局域网直连应自动启动内置中继并绑定有效端口")
         #expect(serviceMac.state.isConnected)
+        #expect(serviceMac.primaryWebSocketSessionCreateCountForTesting == 0, "局域网直连宿主必须走进程内直连桥，严禁建立 127.0.0.1 自回环 WebSocket")
+        #expect(!serviceMac.hasActivePrimaryWebSocketSessionForTesting)
 
         let lanBase = "http://127.0.0.1:\(lanPort)"
 

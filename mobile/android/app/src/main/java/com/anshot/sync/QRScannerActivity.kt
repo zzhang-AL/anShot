@@ -24,7 +24,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
@@ -251,17 +250,8 @@ class QRScannerActivity : AppCompatActivity() {
         cameraBound = false
         decodeExecutor.shutdownNow()
         rootFrame.removeAllViews()
-        val shouldExitProcess = !isChangingConfigurations
         activeActivityCount.decrementAndGet()
         super.onDestroy()
-        // 独立 :scanner 进程在扫码结果回传主进程后迅速退出，立即归还全部相机 HAL / GL 显存（守卫快关快开新实例）
-        if (shouldExitProcess) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (activeActivityCount.get() == 0) {
-                    Process.killProcess(Process.myPid())
-                }
-            }, 350L)
-        }
     }
 
     private fun configureImmersiveWindow() {

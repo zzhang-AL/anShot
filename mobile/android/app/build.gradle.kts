@@ -136,6 +136,20 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/INDEX.LIST",
+                "META-INF/io.netty.versions.properties",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1"
+            )
+        }
+    }
 }
 
 dependencies {
@@ -144,6 +158,12 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // 轻量协程嵌入式局域网 HTTP + RFC 6455 WebSocket 服务端（取代 1,731 行手写 Socket 解析）
+    val ktorVersion = "3.1.3"
+    implementation("io.ktor:ktor-server-core:$ktorVersion")
+    implementation("io.ktor:ktor-server-cio:$ktorVersion")
+    implementation("io.ktor:ktor-server-websockets:$ktorVersion")
 
     // 现代 Camera2/CameraX 硬件连续相位对焦 + 点击对焦 + 捏合变焦，彻底取代老旧失焦的 Camera1 zxing-android-embedded
     val cameraXVersion = "1.4.2"

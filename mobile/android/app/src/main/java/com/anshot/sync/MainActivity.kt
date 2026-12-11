@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
@@ -16,7 +15,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -57,7 +55,6 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * anShot 同步 · Android 原生旗舰客户端主界面：
@@ -69,8 +66,6 @@ import java.util.concurrent.atomic.AtomicInteger
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        // 保护退后台延迟释放 UI 进程时不误杀用户重新点开的新 Activity 实例
-        private val activeActivityCount = AtomicInteger(0)
         private const val PAYLOAD_SELECTION = "selection_only"
     }
 
@@ -81,7 +76,7 @@ class MainActivity : AppCompatActivity() {
         FAVORITE(R.string.filter_favorite)
     }
 
-    private var latestSnapshot: SyncBridgeClient.Snapshot = SyncBridgeClient.Snapshot(
+    private var latestSnapshot: SyncController.Snapshot = SyncController.Snapshot(
         status = SyncStatus(false, "未连接"),
         items = emptyList(),
         isEnabled = false,
@@ -140,8 +135,7 @@ class MainActivity : AppCompatActivity() {
     private val toastHandler = Handler(Looper.getMainLooper())
     private var hideToastRunnable: Runnable? = null
     private var releaseUiInBackgroundRunnable: Runnable? = null
-    private var killUiProcessAfterDestroy: Boolean = false
-    private var stateObserverRegistered: Boolean = false
+    private var stateListenerRegistered: Boolean = false
 
     private val bridgeIo = ThreadPoolExecutor(
         0,
@@ -151,15 +145,16 @@ class MainActivity : AppCompatActivity() {
         LinkedBlockingQueue()
     ).apply { allowCoreThreadTimeOut(true) }
 
-    private val stateObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) {
-            scheduleAsyncSnapshotRefresh()
-        }
+    private val stateListener: () -> Unit = {
+        toastHandler.post { scheduleAsyncSnapshotRefresh() }
     }
     private var pendingSnapshotRefreshRunnable: Runnable? = null
     private var lastRenderedStatusTone: StatusPresenter.Tone? = null
     private var lastRenderedFilterTab: FilterTab? = null
     private var lastComposerHasText: Boolean? = null
+    private var lastRenderedItemsVersion: Long = -1L
+    private var lastRenderedListFilter: FilterTab? = null
+    private var lastRenderedSearchQuery: String = ""
 
     private var activeFilter: FilterTab = FilterTab.ALL
     private var axBannerDismissed: Boolean = false
@@ -216,9 +211,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        activeActivityCount.incrementAndGet()
         configureEdgeToEdge()
-        latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
+        latestSnapshot = SyncController.fetchSnapshot(this)
         UiKit.applyExcludeFromRecents(this, latestSnapshot.hideFromRecents)
         if (savedInstanceState != null) {
             val savedIdx = savedInstanceState.getInt("active_filter", 0)
@@ -253,7 +247,7 @@ class MainActivity : AppCompatActivity() {
         handleIncomingIntent(intent)
         if (latestSnapshot.isEnabled && latestSnapshot.isConfigured) {
             val appCtx = applicationContext
-            bridgeIo.execute { runCatching { SyncBridgeClient.startIfNeeded(appCtx) } }
+            bridgeIo.execute { runCatching { SyncController.startIfNeeded(appCtx) } }
         }
         renderSnapshot(latestSnapshot)
 
@@ -319,14 +313,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        killUiProcessAfterDestroy = false
         releaseUiInBackgroundRunnable?.let { toastHandler.removeCallbacks(it) }
         releaseUiInBackgroundRunnable = null
-        if (!stateObserverRegistered) {
-            stateObserverRegistered = true
-            runCatching {
-                contentResolver.registerContentObserver(SyncBridgeClient.STATE_URI, false, stateObserver)
-            }
+        if (!stateListenerRegistered) {
+            stateListenerRegistered = true
+            SyncController.addStateListener(stateListener)
         }
         AppUpdateManager.addListener(updateBadgeListener)
         refreshUpdateBadge(AppUpdateManager.currentState)
@@ -343,24 +334,22 @@ class MainActivity : AppCompatActivity() {
         UiKit.applyExcludeFromRecents(this, snap.hideFromRecents)
         pendingSnapshotRefreshRunnable?.let { toastHandler.removeCallbacks(it) }
         pendingSnapshotRefreshRunnable = null
-        if (stateObserverRegistered) {
-            stateObserverRegistered = false
-            runCatching { contentResolver.unregisterContentObserver(stateObserver) }
+        if (stateListenerRegistered) {
+            stateListenerRegistered = false
+            SyncController.removeStateListener(stateListener)
         }
         AppUpdateManager.removeListener(updateBadgeListener)
         pendingExternalResumeSync = !suppressNextResumeClipboardSync
 
-        // 退到后台立刻释放缩略图缓存、RecyclerView 离屏缓存池并在后台线程通知 :sync 清理闲置连接
+        // 退到后台立刻释放缩略图缓存、RecyclerView 离屏缓存池并清理闲置连接池
         if (!isChangingConfigurations) {
             ThumbnailLoader.clearMemory()
             if (::recyclerView.isInitialized) {
                 recyclerView.recycledViewPool.clear()
             }
-            val appCtx = applicationContext
-            runCatching { bridgeIo.execute { SyncBridgeClient.trimRemoteMemory(appCtx) } }
+            runCatching { bridgeIo.execute { SyncController.trimBackgroundMemory() } }
 
-            // 开启「在后台隐藏」且非跳转相册/扫码/设置/正在下载更新等临时离开时，静置 4 秒后销毁前台 Activity 并退出空载 UI 进程，
-            // 让手机后台真正只保留零界面极轻的 :sync 同步进程（0 View / 0 GL mtrack）
+            // 开启「在后台隐藏」且非临时跳转时，静置 4 秒后仅销毁前台 Activity 与视图树（绝不杀进程，后台同步保持常驻）
             if (snap.hideFromRecents && !suppressNextResumeClipboardSync && !isFinishing && !AppUpdateManager.isBusy && pendingInstallApk == null) {
                 releaseUiInBackgroundRunnable?.let { toastHandler.removeCallbacks(it) }
                 val actRef = WeakReference(this)
@@ -368,7 +357,6 @@ class MainActivity : AppCompatActivity() {
                     val act = actRef.get() ?: return@Runnable
                     if (!act.isFinishing && !act.isDestroyed && !act.hasWindowFocus() && !AppUpdateManager.isBusy && act.pendingInstallApk == null) {
                         if (act.latestSnapshot.hideFromRecents) {
-                            act.killUiProcessAfterDestroy = true
                             runCatching { act.finishAndRemoveTask() }.onFailure { act.finish() }
                         }
                     }
@@ -385,22 +373,13 @@ class MainActivity : AppCompatActivity() {
         hideToastRunnable = null
         releaseUiInBackgroundRunnable = null
         pendingSnapshotRefreshRunnable = null
-        if (stateObserverRegistered) {
-            stateObserverRegistered = false
-            runCatching { contentResolver.unregisterContentObserver(stateObserver) }
+        if (stateListenerRegistered) {
+            stateListenerRegistered = false
+            SyncController.removeStateListener(stateListener)
         }
         AppUpdateManager.removeListener(updateBadgeListener)
         bridgeIo.shutdownNow()
-        val remaining = activeActivityCount.decrementAndGet()
-        val shouldKillUiProcess = killUiProcessAfterDestroy && !isChangingConfigurations && remaining <= 0
         super.onDestroy()
-        if (shouldKillUiProcess) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                if (activeActivityCount.get() <= 0) {
-                    Process.killProcess(Process.myPid())
-                }
-            }, 300L)
-        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -439,7 +418,7 @@ class MainActivity : AppCompatActivity() {
         val appCtx = applicationContext
         val actRef = WeakReference(this)
         bridgeIo.execute {
-            val status = SyncBridgeClient.pushTextSync(appCtx, text, isManual, fromClipboard, clipTs)
+            val status = SyncController.pushTextSync(appCtx, text, isManual, fromClipboard, clipTs)
             if (onResult != null) {
                 val act = actRef.get() ?: return@execute
                 act.runOnUiThread {
@@ -464,7 +443,7 @@ class MainActivity : AppCompatActivity() {
             val (staged, resolvedDigest) = ClipboardBridge.stageImageUriAndComputeDigest(appCtx, uri, digest)
             val targetUri = staged?.let { Uri.fromFile(it) } ?: uri
             val status = try {
-                SyncBridgeClient.pushImageSync(appCtx, targetUri, isManual, fromClipboard, clipTs, resolvedDigest)
+                SyncController.pushImageSync(appCtx, targetUri, isManual, fromClipboard, clipTs, resolvedDigest)
             } finally {
                 staged?.let { runCatching { it.delete() } }
             }
@@ -559,7 +538,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun commitPairing(cfg: AnShotCrypto.PairingConfig) {
-        val ok = SyncBridgeClient.applyPairing(this, cfg)
+        val ok = SyncController.applyPairing(this, cfg)
         renderState()
         if (ok) {
             showFeedback(getString(R.string.pair_success))
@@ -589,17 +568,17 @@ class MainActivity : AppCompatActivity() {
      * 将配对码/口令等敏感配置写入系统剪贴板，同时登记指纹防止被后台自动反向同步进剪贴板记录。
      */
     private fun copyConfigTextLocally(text: String, feedback: String, silent: Boolean = false) {
-        SyncBridgeClient.markClipboardWritten(this, text)
+        SyncController.markClipboardWritten(text)
         ClipboardBridge.writeRemoteText(this, text)
         if (!silent) {
             showFeedback(feedback)
         }
     }
 
-    private fun toggleLocalHostMode(enable: Boolean, openQRAfterEnable: Boolean = false): SyncBridgeClient.Snapshot {
-        SyncBridgeClient.setLocalHostEnabled(this, enable)
+    private fun toggleLocalHostMode(enable: Boolean, openQRAfterEnable: Boolean = false): SyncController.Snapshot {
+        SyncController.setLocalHostEnabled(this, enable)
         renderState()
-        val fresh = SyncBridgeClient.fetchSnapshot(this)
+        val fresh = SyncController.fetchSnapshot(this)
         latestSnapshot = fresh
         if (enable) {
             showFeedback(
@@ -619,12 +598,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openShareQRSheet() {
-        latestSnapshot = SyncBridgeClient.fetchSnapshot(this, forceRefreshIp = true)
+        latestSnapshot = SyncController.fetchSnapshot(this, forceRefreshIp = true)
         SyncSheets.showShareQRSheet(
             activity = this,
             initialSnapshot = latestSnapshot,
             onRefreshSnapshot = { forceRefreshIp ->
-                val snap = SyncBridgeClient.fetchSnapshot(this, forceRefreshIp = forceRefreshIp)
+                val snap = SyncController.fetchSnapshot(this, forceRefreshIp = forceRefreshIp)
                 latestSnapshot = snap
                 renderSnapshot(snap)
                 snap
@@ -633,9 +612,9 @@ class MainActivity : AppCompatActivity() {
                 toggleLocalHostMode(enable, openQRAfterEnable = false)
             },
             onRegeneratePassphrase = {
-                SyncBridgeClient.regeneratePassphrase(this)
+                SyncController.regeneratePassphrase(this)
                 renderState()
-                SyncBridgeClient.fetchSnapshot(this).also { latestSnapshot = it }
+                SyncController.fetchSnapshot(this).also { latestSnapshot = it }
             },
             onOpenManualConfig = { openManualConfigSheet() },
             onCopyText = { text, msg -> copyConfigTextLocally(text, msg, silent = true) },
@@ -644,13 +623,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSettingsSheet(autoStartDownload: AppUpdateManager.ReleaseInfo? = null) {
-        latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
+        latestSnapshot = SyncController.fetchSnapshot(this)
         SettingsSheet.show(
             activity = this,
             snapshot = latestSnapshot,
             isAccessibilityEnabled = { isAccessibilityEnabled() },
             onRefreshSnapshot = {
-                val snap = SyncBridgeClient.fetchSnapshot(this)
+                val snap = SyncController.fetchSnapshot(this)
                 latestSnapshot = snap
                 renderSnapshot(snap)
                 snap
@@ -671,11 +650,11 @@ class MainActivity : AppCompatActivity() {
             },
             onOpenManualConfig = { focusAccessKey -> openManualConfigSheet(focusAccessKey = focusAccessKey) },
             onRegeneratePassphrase = {
-                SyncBridgeClient.regeneratePassphrase(this)
+                SyncController.regeneratePassphrase(this)
                 renderState()
             },
             onClearHistory = {
-                SyncBridgeClient.clearHistory(this)
+                SyncController.clearHistory()
                 renderState()
                 showFeedback(getString(R.string.list_cleared_history))
             },
@@ -749,7 +728,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openManualConfigSheet(focusAccessKey: Boolean = false) {
-        latestSnapshot = SyncBridgeClient.fetchSnapshot(this)
+        latestSnapshot = SyncController.fetchSnapshot(this)
         SyncSheets.showManualConfigSheet(
             activity = this,
             snapshot = latestSnapshot,
@@ -891,13 +870,13 @@ class MainActivity : AppCompatActivity() {
             bridgeIo.execute {
                 val digest = preDigest.takeIf { it.isNotEmpty() }
                     ?: runCatching { file.inputStream().use { SyncDeduplicator.imageStreamDigest(it) } }.getOrDefault("")
-                SyncBridgeClient.markClipboardImageWritten(appCtx, file, digest)
+                SyncController.markClipboardImageWritten(file, digest)
                 ClipboardBridge.writeRemoteImage(appCtx, file, digest)
             }
             showFeedback(getString(R.string.copy_image_done))
         } else {
             val text = item.textContent.ifEmpty { item.title }
-            bridgeIo.execute { SyncBridgeClient.markClipboardWritten(appCtx, text) }
+            SyncController.markClipboardWritten(text)
             ClipboardBridge.writeRemoteText(appCtx, text)
             showFeedback(getString(R.string.copy_text_done))
         }
@@ -937,7 +916,7 @@ class MainActivity : AppCompatActivity() {
         val actRef = WeakReference(this)
         runCatching {
             bridgeIo.execute {
-                val snap = SyncBridgeClient.fetchSnapshot(appCtx)
+                val snap = SyncController.fetchSnapshot(appCtx)
                 if (wakeIfDisconnected &&
                     snap.isEnabled &&
                     snap.isConfigured &&
@@ -950,7 +929,7 @@ class MainActivity : AppCompatActivity() {
                     val nowMs = System.currentTimeMillis()
                     if (act != null && (nowMs - act.lastForegroundWakeSyncAtMs) >= 3_000L) {
                         act.lastForegroundWakeSyncAtMs = nowMs
-                        runCatching { SyncBridgeClient.syncNow(appCtx) }
+                        runCatching { SyncController.syncNow(appCtx) }
                     }
                 }
                 val act = actRef.get() ?: return@execute
@@ -964,12 +943,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderState() {
-        val snap = SyncBridgeClient.fetchSnapshot(this)
+        val snap = SyncController.fetchSnapshot(this)
         renderSnapshot(snap)
     }
 
     /** 纯内存视图渲染：绝不发起跨进程 Binder IPC，供搜索/筛选/多选等本地交互零延迟重绘。 */
-    private fun renderSnapshot(snap: SyncBridgeClient.Snapshot) {
+    private fun renderSnapshot(snap: SyncController.Snapshot) {
         latestSnapshot = snap
         val configured = snap.isConfigured
         onboardingScroll.visibility = if (configured) View.GONE else View.VISIBLE
@@ -1007,6 +986,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         val allItems = snap.items
+        val listInputsUnchanged =
+            snap.itemsVersion == lastRenderedItemsVersion &&
+                activeFilter == lastRenderedListFilter &&
+                searchQuery == lastRenderedSearchQuery &&
+                selectionMode == lastRenderedSelectionMode &&
+                snap.deviceName == lastRenderedDeviceName &&
+                allItems.isNotEmpty()
+        if (listInputsUnchanged) {
+            return
+        }
+        lastRenderedItemsVersion = snap.itemsVersion
+        lastRenderedListFilter = activeFilter
+        lastRenderedSearchQuery = searchQuery
+
         val byFilter = when (activeFilter) {
             FilterTab.ALL -> allItems
             FilterTab.TEXT -> allItems.filter { it.kind != "image" }
@@ -2243,7 +2236,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle(getString(R.string.dialog_delete_selected_title, ids.size))
             .setMessage(R.string.dialog_delete_selected_body)
             .setPositiveButton(R.string.list_delete_selected) { _, _ ->
-                SyncBridgeClient.deleteItems(this, ids)
+                SyncController.deleteItems(this, ids)
                 selectionMode = false
                 selectedIds.clear()
                 renderState()
@@ -2748,7 +2741,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onToggleFavoriteItem(item: SyncedItem) {
         clearComposerFocus(hideKeyboard = true)
-        val isFav = SyncBridgeClient.togglePin(this, item.id)
+        val isFav = SyncController.togglePin(this, item.id)
         renderState()
         showFeedback(if (isFav) getString(R.string.pin_on) else getString(R.string.pin_off))
     }
@@ -2783,7 +2776,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle(getString(R.string.delete_item_title))
             .setMessage(getString(R.string.delete_item_body))
             .setPositiveButton(getString(R.string.delete_item_ok)) { _, _ ->
-                SyncBridgeClient.deleteItem(this, item.id)
+                SyncController.deleteItem(this, item.id)
                 renderState()
                 showFeedback(getString(R.string.delete_item_done))
             }

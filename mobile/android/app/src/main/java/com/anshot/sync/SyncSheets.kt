@@ -3,7 +3,6 @@ package com.anshot.sync
 import android.app.Dialog
 import android.content.Intent
 import android.content.res.ColorStateList
-import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -88,7 +87,7 @@ internal object SyncSheets {
 
     fun showManualConfigSheet(
         activity: AppCompatActivity,
-        snapshot: SyncBridgeClient.Snapshot,
+        snapshot: SyncController.Snapshot,
         focusAccessKey: Boolean = false,
         onSaved: () -> Unit,
         onCopyText: (String, String) -> Unit,
@@ -269,7 +268,7 @@ internal object SyncSheets {
             val willClearHistory = snapshot.isConfigured && !sameRoom
 
             fun applyNow() {
-                SyncBridgeClient.applyPairing(activity, cfg)
+                SyncController.applyPairing(activity, cfg)
                 onSaved()
                 val msg = when {
                     sameRoom -> activity.getString(R.string.manual_updated_keep_history)
@@ -351,10 +350,10 @@ internal object SyncSheets {
      */
     fun showShareQRSheet(
         activity: AppCompatActivity,
-        initialSnapshot: SyncBridgeClient.Snapshot,
-        onRefreshSnapshot: (forceRefreshIp: Boolean) -> SyncBridgeClient.Snapshot,
-        onToggleLocalHost: (Boolean) -> SyncBridgeClient.Snapshot,
-        onRegeneratePassphrase: () -> SyncBridgeClient.Snapshot,
+        initialSnapshot: SyncController.Snapshot,
+        onRefreshSnapshot: (forceRefreshIp: Boolean) -> SyncController.Snapshot,
+        onToggleLocalHost: (Boolean) -> SyncController.Snapshot,
+        onRegeneratePassphrase: () -> SyncController.Snapshot,
         onOpenManualConfig: () -> Unit,
         onCopyText: (String, String) -> Unit,
         onFeedback: (String) -> Unit
@@ -745,7 +744,11 @@ internal object SyncSheets {
             updatePassphraseDisplay()
         }
 
+        val sheetClosed = AtomicBoolean(false)
+        var qrRenderGeneration = 0
+
         fun releaseQrBitmapImmediately() {
+            qrRenderGeneration += 1
             // 仅解绑 Drawable 与引用，交由 GC/NativeAllocationRegistry 回收，避免弹窗退场动画期间 RenderThread 绘制已 recycle 位图崩溃
             qrImageView.setImageDrawable(null)
             currentBitmap = null
@@ -756,12 +759,18 @@ internal object SyncSheets {
             if (content == renderedQrContent && currentBitmap != null && !currentBitmap!!.isRecycled) {
                 return
             }
-            val bmp = QRCodeGenerator.generateBitmap(content, minOf(600, maxOf(420, qrSizePx)))
-            currentBitmap = bmp
-            renderedQrContent = if (bmp != null) content else ""
-            qrImageView.setImageDrawable(
-                bmp?.let { BitmapDrawable(activity.resources, it).apply { isFilterBitmap = false } }
-            )
+            val gen = ++qrRenderGeneration
+            val targetPx = minOf(600, maxOf(420, qrSizePx))
+            QRCodeGenerator.generateBitmapAsync(content, targetPx) { bmp ->
+                if (sheetClosed.get() || gen != qrRenderGeneration || activity.isFinishing || activity.isDestroyed) {
+                    return@generateBitmapAsync
+                }
+                currentBitmap = bmp
+                renderedQrContent = if (bmp != null) content else ""
+                qrImageView.setImageDrawable(
+                    bmp?.let { BitmapDrawable(activity.resources, it).apply { isFilterBitmap = false } }
+                )
+            }
         }
 
         fun render() {
@@ -1103,16 +1112,15 @@ internal object SyncSheets {
         }
         renderHolder = ::render
 
-        // 实时监听同步状态/IP 变化：后台线程拉取最新快照（forceRefreshIp=true 穿透 3s IP 缓存，且不阻塞主线程 Binder IPC）
+        // 实时监听同步状态/IP 变化：单进程内存态直接通知（零跨进程 Binder IPC，且每 25s 心跳不强刷网卡枚举）
         val mainHandler = Handler(Looper.getMainLooper())
-        val sheetClosed = AtomicBoolean(false)
         val liveRefreshExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "anshot-qr-live-refresh").apply { isDaemon = true }
         }
         var pendingLiveRefresh: Runnable? = null
-        val stateObserver = object : ContentObserver(mainHandler) {
-            override fun onChange(selfChange: Boolean) {
-                if (sheetClosed.get()) return
+        val stateListener: () -> Unit = {
+            mainHandler.post {
+                if (sheetClosed.get()) return@post
                 pendingLiveRefresh?.let { mainHandler.removeCallbacks(it) }
                 val task = Runnable {
                     if (sheetClosed.get() || !dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@Runnable
@@ -1120,7 +1128,7 @@ internal object SyncSheets {
                         liveRefreshExecutor.execute {
                             if (sheetClosed.get()) return@execute
                             val fresh = runCatching {
-                                SyncBridgeClient.fetchSnapshot(activity, forceRefreshIp = false)
+                                SyncController.fetchSnapshot(activity, forceRefreshIp = false)
                             }.getOrNull() ?: return@execute
                             mainHandler.post {
                                 if (sheetClosed.get() || !dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
@@ -1144,15 +1152,13 @@ internal object SyncSheets {
                 mainHandler.postDelayed(task, 250L)
             }
         }
-        runCatching {
-            activity.contentResolver.registerContentObserver(SyncBridgeClient.STATE_URI, true, stateObserver)
-        }
+        SyncController.addStateListener(stateListener)
 
         UiKit.bindDialogToLifecycle(dialog, activity) {
             sheetClosed.set(true)
             pendingLiveRefresh?.let { mainHandler.removeCallbacks(it) }
             pendingLiveRefresh = null
-            runCatching { activity.contentResolver.unregisterContentObserver(stateObserver) }
+            SyncController.removeStateListener(stateListener)
             runCatching { liveRefreshExecutor.shutdownNow() }
             releaseQrBitmapImmediately()
         }
@@ -1201,7 +1207,8 @@ internal object SyncSheets {
             (shortSide * 0.78f).toInt(),
             UiKit.dp(activity, 368)
         ).coerceAtLeast(UiKit.dp(activity, 156))
-        val qrBitmap = QRCodeGenerator.generateBitmap(qrContent, minOf(640, maxOf(480, cardSizePx)))
+        val qrTargetSizePx = minOf(640, maxOf(480, cardSizePx))
+        val previewClosed = AtomicBoolean(false)
 
         val isWide = WindowLayout.widthDp(activity) >= 600
         val topBarWidth = if (isWide) WindowLayout.resolvedPxOrMatch(activity, 760) else ViewGroup.LayoutParams.MATCH_PARENT
@@ -1259,8 +1266,11 @@ internal object SyncSheets {
         val qrView = ImageView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageDrawable(
-                qrBitmap?.let { BitmapDrawable(activity.resources, it).apply { isFilterBitmap = false } }
+        }
+        QRCodeGenerator.generateBitmapAsync(qrContent, qrTargetSizePx) { bmp ->
+            if (previewClosed.get() || activity.isFinishing || activity.isDestroyed) return@generateBitmapAsync
+            qrView.setImageDrawable(
+                bmp?.let { BitmapDrawable(activity.resources, it).apply { isFilterBitmap = false } }
             )
         }
         qrWhiteBox.addView(qrView)
@@ -1357,6 +1367,7 @@ internal object SyncSheets {
         }
 
         UiKit.bindDialogToLifecycle(dialog, activity) {
+            previewClosed.set(true)
             qrView.setImageDrawable(null)
         }
 

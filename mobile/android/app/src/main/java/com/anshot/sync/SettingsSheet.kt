@@ -3,7 +3,6 @@ package com.anshot.sync
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
-import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -60,7 +59,7 @@ internal object SettingsSheet {
 
     private class Callbacks(
         val isAccessibilityEnabled: () -> Boolean,
-        val onRefreshSnapshot: () -> SyncBridgeClient.Snapshot,
+        val onRefreshSnapshot: () -> SyncController.Snapshot,
         val onRequestNotificationPermission: () -> Unit,
         val onBeforeOpenSystemSettings: () -> Unit,
         val onInstallApk: (File) -> Unit,
@@ -72,7 +71,7 @@ internal object SettingsSheet {
         val onClearHistory: (() -> Unit)?,
         val onStateChanged: () -> Unit,
         val onFeedback: (String) -> Unit,
-        val onMutateSnap: ((SyncBridgeClient.Snapshot) -> SyncBridgeClient.Snapshot) -> Unit,
+        val onMutateSnap: ((SyncController.Snapshot) -> SyncController.Snapshot) -> Unit,
         val onRerender: () -> Unit,
         val onDismiss: () -> Unit
     )
@@ -86,9 +85,9 @@ internal object SettingsSheet {
 
     fun show(
         activity: AppCompatActivity,
-        snapshot: SyncBridgeClient.Snapshot,
+        snapshot: SyncController.Snapshot,
         isAccessibilityEnabled: () -> Boolean,
-        onRefreshSnapshot: () -> SyncBridgeClient.Snapshot,
+        onRefreshSnapshot: () -> SyncController.Snapshot,
         onRequestNotificationPermission: () -> Unit,
         onBeforeOpenSystemSettings: () -> Unit,
         onInstallApk: (File) -> Unit,
@@ -128,7 +127,7 @@ internal object SettingsSheet {
         }
         val updateRenderer = UpdateCardRenderer(activity, onInstallApk, showSheetFeedback)
         var rerenderHolder: () -> Unit = {}
-        var mutateSnapHolder: ((SyncBridgeClient.Snapshot) -> SyncBridgeClient.Snapshot) -> Unit = {}
+        var mutateSnapHolder: ((SyncController.Snapshot) -> SyncController.Snapshot) -> Unit = {}
 
         val cb = Callbacks(
             isAccessibilityEnabled = isAccessibilityEnabled,
@@ -270,9 +269,9 @@ internal object SettingsSheet {
         dialog.onBackPressedDispatcher.addCallback(dialog, sheetBackCallback)
 
         // 抽屉停留在首屏或双栏左栏时实时跟随连接状态变化，内置 60ms 合并防抖并仅局部更新状态卡（绝不重置滚动或打断开关动画）
-        val stateObserver = object : ContentObserver(mainHandler) {
-            override fun onChange(selfChange: Boolean) {
-                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return
+        val stateListener: () -> Unit = {
+            mainHandler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
                 pendingRefreshTask?.let { mainHandler.removeCallbacks(it) }
                 val task = Runnable {
                     pendingRefreshTask = null
@@ -306,9 +305,7 @@ internal object SettingsSheet {
                 mainHandler.postDelayed(task, 60L)
             }
         }
-        runCatching {
-            activity.contentResolver.registerContentObserver(SyncBridgeClient.STATE_URI, false, stateObserver)
-        }
+        SyncController.addStateListener(stateListener)
 
         val updateListener: (AppUpdateManager.UpdateState) -> Unit = { state ->
             if (dialog.isShowing && !activity.isFinishing && !activity.isDestroyed && currentGroup == Group.ABOUT) {
@@ -319,7 +316,7 @@ internal object SettingsSheet {
         UiKit.bindDialogToLifecycle(dialog, activity) {
             pendingRefreshTask?.let { mainHandler.removeCallbacks(it) }
             pendingRefreshTask = null
-            runCatching { activity.contentResolver.unregisterContentObserver(stateObserver) }
+            SyncController.removeStateListener(stateListener)
             AppUpdateManager.removeListener(updateListener)
             updateRenderer.dispose()
         }
@@ -352,7 +349,7 @@ internal object SettingsSheet {
 
     private fun groupSummaries(
         activity: AppCompatActivity,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         axOn: Boolean
     ): Map<Group, String> = mapOf(
         Group.SYNC_MODE to syncModeSummary(activity, snap),
@@ -367,7 +364,7 @@ internal object SettingsSheet {
     private fun buildRootPage(
         activity: AppCompatActivity,
         root: LinearLayout,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks,
         navSummaryViews: MutableMap<Group, TextView>,
         onOpenGroup: (Group) -> Unit
@@ -407,7 +404,7 @@ internal object SettingsSheet {
         activity: AppCompatActivity,
         root: LinearLayout,
         selectedGroup: Group,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks,
         navSummaryViews: MutableMap<Group, TextView>,
         navRowRefs: MutableMap<Group, NavRowRefs>,
@@ -476,7 +473,7 @@ internal object SettingsSheet {
         return statusHost to rightPane
     }
 
-    private fun rootRenderSignature(snap: SyncBridgeClient.Snapshot, axOn: Boolean): String =
+    private fun rootRenderSignature(snap: SyncController.Snapshot, axOn: Boolean): String =
         listOf(
             snap.isConfigured,
             snap.isEnabled,
@@ -496,7 +493,7 @@ internal object SettingsSheet {
             snap.status.peers
         ).joinToString("|")
 
-    private fun backgroundSummary(activity: AppCompatActivity, snap: SyncBridgeClient.Snapshot): String = when {
+    private fun backgroundSummary(activity: AppCompatActivity, snap: SyncController.Snapshot): String = when {
         snap.keepAliveNotification && snap.hideFromRecents ->
             activity.getString(R.string.settings_bg_summary_both)
         snap.keepAliveNotification ->
@@ -507,7 +504,7 @@ internal object SettingsSheet {
             activity.getString(R.string.settings_bg_summary_off)
     }
 
-    private fun syncModeSummary(activity: AppCompatActivity, snap: SyncBridgeClient.Snapshot): String {
+    private fun syncModeSummary(activity: AppCompatActivity, snap: SyncController.Snapshot): String {
         if (!snap.isEnabled) return activity.getString(R.string.settings_status_paused)
         return if (snap.localHostEnabled) {
             val addr = snap.localHostLanUrl.removePrefix("http://").removePrefix("https://")
@@ -521,7 +518,7 @@ internal object SettingsSheet {
         }
     }
 
-    private fun buildStatusCard(activity: AppCompatActivity, snap: SyncBridgeClient.Snapshot, cb: Callbacks): View {
+    private fun buildStatusCard(activity: AppCompatActivity, snap: SyncController.Snapshot, cb: Callbacks): View {
         val card = UiKit.makeCard(activity, cornerDp = 18f).apply {
             setPadding(UiKit.dp(activity, 16), UiKit.dp(activity, 15), UiKit.dp(activity, 16), UiKit.dp(activity, 15))
             layoutParams = LinearLayout.LayoutParams(
@@ -657,7 +654,7 @@ internal object SettingsSheet {
                     heightDp = 40,
                     cornerDp = 12f
                 ) {
-                    SyncBridgeClient.syncNow(activity, restart = true)
+                    SyncController.syncNow(activity, restart = true)
                     cb.onStateChanged()
                     cb.onDismiss()
                     cb.onFeedback(activity.getString(R.string.settings_refreshing))
@@ -717,7 +714,7 @@ internal object SettingsSheet {
         activity: AppCompatActivity,
         root: LinearLayout,
         group: Group,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks,
         updateRenderer: UpdateCardRenderer,
         onBack: () -> Unit
@@ -745,7 +742,7 @@ internal object SettingsSheet {
     private fun buildSyncModeGroup(
         activity: AppCompatActivity,
         card: LinearLayout,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks
     ) {
         card.addView(
@@ -760,7 +757,7 @@ internal object SettingsSheet {
                     cb.onRescanQR()
                     return@makeSwitchRow
                 }
-                SyncBridgeClient.updatePrefs(activity, isEnabled = checked)
+                SyncController.updatePrefs(activity, isEnabled = checked)
                 cb.onMutateSnap { it.copy(isEnabled = checked) }
             }
         )
@@ -827,7 +824,7 @@ internal object SettingsSheet {
     private fun buildAutoSyncGroup(
         activity: AppCompatActivity,
         card: LinearLayout,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks
     ) {
         card.addView(buildAccessibilityRow(activity, cb.isAccessibilityEnabled(), cb))
@@ -839,7 +836,7 @@ internal object SettingsSheet {
                 subtitle = activity.getString(R.string.settings_auto_write_sub),
                 checked = snap.autoWriteClipboard
             ) { checked ->
-                SyncBridgeClient.updatePrefs(activity, autoWriteClipboard = checked)
+                SyncController.updatePrefs(activity, autoWriteClipboard = checked)
                 cb.onMutateSnap { it.copy(autoWriteClipboard = checked) }
             }
         )
@@ -851,7 +848,7 @@ internal object SettingsSheet {
                 subtitle = activity.getString(R.string.settings_ios_sub),
                 checked = snap.allowShortcutLatestSync
             ) { checked ->
-                SyncBridgeClient.updatePrefs(activity, allowShortcutLatestSync = checked)
+                SyncController.updatePrefs(activity, allowShortcutLatestSync = checked)
                 cb.onMutateSnap { it.copy(allowShortcutLatestSync = checked) }
             }
         )
@@ -863,7 +860,7 @@ internal object SettingsSheet {
                 subtitle = activity.getString(R.string.settings_images_sub),
                 checked = snap.syncImages
             ) { checked ->
-                SyncBridgeClient.updatePrefs(activity, syncImages = checked)
+                SyncController.updatePrefs(activity, syncImages = checked)
                 cb.onMutateSnap { it.copy(syncImages = checked) }
             }
         )
@@ -943,7 +940,7 @@ internal object SettingsSheet {
     private fun buildBackgroundGroup(
         activity: AppCompatActivity,
         card: LinearLayout,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks
     ) {
         card.addView(
@@ -954,7 +951,7 @@ internal object SettingsSheet {
                 checked = snap.keepAliveNotification
             ) { checked ->
                 if (checked) cb.onRequestNotificationPermission()
-                SyncBridgeClient.updatePrefs(activity, keepAliveNotification = checked)
+                SyncController.updatePrefs(activity, keepAliveNotification = checked)
                 cb.onMutateSnap { it.copy(keepAliveNotification = checked) }
             }
         )
@@ -966,7 +963,7 @@ internal object SettingsSheet {
                 subtitle = activity.getString(R.string.settings_hide_recents_sub),
                 checked = snap.hideFromRecents
             ) { checked ->
-                SyncBridgeClient.updatePrefs(activity, hideFromRecents = checked)
+                SyncController.updatePrefs(activity, hideFromRecents = checked)
                 UiKit.applyExcludeFromRecents(activity, checked)
                 cb.onMutateSnap { it.copy(hideFromRecents = checked) }
             }
@@ -976,7 +973,7 @@ internal object SettingsSheet {
     private fun buildAdvancedGroup(
         activity: AppCompatActivity,
         card: LinearLayout,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks
     ) {
         card.addView(
@@ -1047,7 +1044,7 @@ internal object SettingsSheet {
                         .setTitle(R.string.dialog_unpair_title)
                         .setMessage(R.string.dialog_unpair_body)
                         .setPositiveButton(R.string.dialog_unpair_ok) { _, _ ->
-                            SyncBridgeClient.clearPairing(activity)
+                            SyncController.clearPairing(activity)
                             cb.onStateChanged()
                             cb.onDismiss()
                             cb.onFeedback(activity.getString(R.string.settings_unpaired))
@@ -1063,7 +1060,7 @@ internal object SettingsSheet {
         activity: AppCompatActivity,
         root: LinearLayout,
         card: LinearLayout,
-        snap: SyncBridgeClient.Snapshot,
+        snap: SyncController.Snapshot,
         cb: Callbacks,
         updateRenderer: UpdateCardRenderer
     ) {
@@ -1141,7 +1138,7 @@ internal object SettingsSheet {
                         input.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         return
                     }
-                    SyncBridgeClient.updatePrefs(activity, deviceName = name)
+                    SyncController.updatePrefs(activity, deviceName = name)
                     cb.onStateChanged()
                     cb.onFeedback(activity.getString(R.string.settings_device_name_saved))
                     nameDialog.dismiss()

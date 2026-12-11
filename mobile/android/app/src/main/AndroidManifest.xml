@@ -51,45 +51,34 @@
             </intent-filter>
         </activity>
 
-        <!-- 自研全屏沉浸式扫码页：独立 :scanner 进程隔离相机 HAL 与 GPU 显存，扫完即彻底释放归零 -->
+        <!-- 自研全屏沉浸式扫码页：单进程内独立管理 CameraX 生命周期，退出即 unbindAll 释放相机与显存 -->
         <activity
             android:name=".QRScannerActivity"
             android:exported="false"
-            android:process=":scanner"
             android:theme="@style/Theme.AnShotSync"
             android:windowSoftInputMode="adjustResize" />
 
-        <!-- Android 10+ 瞬时无感捕获系统剪贴板的透明微窗口，独立 :capture 轻进程零 AppCompat，用完即退出 -->
+        <!-- Android 10+ 瞬时无感捕获系统剪贴板的透明微窗口，同进程直传 SyncController，用完即关闭 -->
         <activity
             android:name=".ClipboardCaptureActivity"
             android:excludeFromRecents="true"
             android:exported="false"
             android:noHistory="true"
-            android:process=":capture"
             android:taskAffinity=""
             android:theme="@style/Theme.AnShotSync.Transparent" />
 
-        <!-- 单一数据源跨进程桥接器：运行于零界面极轻 :sync 常驻后台进程 -->
-        <provider
-            android:name=".SyncBridgeProvider"
-            android:authorities="${applicationId}.syncbridge"
-            android:exported="false"
-            android:process=":sync" />
-
-        <!-- 极低内存常驻前台同步服务（可选通知栏保活外壳）：运行于 :sync 纯后台进程 -->
+        <!-- 可选通知栏保活前台服务（同进程零 Binder 跨进程开销） -->
         <service
             android:name=".SyncForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync"
-            android:process=":sync" />
+            android:foregroundServiceType="dataSync" />
 
-        <!-- 可选轻量无障碍服务：运行于 :sync 纯后台进程，零 View / 零 GL 常驻 -->
+        <!-- 可选轻量无障碍服务：同进程直传 SyncRuntime，零跨进程剪贴板 URI 权限隔离 -->
         <service
             android:name=".ClipboardAccessibilityService"
             android:exported="true"
             android:label="@string/accessibility_service_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:process=":sync">
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
@@ -98,14 +87,13 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <!-- 系统下拉控制中心快捷磁贴：运行于 :sync 后台进程，待机零唤醒 UI 进程 -->
+        <!-- 系统下拉控制中心快捷磁贴 -->
         <service
             android:name=".QuickSendTileService"
             android:exported="true"
             android:icon="@drawable/ic_sync_tile"
             android:label="@string/tile_label"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
-            android:process=":sync">
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
@@ -113,8 +101,7 @@
 
         <receiver
             android:name=".SyncBootReceiver"
-            android:exported="true"
-            android:process=":sync">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
@@ -125,8 +112,7 @@
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
             android:exported="false"
-            android:grantUriPermissions="true"
-            android:process=":sync">
+            android:grantUriPermissions="true">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />

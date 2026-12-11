@@ -116,7 +116,7 @@ class SyncForegroundService : Service() {
                 stopArmedAtMs = 0L
                 SyncPrefs(this).isEnabled = false
                 SyncRuntime.stop(this)
-                SyncBridgeProvider.notifyStateChanged(this)
+                SyncController.notifyStateChanged()
                 Toast.makeText(this, R.string.notification_paused, Toast.LENGTH_SHORT).show()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()

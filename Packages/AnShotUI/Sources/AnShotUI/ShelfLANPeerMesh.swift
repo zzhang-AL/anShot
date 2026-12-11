@@ -24,14 +24,12 @@ internal final class ShelfLANPeerMesh {
         let connected: Bool
     }
 
+    @MainActor
     private final class PeerLink {
         let peerKey: String
         var peerDeviceID: String
         let baseURL: URL
-        var session: URLSession?
-        var wsTask: URLSessionWebSocketTask?
-        var receiveTask: Task<Void, Never>?
-        var heartbeatTask: Task<Void, Never>?
+        let wsClient = SyncWebSocketClient()
         var reconnectTask: Task<Void, Never>?
         var connected: Bool = false
         var lastSeq: Int64 = 0
@@ -45,21 +43,11 @@ internal final class ShelfLANPeerMesh {
         }
 
         func teardown() {
-            heartbeatTask?.cancel()
-            heartbeatTask = nil
-            receiveTask?.cancel()
-            receiveTask = nil
             reconnectTask?.cancel()
             reconnectTask = nil
-            if let ws = wsTask {
-                wsTask = nil
-                ws.cancel(with: .goingAway, reason: nil)
-                ws.cancel()
-            }
-            if let s = session {
-                session = nil
-                s.invalidateAndCancel()
-            }
+            wsClient.onMessage = nil
+            wsClient.onDisconnected = nil
+            wsClient.disconnect(closeCode: .goingAway, reclaimMemory: false)
             connected = false
         }
     }
@@ -221,7 +209,7 @@ internal final class ShelfLANPeerMesh {
             if let origin = clean.originDeviceId, !origin.isEmpty, origin == link.peerDeviceID {
                 continue
             }
-            link.wsTask?.send(.string(text)) { _ in }
+            link.wsClient.sendText(text)
         }
     }
 
@@ -263,7 +251,7 @@ internal final class ShelfLANPeerMesh {
                     guard let data = try? JSONEncoder().encode(WSPushMessageDTO(type: "push", item: immutableEnv)),
                           let text = String(data: data, encoding: .utf8)
                     else { return }
-                    activeLink.wsTask?.send(.string(text)) { _ in }
+                    activeLink.wsClient.sendText(text)
                 }
             }
         }
@@ -279,7 +267,7 @@ internal final class ShelfLANPeerMesh {
         guard let data = try? JSONEncoder().encode(WSPushMessageDTO(type: "push", item: clean)),
               let text = String(data: data, encoding: .utf8)
         else { return }
-        link.wsTask?.send(.string(text)) { _ in }
+        link.wsClient.sendText(text)
     }
 
     /// 仅向指定对等节点上传图片 Blob 并精准补推信封（用于 Manifest 差集对账回补）。
@@ -311,7 +299,7 @@ internal final class ShelfLANPeerMesh {
                 guard let data = try? JSONEncoder().encode(WSPushMessageDTO(type: "push", item: immutableEnv)),
                       let text = String(data: data, encoding: .utf8)
                 else { return }
-                activeLink.wsTask?.send(.string(text)) { _ in }
+                activeLink.wsClient.sendText(text)
             }
         }
     }
@@ -457,7 +445,7 @@ internal final class ShelfLANPeerMesh {
                     if existing.connected { return }
                     if existing.baseURL == normURL {
                         // 若已在握手或退避重连中且非强制拨号，不打断现有连接/退避节奏
-                        if !forceDial && (existing.wsTask != nil || existing.reconnectTask != nil) {
+                        if !forceDial && (existing.wsClient.hasActiveTask || existing.reconnectTask != nil) {
                             return
                         }
                         self.openPeerWebSocket(for: existing)
@@ -482,7 +470,7 @@ internal final class ShelfLANPeerMesh {
                         guard let self, !Task.isCancelled, self.isRunning else { return }
                         self.delayedDialTasks.removeValue(forKey: peerKey)
                         if self.inboundPeerDeviceIDsProvider?().contains(peerID) == true { return }
-                        if let current = self.links[peerKey], (current.connected || current.wsTask != nil) { return }
+                        if let current = self.links[peerKey], (current.connected || current.wsClient.hasActiveTask) { return }
                         self.attachAndConnectPeer(peerKey: peerKey, peerDeviceID: peerID, baseURL: normURL)
                     }
                     return
@@ -507,64 +495,25 @@ internal final class ShelfLANPeerMesh {
 
     private func openPeerWebSocket(for link: PeerLink) {
         guard isRunning, let keys = activeKeys else { return }
-        guard var comps = URLComponents(url: link.baseURL, resolvingAgainstBaseURL: false) else { return }
-        comps.scheme = (comps.scheme?.lowercased() == "https") ? "wss" : "ws"
-        let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
-        comps.path = basePath + "/ws"
-        comps.queryItems = [
-            URLQueryItem(name: "room", value: keys.roomID),
-            URLQueryItem(name: "token", value: keys.authToken),
-            URLQueryItem(name: "since", value: String(link.lastSeq)),
-            URLQueryItem(name: "deviceId", value: selfDeviceID),
-            URLQueryItem(name: "deviceName", value: selfDeviceName),
-            URLQueryItem(name: "platform", value: "macos"),
-        ]
-        guard let wsURL = comps.url else { return }
+        guard let wsURL = SyncWebSocketClient.buildWebSocketURL(
+            baseURL: link.baseURL,
+            keys: keys,
+            sinceSeq: link.lastSeq,
+            deviceID: selfDeviceID,
+            deviceName: selfDeviceName
+        ) else { return }
 
         link.teardown()
-        var req = URLRequest(url: wsURL)
-        req.setValue(keys.roomID, forHTTPHeaderField: "X-Sync-Room")
-        req.setValue("Bearer \(keys.authToken)", forHTTPHeaderField: "Authorization")
-
-        let session = URLSession(configuration: ShelfSyncService.makeWebSocketSessionConfiguration())
-        let wsTask = session.webSocketTask(with: req)
-        wsTask.maximumMessageSize = 2 * 1024 * 1024
-        link.session = session
-        link.wsTask = wsTask
-        wsTask.resume()
-
-        link.heartbeatTask = Task { [weak self, weak link] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(25))
-                guard !Task.isCancelled, let self, self.isRunning, let link, link.wsTask === wsTask else { return }
-                let ping = WSControlMessageDTO(type: "ping", ts: Int64(Date().timeIntervalSince1970 * 1000), since: nil)
-                if let data = try? JSONEncoder().encode(ping), let text = String(data: data, encoding: .utf8) {
-                    wsTask.send(.string(text)) { _ in }
-                }
-            }
+        let req = SyncWebSocketClient.buildWebSocketRequest(wsURL: wsURL, keys: keys)
+        link.wsClient.onMessage = { [weak self, weak link] data in
+            guard let self, self.isRunning, let link else { return }
+            self.handlePeerMessage(data, from: link)
         }
-
-        link.receiveTask = Task { [weak self, weak link] in
-            while !Task.isCancelled {
-                do {
-                    let message = try await wsTask.receive()
-                    guard let self, self.isRunning, let link, link.wsTask === wsTask else { return }
-                    let rawData: Data?
-                    switch message {
-                    case .string(let s): rawData = s.data(using: .utf8)
-                    case .data(let d): rawData = d
-                    @unknown default: rawData = nil
-                    }
-                    if let rawData {
-                        self.handlePeerMessage(rawData, from: link)
-                    }
-                } catch {
-                    guard !Task.isCancelled, let self, self.isRunning, let link, link.wsTask === wsTask else { return }
-                    self.handlePeerDisconnected(link)
-                    return
-                }
-            }
+        link.wsClient.onDisconnected = { [weak self, weak link] _ in
+            guard let self, self.isRunning, let link else { return }
+            self.handlePeerDisconnected(link)
         }
+        link.wsClient.connect(request: req)
     }
 
     private func handlePeerMessage(_ data: Data, from link: PeerLink) {
@@ -590,15 +539,10 @@ internal final class ShelfLANPeerMesh {
                 link.lastSeq = seq
             }
             if msg.type == "hello" {
-                let ping = WSControlMessageDTO(type: "ping", ts: Int64(Date().timeIntervalSince1970 * 1000), since: nil)
-                if let payload = try? JSONEncoder().encode(ping), let text = String(data: payload, encoding: .utf8) {
-                    link.wsTask?.send(.string(text)) { _ in }
-                }
+                link.wsClient.sendPingNow()
                 let entries = manifestProvider?() ?? []
                 let manifestMsg = WSManifestMessageDTO(type: "manifest", manifest: entries)
-                if let payload = try? JSONEncoder().encode(manifestMsg), let text = String(data: payload, encoding: .utf8) {
-                    link.wsTask?.send(.string(text)) { _ in }
-                }
+                link.wsClient.sendEncodable(manifestMsg)
             }
             if let items = msg.items {
                 for env in items {
