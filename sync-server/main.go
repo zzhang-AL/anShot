@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -423,7 +424,7 @@ func (s *SyncServer) checkAccessKey(r *http.Request) bool {
 	if got == "" {
 		got = strings.TrimSpace(r.URL.Query().Get("accessKey"))
 	}
-	return got == s.accessKey
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.accessKey)) == 1
 }
 
 func extractRoomAndToken(r *http.Request) (string, string) {

@@ -129,7 +129,8 @@ elif [[ "$FORCE_ALL" == "true" || "$PREV_RELEASE_EXISTS" != "true" ]]; then
     BUILD_SERVER="true"
 else
     CHANGED_FILES="$(git diff --name-only "${PREV_TAG}..HEAD" || true)"
-    if echo "$CHANGED_FILES" | grep -qE '^(App/|Packages/|tools/make-release\.sh)'; then
+    # sync-server/web 会随 project.yml 打包进 anShot.app/Contents/Resources/web，变动时必须同步重编 macOS
+    if echo "$CHANGED_FILES" | grep -qE '^(App/|Packages/|sync-server/web/|tools/make-release\.sh)'; then
         BUILD_MACOS="true"
     fi
     if echo "$CHANGED_FILES" | grep -qE '^mobile/android/'; then
@@ -186,6 +187,21 @@ fi
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
+resolve_gradle_bin() {
+    local bin=""
+    if [[ -x "${ROOT}/mobile/android/gradlew" ]]; then
+        bin="${ROOT}/mobile/android/gradlew"
+    else
+        bin="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 6 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
+        [[ -z "$bin" ]] && bin="$(command -v gradle || true)"
+    fi
+    if [[ -z "$bin" ]]; then
+        echo "错误：未找到可用的 Gradle 9.x（请检查 mobile/android/gradlew 或 ~/.gradle/wrapper/dists）" >&2
+        exit 1
+    fi
+    echo "$bin"
+}
+
 # ── 3. 本地测试门禁 ──────────────────────────────────────────────────────────
 if [[ "$SKIP_TESTS" != "true" ]]; then
     echo "── 1/5 本地测试门禁"
@@ -197,17 +213,7 @@ if [[ "$SKIP_TESTS" != "true" ]]; then
     fi
     if [[ "$BUILD_ANDROID" == "true" ]]; then
         echo "   [Android] testDebugUnitTest"
-        GRADLE_BIN=""
-        if [[ -x "${ROOT}/mobile/android/gradlew" ]]; then
-            GRADLE_BIN="${ROOT}/mobile/android/gradlew"
-        else
-            GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 6 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
-            [[ -z "$GRADLE_BIN" ]] && GRADLE_BIN="$(command -v gradle || true)"
-        fi
-        if [[ -z "$GRADLE_BIN" ]]; then
-            echo "错误：未找到可用的 Gradle 9.x（请检查 mobile/android/gradlew 或 ~/.gradle/wrapper/dists）" >&2
-            exit 1
-        fi
+        GRADLE_BIN="$(resolve_gradle_bin)"
         ANDROID_HOME="${ANDROID_HOME:-${HOME}/Library/Android/sdk}"
         (cd "${ROOT}/mobile/android" && ANDROID_HOME="$ANDROID_HOME" "$GRADLE_BIN" testDebugUnitTest --no-daemon)
     fi
@@ -234,13 +240,7 @@ fi
 
 if [[ "$BUILD_ANDROID" == "true" ]]; then
     echo "   [Android] 构建正式签名 Release APK"
-    GRADLE_BIN=""
-    if [[ -x "${ROOT}/mobile/android/gradlew" ]]; then
-        GRADLE_BIN="${ROOT}/mobile/android/gradlew"
-    else
-        GRADLE_BIN="$(find "${HOME}/.gradle/wrapper/dists" -maxdepth 6 -path '*/gradle-9.*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
-        [[ -z "$GRADLE_BIN" ]] && GRADLE_BIN="$(command -v gradle || true)"
-    fi
+    GRADLE_BIN="$(resolve_gradle_bin)"
     ANDROID_HOME="${ANDROID_HOME:-${HOME}/Library/Android/sdk}"
     (
         if [[ -f "${HOME}/.anshot/android-signing.env" ]]; then
@@ -324,15 +324,26 @@ if gh release view "$TAG" >/dev/null 2>&1; then
         echo "错误：GitHub Release '${TAG}' 已存在。如需覆盖请追加 --replace 参数。" >&2
         exit 1
     fi
-    gh release delete "$TAG" --yes
+    # 零停机原地覆盖：先逐个 --clobber 替换资产再更新标题/说明，避免先删后建导致 /releases/latest/download/ 短时 404
+    for f in "${STAGE_DIR}"/*; do
+        [[ "$(basename "$f")" == "RELEASE_NOTES.md" ]] && continue
+        gh release upload "$TAG" "$f" --clobber
+    done
+    EDIT_ARGS=("$TAG" --title "$TITLE" --notes-file "$NOTES_FILE")
+    if [[ "$PRERELEASE" == "true" ]]; then
+        EDIT_ARGS+=(--prerelease)
+    else
+        EDIT_ARGS+=(--prerelease=false --latest)
+    fi
+    gh release edit "${EDIT_ARGS[@]}"
+else
+    # 先创建 Release 再逐个 --clobber 上传，彻底免疫 GitHub 并发上传重试触发 HTTP 422 冲突。
+    gh release create "${RELEASE_ARGS[@]}"
+    for f in "${STAGE_DIR}"/*; do
+        [[ "$(basename "$f")" == "RELEASE_NOTES.md" ]] && continue
+        gh release upload "$TAG" "$f" --clobber
+    done
 fi
-
-# 先创建 Release 再逐个 --clobber 上传，彻底免疫 GitHub 并发上传重试触发 HTTP 422 冲突。
-gh release create "${RELEASE_ARGS[@]}"
-for f in "${STAGE_DIR}"/*; do
-    [[ "$(basename "$f")" == "RELEASE_NOTES.md" ]] && continue
-    gh release upload "$TAG" "$f" --clobber
-done
 
 echo "── 5/5 发布完成！"
 echo "   Release：https://github.com/zzhang-AL/anShot/releases/tag/${TAG}"

@@ -407,7 +407,39 @@ public enum IOSShortcutGenerator {
         ]
         let stderrPipe = Pipe()
         process.standardError = stderrPipe
-        process.standardOutput = Pipe()
+        // stdout 不需要读取：重定向至 nullDevice，杜绝输出超过 64 KB 管道缓冲引发子进程永久阻塞死锁
+        process.standardOutput = FileHandle.nullDevice
+
+        final class StderrCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var buffer = Data()
+            func append(_ chunk: Data) {
+                lock.lock()
+                if buffer.count < 16_384 {
+                    buffer.append(chunk.prefix(16_384 - buffer.count))
+                }
+                lock.unlock()
+            }
+            func snapshot() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return buffer
+            }
+        }
+        let stderrCollector = StderrCollector()
+        let stderrHandle = stderrPipe.fileHandleForReading
+        stderrHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                stderrCollector.append(chunk)
+            }
+        }
+        defer {
+            stderrHandle.readabilityHandler = nil
+            try? stderrHandle.close()
+        }
 
         let exitSema = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
@@ -428,9 +460,13 @@ public enum IOSShortcutGenerator {
               let signedData = try? Data(contentsOf: outputURL),
               !signedData.isEmpty
         else {
-            let errText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            stderrHandle.readabilityHandler = nil
+            let tail = (try? stderrHandle.readToEnd()) ?? Data()
+            var combinedErr = stderrCollector.snapshot()
+            combinedErr.append(tail)
+            let errText = String(data: combinedErr, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "未知错误"
-            throw IOSShortcutGeneratorError.signingFailed(errText)
+            throw IOSShortcutGeneratorError.signingFailed(errText.isEmpty ? "未知错误" : errText)
         }
 
         cache.set(cacheKey, data: signedData)

@@ -260,8 +260,21 @@ public enum AccessibilityInspector {
         target: InspectionTargetInfo
     ) -> ElementsInspectionOutput {
         let appElement = AXUIElementCreateApplication(target.pid)
-        AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetMessagingTimeout(appElement, messagingTimeoutSeconds)
+        var previousEnhancedRef: CFTypeRef?
+        let hadEnhancedBefore = (AXUIElementCopyAttributeValue(
+            appElement,
+            "AXEnhancedUserInterface" as CFString,
+            &previousEnhancedRef
+        ) == .success) && ((previousEnhancedRef as? Bool) == true)
+        if !hadEnhancedBefore {
+            AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+        defer {
+            if !hadEnhancedBefore {
+                AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+            }
+        }
 
         let roots = rootElements(for: appElement, target: target)
         var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }

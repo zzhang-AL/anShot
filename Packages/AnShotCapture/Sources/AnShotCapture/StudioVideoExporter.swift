@@ -673,8 +673,10 @@ public enum StudioVideoExporter {
             mixParams.append(params)
         }
 
-        // 双轨录屏下若用户将麦克风静音（仅剩系统声），绝不对纯系统声跑后级人声降噪
-        if hasDualTrackMic && gains.count >= 2 && gains[1] <= 0.001 {
+        // 1) 双轨录屏下若用户将麦克风静音（仅剩系统声），绝不对纯系统声跑后级人声降噪
+        // 2) 单轨纯系统声录屏（无麦克风）同样绝不对系统音乐/游戏音频跑人声降噪或响度均衡
+        if (hasDualTrackMic && gains.count >= 2 && gains[1] <= 0.001)
+            || (sourceAudioTracks.count == 1 && telemetry.hasSystemAudio && !telemetry.hasMicrophone) {
             voiceEnhancedPerTrack = true
         }
 

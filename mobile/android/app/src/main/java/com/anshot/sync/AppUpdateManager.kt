@@ -15,6 +15,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
@@ -183,6 +184,14 @@ object AppUpdateManager {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .followRedirects(true)
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                if (!isTrustedDownloadUrl(url)) {
+                    throw IOException("下载重定向目标不在可信域名内：${req.url.host}")
+                }
+                chain.proceed(req)
+            }
             .build()
     }
 
@@ -639,6 +648,7 @@ object AppUpdateManager {
                 val call = downloadClient.newCall(request)
                 activeDownloadCall.set(call)
 
+                val actualSha: String
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         publishState(UpdateState.Failed("安装包下载失败（HTTP ${resp.code}）", release))
@@ -658,6 +668,7 @@ object AppUpdateManager {
                     var downloaded = 0L
                     var lastEmitMs = 0L
                     val buf = ByteArray(32 * 1024)
+                    val digest = MessageDigest.getInstance("SHA-256")
                     body.byteStream().use { input ->
                         FileOutputStream(partFile).use { output ->
                             while (true) {
@@ -674,6 +685,7 @@ object AppUpdateManager {
                                     publishState(UpdateState.Failed("安装包超出大小上限，已中止", release))
                                     return@execute
                                 }
+                                digest.update(buf, 0, read)
                                 output.write(buf, 0, read)
                                 val now = System.currentTimeMillis()
                                 if (now - lastEmitMs >= 120L) {
@@ -684,6 +696,7 @@ object AppUpdateManager {
                             output.fd.sync()
                         }
                     }
+                    actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     publishState(UpdateState.Downloading(release, downloaded, maxOf(total, downloaded)))
                 }
 
@@ -693,16 +706,18 @@ object AppUpdateManager {
                     return@execute
                 }
 
-                // 完整性校验：若 Release 附带 SHA256SUMS，必须 100% 匹配才允许安装
+                // 完整性校验（Fail-Closed）：必须成功拉取并 100% 匹配 SHA256SUMS 才允许安装
                 publishState(UpdateState.Verifying(release))
                 val expectedSha = fetchExpectedSha256(release)
-                if (expectedSha != null) {
-                    val actualSha = computeSha256Hex(partFile)
-                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                        partFile.delete()
-                        publishState(UpdateState.Failed("安装包 SHA-256 校验未通过，文件已损坏", release))
-                        return@execute
-                    }
+                if (expectedSha == null) {
+                    partFile.delete()
+                    publishState(UpdateState.Failed("无法获取安装包 SHA-256 校验清单，已拒绝安装", release))
+                    return@execute
+                }
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    partFile.delete()
+                    publishState(UpdateState.Failed("安装包 SHA-256 校验未通过，文件已损坏", release))
+                    return@execute
                 }
 
                 if (targetApk.exists()) targetApk.delete()
@@ -741,7 +756,7 @@ object AppUpdateManager {
                 .url(url)
                 .header("User-Agent", "anShot-Android/${BuildConfig.VERSION_NAME}")
                 .build()
-            apiClient.newCall(req).execute().use { resp ->
+            downloadClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val text = resp.body?.string().orEmpty()
                 parseSha256Sums(text, release.apkAssetName)

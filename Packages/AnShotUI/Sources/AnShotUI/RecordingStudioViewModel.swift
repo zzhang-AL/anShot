@@ -388,16 +388,23 @@ public final class RecordingStudioViewModel {
     }
 
     /// 自由调整某一段中间剪切区间的起止边界（用于时间轴拖拽删段手柄）。
-    public func updateCutRange(at index: Int, start: TimeInterval, end: TimeInterval, recordUndo: Bool = false) {
-        guard project.cutRanges.indices.contains(index) else { return }
+    /// 返回规范化重排后的最新下标，供拖拽手势稳定追踪同一片段防止错改相邻段。
+    @discardableResult
+    public func updateCutRange(at index: Int, start: TimeInterval, end: TimeInterval, recordUndo: Bool = false) -> Int? {
+        guard project.cutRanges.indices.contains(index) else { return nil }
         let safeStart = max(project.trimStart, min(project.trimEnd - 0.15, start))
         let safeEnd = max(safeStart + 0.15, min(project.trimEnd, end))
+        let mid = (safeStart + safeEnd) * 0.5
+        var resolvedIndex: Int?
         mutateProject(recordUndo: recordUndo, invalidating: [.timeline, .visualFrame]) { p in
             guard p.cutRanges.indices.contains(index) else { return }
             p.cutRanges[index] = StudioTimeRange(start: safeStart, end: safeEnd)
             let normalized = StudioTimelineMap(project: p)
             p.cutRanges = normalized.normalizedCuts
+            resolvedIndex = p.cutRanges.firstIndex(where: { abs($0.start - safeStart) < 1e-4 && abs($0.end - safeEnd) < 1e-4 })
+                ?? p.cutRanges.firstIndex(where: { $0.start <= mid + 1e-4 && $0.end >= mid - 1e-4 })
         }
+        return resolvedIndex
     }
 
     /// 一键还原画布默认质感与留白设置。
@@ -493,20 +500,27 @@ public final class RecordingStudioViewModel {
     }
 
     /// 拖拽平移或左右伸缩时间轴上某一段摄像头居中「主讲放大」区间（支持惰性撤销事务）。
+    /// 返回排序后的最新下标，供拖拽手势跨段移动时持续追踪同一片段。
+    @discardableResult
     public func updateCameraSpotlightRange(
         at index: Int,
         start: TimeInterval,
         end: TimeInterval,
         recordUndo: Bool = false
-    ) {
-        guard project.cameraSpotlightRanges.indices.contains(index) else { return }
+    ) -> Int? {
+        guard project.cameraSpotlightRanges.indices.contains(index) else { return nil }
         let safeStart = max(project.trimStart, min(project.trimEnd - 0.35, start))
         let safeEnd = max(safeStart + 0.35, min(project.trimEnd, end))
+        var resolvedIndex: Int?
         mutateProject(recordUndo: recordUndo, invalidating: [.cameraEngine, .visualFrame]) { p in
             guard p.cameraSpotlightRanges.indices.contains(index) else { return }
             p.cameraSpotlightRanges[index] = StudioTimeRange(start: safeStart, end: safeEnd)
             p.cameraSpotlightRanges.sort { $0.start < $1.start }
+            resolvedIndex = p.cameraSpotlightRanges.firstIndex(where: {
+                abs($0.start - safeStart) < 1e-4 && abs($0.end - safeEnd) < 1e-4
+            })
         }
+        return resolvedIndex
     }
 
     /// 移除指定下标的摄像头主讲聚焦区间（支持撤销）。

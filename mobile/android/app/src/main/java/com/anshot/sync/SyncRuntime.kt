@@ -199,7 +199,7 @@ object SyncRuntime {
         synchronized(lock) {
             syncLocalHostLifecycleLocked(app, prefs)
         }
-        ensureEngine(app).start()
+        ensureEngine(app).start(forceRestart = false)
         if (prefs.keepAliveNotification) {
             SyncForegroundService.startNotificationKeeper(app)
         } else {
@@ -218,7 +218,7 @@ object SyncRuntime {
         synchronized(lock) {
             syncLocalHostLifecycleLocked(app, prefs)
         }
-        ensureEngine(app).start()
+        ensureEngine(app).start(forceRestart = true)
         if (prefs.keepAliveNotification) {
             SyncForegroundService.startNotificationKeeper(app)
         } else {

@@ -167,6 +167,16 @@ func (s *SyncStore) AppendEnvelope(roomID, authToken string, env SyncEnvelope) (
 	if env.Op == "" {
 		env.Op = "upsert"
 	}
+	// 以磁盘真实 Blob 体积为准（防客户端自报 BlobSize=0 绕过单房间存储上限配额）
+	if env.BlobID != "" {
+		if actualSize, ok := s.blobFileSize(roomID, env.BlobID); ok {
+			env.BlobSize = actualSize
+		} else if env.BlobSize < 0 {
+			env.BlobSize = 0
+		}
+	} else {
+		env.BlobSize = 0
+	}
 
 	// 同 ID 去重与墓碑粘性保护（ID 大小写无关匹配，兼容 Mac 大写 UUID 与 Android 小写 UUID）：
 	// 1. 已删除墓碑不可被任何非 delete 信封复活；
@@ -450,6 +460,17 @@ func (s *SyncStore) OpenBlob(roomID, authToken, blobID string) (*os.File, os.Fil
 		return nil, nil, err
 	}
 	return f, info, nil
+}
+
+func (s *SyncStore) blobFileSize(roomID, blobID string) (int64, bool) {
+	if !isValidSafeID(roomID) || !isValidSafeID(blobID) {
+		return 0, false
+	}
+	info, err := os.Stat(filepath.Join(s.dataDir, "blobs", roomID, blobID+".bin"))
+	if err != nil {
+		return 0, false
+	}
+	return info.Size(), true
 }
 
 func (s *SyncStore) removeBlobFile(roomID, blobID string) {

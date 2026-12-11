@@ -43,7 +43,8 @@ internal object LanDiscoveryHelper {
 
     private const val SERVICE_TYPE = "_anshot-sync._tcp."
     private val LAN_PORT_POOL = intArrayOf(8787, 8788, 8789, 8790, 8791, 8792, 8793, 8794, 8795, 8796, 8797, 8798)
-    private const val SUBNET_SCAN_DELAY_MS = 280L
+    // 给予 NSD/mDNS 与已学习多网卡路由充足命中窗口，避免 280ms 过早触发全网段 /24 TCP 探测风暴
+    private const val SUBNET_SCAN_DELAY_MS = 1800L
     private const val SUBNET_TCP_PROBE_TIMEOUT_MS = 130
     // 控制瞬时线程峰值（32 线程兼顾 0.7~1.0s 扫完 1..254 主端口与低后台 RSS 占用）
     private const val SUBNET_SCAN_WORKERS = 32
@@ -441,7 +442,8 @@ internal object LanDiscoveryHelper {
         learnedLanUrls: List<String> = emptyList(),
         learnedLanHostName: String = "",
         excludeDeviceId: String = "",
-        excludeLocalPort: Int = 0
+        excludeLocalPort: Int = 0,
+        allowSubnetFallback: Boolean = true
     ): String? = discoverLanPeersInternal(
         context = context,
         currentServerUrl = currentServerUrl,
@@ -453,7 +455,8 @@ internal object LanDiscoveryHelper {
         excludeDeviceId = excludeDeviceId,
         excludeLocalPort = excludeLocalPort,
         maxPeers = 1,
-        stopOnFirstExact = true
+        stopOnFirstExact = true,
+        allowSubnetFallback = allowSubnetFallback
     ).firstOrNull()
 
     /**
@@ -470,7 +473,8 @@ internal object LanDiscoveryHelper {
         learnedLanHostName: String = "",
         excludeDeviceId: String = "",
         excludeLocalPort: Int = 0,
-        maxPeers: Int = 4
+        maxPeers: Int = 4,
+        allowSubnetFallback: Boolean = true
     ): List<String> = discoverLanPeersInternal(
         context = context,
         currentServerUrl = currentServerUrl,
@@ -482,7 +486,8 @@ internal object LanDiscoveryHelper {
         excludeDeviceId = excludeDeviceId,
         excludeLocalPort = excludeLocalPort,
         maxPeers = maxPeers.coerceIn(1, 6),
-        stopOnFirstExact = false
+        stopOnFirstExact = false,
+        allowSubnetFallback = allowSubnetFallback
     )
 
     private fun discoverLanPeersInternal(
@@ -496,7 +501,8 @@ internal object LanDiscoveryHelper {
         excludeDeviceId: String,
         excludeLocalPort: Int,
         maxPeers: Int,
-        stopOnFirstExact: Boolean
+        stopOnFirstExact: Boolean,
+        allowSubnetFallback: Boolean
     ): List<String> {
         val appCtx = context.applicationContext
         val localWifiIp = detectLocalWifiIPv4()
@@ -858,7 +864,7 @@ internal object LanDiscoveryHelper {
                 val now = System.currentTimeMillis()
                 val remain = deadline - now
                 if (remain <= 0L) break
-                if (discoveredExact.isEmpty() && now - startAt >= SUBNET_SCAN_DELAY_MS) {
+                if (allowSubnetFallback && discoveredExact.isEmpty() && now - startAt >= SUBNET_SCAN_DELAY_MS) {
                     startSubnetFallbackScanIfNeeded()
                 }
                 val firstFound = firstExactAtMs.get()

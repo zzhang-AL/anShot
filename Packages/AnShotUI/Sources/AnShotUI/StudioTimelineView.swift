@@ -28,13 +28,13 @@ final class StudioTimelineView: NSView {
     var onAddZoomAtPlayhead: (() -> Void)?
     var onAddZoomAtTime: ((TimeInterval) -> Void)?
     var onCutAtPlayhead: (() -> Void)?
-    var onCutRangeChanged: ((Int, TimeInterval, TimeInterval) -> Void)?
+    var onCutRangeChanged: ((Int, TimeInterval, TimeInterval) -> Int?)?
     var onRemoveCut: ((Int) -> Void)?
     var onAddSpeedAtPlayhead: (() -> Void)?
     var onSpeedTimingChanged: ((UUID, TimeInterval, TimeInterval) -> Void)?
     var onCycleSpeedRate: ((UUID) -> Void)?
     var onRemoveSpeed: ((UUID) -> Void)?
-    var onSpotlightRangeChanged: ((Int, TimeInterval, TimeInterval) -> Void)?
+    var onSpotlightRangeChanged: ((Int, TimeInterval, TimeInterval) -> Int?)?
     var onRemoveSpotlight: ((Int) -> Void)?
     var onResetTrimAndCuts: (() -> Void)?
     var onTrimChanged: ((TimeInterval, TimeInterval) -> Void)?
@@ -345,13 +345,13 @@ private final class StudioTimelineTrackCanvas: NSView {
     var onSelectZoom: ((UUID?) -> Void)?
     var onAddZoomAtTime: ((TimeInterval) -> Void)?
     var onTrimChanged: ((TimeInterval, TimeInterval) -> Void)?
-    var onCutRangeChanged: ((Int, TimeInterval, TimeInterval) -> Void)?
+    var onCutRangeChanged: ((Int, TimeInterval, TimeInterval) -> Int?)?
     var onZoomTimingChanged: ((UUID, TimeInterval, TimeInterval) -> Void)?
     var onRemoveCut: ((Int) -> Void)?
     var onSpeedTimingChanged: ((UUID, TimeInterval, TimeInterval) -> Void)?
     var onCycleSpeedRate: ((UUID) -> Void)?
     var onRemoveSpeed: ((UUID) -> Void)?
-    var onSpotlightRangeChanged: ((Int, TimeInterval, TimeInterval) -> Void)?
+    var onSpotlightRangeChanged: ((Int, TimeInterval, TimeInterval) -> Int?)?
     var onRemoveSpotlight: ((Int) -> Void)?
     var onBeginEditTransaction: (() -> Void)?
     var onEndEditTransaction: (() -> Void)?
@@ -1284,10 +1284,18 @@ private final class StudioTimelineTrackCanvas: NSView {
             onTrimChanged?(trimStart, nextEnd)
         case .resizeCutLeft(let idx, let fixedEnd):
             let nextStart = min(fixedEnd - 0.15, max(trimStart, t))
-            onCutRangeChanged?(idx, nextStart, fixedEnd)
+            if let nextIdx = onCutRangeChanged?(idx, nextStart, fixedEnd) {
+                dragMode = .resizeCutLeft(index: nextIdx, fixedEnd: fixedEnd)
+            } else {
+                dragMode = .none
+            }
         case .resizeCutRight(let idx, let fixedStart):
             let nextEnd = max(fixedStart + 0.15, min(trimEnd, t))
-            onCutRangeChanged?(idx, fixedStart, nextEnd)
+            if let nextIdx = onCutRangeChanged?(idx, fixedStart, nextEnd) {
+                dragMode = .resizeCutRight(index: nextIdx, fixedStart: fixedStart)
+            } else {
+                dragMode = .none
+            }
         case .moveSpeed(let id, let grabOffset, let segDur):
             let newStart = min(trimEnd - segDur, max(trimStart, t - grabOffset))
             onSpeedTimingChanged?(id, newStart, newStart + segDur)
@@ -1299,13 +1307,25 @@ private final class StudioTimelineTrackCanvas: NSView {
             onSpeedTimingChanged?(id, fixedStart, newEnd)
         case .moveSpotlight(let idx, let grabOffset, let segDur):
             let newStart = min(trimEnd - segDur, max(trimStart, t - grabOffset))
-            onSpotlightRangeChanged?(idx, newStart, newStart + segDur)
+            if let nextIdx = onSpotlightRangeChanged?(idx, newStart, newStart + segDur) {
+                dragMode = .moveSpotlight(index: nextIdx, grabOffset: grabOffset, duration: segDur)
+            } else {
+                dragMode = .none
+            }
         case .resizeSpotlightLeft(let idx, let fixedEnd):
             let newStart = min(fixedEnd - 0.35, max(trimStart, t))
-            onSpotlightRangeChanged?(idx, newStart, fixedEnd)
+            if let nextIdx = onSpotlightRangeChanged?(idx, newStart, fixedEnd) {
+                dragMode = .resizeSpotlightLeft(index: nextIdx, fixedEnd: fixedEnd)
+            } else {
+                dragMode = .none
+            }
         case .resizeSpotlightRight(let idx, let fixedStart):
             let newEnd = max(fixedStart + 0.35, min(trimEnd, t))
-            onSpotlightRangeChanged?(idx, fixedStart, newEnd)
+            if let nextIdx = onSpotlightRangeChanged?(idx, fixedStart, newEnd) {
+                dragMode = .resizeSpotlightRight(index: nextIdx, fixedStart: fixedStart)
+            } else {
+                dragMode = .none
+            }
         case .moveZoom(let id, let grabOffset, let segDur):
             let newStart = min(duration - segDur, max(0, t - grabOffset))
             onZoomTimingChanged?(id, newStart, newStart + segDur)

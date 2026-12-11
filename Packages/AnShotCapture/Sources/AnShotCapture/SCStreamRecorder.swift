@@ -603,7 +603,11 @@ public final class SCStreamRecorder: NSObject, ScreenRecording, @unchecked Senda
             try await capturer.start(outputURL: camURL, deviceID: deviceID)
             let stillNeeded = lock.withLock { machine.state.isActive && cameraCapturer === capturer }
             if !stillNeeded {
-                _ = await capturer.stop(stopSession: sharedCapturer == nil)
+                let staleURL = await capturer.stop(stopSession: sharedCapturer == nil)
+                if let staleURL {
+                    try? FileManager.default.removeItem(at: staleURL)
+                }
+                try? FileManager.default.removeItem(at: camURL)
                 lock.withLock {
                     if cameraCapturer === capturer { cameraCapturer = nil }
                 }
@@ -1149,12 +1153,13 @@ public final class SCStreamRecorder: NSObject, ScreenRecording, @unchecked Senda
             if let movieResult {
                 await settleOutput(movie: movieResult, failure: &failure, result: &result)
             } else if failure != nil {
-                // 即使写入器中途失败，由于启用了 2 秒分片写盘，磁盘上可能已有可播放片段：
-                // 核查文件确实存在且 > 16KB 时仍如实登记为保留产物，不白丢用户素材。
+                // 仅当磁盘残留文件确实可播放（如含完整 moov 的分片 MOV/MP4）时才登记为保留产物，
+                // 避免把未收尾、无 moov 原子的损坏 MP4 误报为已抢救保存。
                 let requestedURL = lock.withLock { activeConfiguration?.output.url }
                 if let url = requestedURL,
                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64),
-                   size > 16_384 {
+                   size > 16_384,
+                   (try? await AVURLAsset(url: url).load(.isPlayable)) == true {
                     lock.withLock {
                         if _keptOutput == nil {
                             _keptOutput = KeptRecording(url: url, isAtRequestedLocation: true)

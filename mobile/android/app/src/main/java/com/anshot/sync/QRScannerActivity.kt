@@ -538,7 +538,10 @@ class QRScannerActivity : AppCompatActivity() {
                 runCatching { startActivity(intent) }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
-                    minOf(UiKit.dp(this@QRScannerActivity, 260), ViewGroup.LayoutParams.WRAP_CONTENT),
+                    minOf(
+                        UiKit.dp(this@QRScannerActivity, 260),
+                        maxOf(UiKit.dp(this@QRScannerActivity, 180), resources.displayMetrics.widthPixels - UiKit.dp(this@QRScannerActivity, 64))
+                    ),
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             }

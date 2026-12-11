@@ -33,8 +33,12 @@ public enum TranslationPrompt {
     /// 容易和「不要翻译这一项」之类的话混在一起，用语言名更少歧义。
     public static func languageName(for identifier: String) -> String {
         let normalized = identifier.replacingOccurrences(of: "_", with: "-")
-        let primary = normalized.split(separator: "-").first.map(String.init)?.lowercased() ?? normalized
-        let isTraditional = normalized.lowercased().contains("hant") || normalized.lowercased().contains("-tw")
+        let lower = normalized.lowercased()
+        let primary = lower.split(separator: "-").first.map(String.init) ?? lower
+        let isTraditional = lower.contains("hant")
+            || lower.contains("-tw")
+            || lower.contains("-hk")
+            || lower.contains("-mo")
         if primary == "zh" {
             return isTraditional ? "Traditional Chinese" : "Simplified Chinese"
         }
@@ -193,6 +197,61 @@ public enum TranslationResponseParser {
     }
 }
 
+// MARK: - 云端翻译错误类型
+
+/// 云端翻译专用错误类型（避免直接透出 `OCRProviderFailure` 的「云端 OCR」误导文案）。
+public enum TranslationProviderFailure: Error, LocalizedError, Equatable, Sendable {
+    case missingAPIKey
+    case badEndpoint
+    case badResponse
+    case http(code: Int, body: String)
+    case truncatedResponse
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingAPIKey:
+            return "未配置云端翻译 API Key"
+        case .badEndpoint:
+            return "云端翻译接口地址无效（仅支持 HTTPS 或本机地址）"
+        case .badResponse:
+            return "云端翻译返回了无法解析的响应"
+        case .http(let code, let body):
+            let headline: String
+            switch code {
+            case 401, 403:
+                headline = "云端翻译认证失败（HTTP \(code)），请检查 API Key 或服务配置"
+            case 429:
+                headline = "云端翻译请求过于频繁（HTTP \(code)），请稍后重试"
+            case 500 ... 599:
+                headline = "云端翻译服务暂时不可用（HTTP \(code)）"
+            default:
+                headline = "云端翻译请求失败（HTTP \(code)）"
+            }
+            guard let detail = OCRProviderFailure.userFacingBodySummary(body) else { return headline }
+            return "\(headline)：\(detail)"
+        case .truncatedResponse:
+            return "云端翻译输出被模型截断（已达到最大输出长度）"
+        }
+    }
+
+    static func userFacingMessage(for error: Error) -> String {
+        if let translationFailure = error as? TranslationProviderFailure {
+            return translationFailure.localizedDescription
+        }
+        if let ocrFailure = error as? OCRProviderFailure {
+            switch ocrFailure {
+            case .missingAPIKey: return TranslationProviderFailure.missingAPIKey.localizedDescription
+            case .badEndpoint: return TranslationProviderFailure.badEndpoint.localizedDescription
+            case .badResponse: return TranslationProviderFailure.badResponse.localizedDescription
+            case .http(let code, let body): return TranslationProviderFailure.http(code: code, body: body).localizedDescription
+            case .truncatedResponse: return TranslationProviderFailure.truncatedResponse.localizedDescription
+            default: break
+            }
+        }
+        return error.localizedDescription
+    }
+}
+
 // MARK: - 共用执行逻辑
 
 /// 云端翻译的公共流程。
@@ -209,10 +268,10 @@ enum CloudTranslationRunner {
         do {
             let (data, response) = try await EndpointSecurity.ephemeralSession.data(for: request)
             guard let http = response as? HTTPURLResponse else {
-                throw OCRProviderFailure.badResponse
+                throw TranslationProviderFailure.badResponse
             }
             guard (200 ..< 300).contains(http.statusCode) else {
-                throw OCRProviderFailure.http(
+                throw TranslationProviderFailure.http(
                     code: http.statusCode,
                     body: String(decoding: data.prefix(600), as: UTF8.self)
                 )
@@ -230,7 +289,7 @@ enum CloudTranslationRunner {
                 : nil
             return TranslationExecutionResult(result: result, errorMessage: parseError)
         } catch {
-            let message = error.localizedDescription
+            let message = TranslationProviderFailure.userFacingMessage(for: error)
             // 翻译失败不改动原文：面板会把每一行显示成原文，用户至少还能用
             // 识别结果本身，而不是得到一片空白。
             translationProviderLogger.notice("""
@@ -298,7 +357,7 @@ public struct OpenAICompatibleTranslationProvider: DiagnosticTranslationProvider
         guard !apiKey.isEmpty else {
             return TranslationExecutionResult(
                 result: untranslatedResult(lines: lines, source: source, target: target),
-                errorMessage: OCRProviderFailure.missingAPIKey.localizedDescription
+                errorMessage: TranslationProviderFailure.missingAPIKey.localizedDescription
             )
         }
         do {
@@ -319,7 +378,7 @@ public struct OpenAICompatibleTranslationProvider: DiagnosticTranslationProvider
         } catch {
             return TranslationExecutionResult(
                 result: untranslatedResult(lines: lines, source: source, target: target),
-                errorMessage: error.localizedDescription
+                errorMessage: TranslationProviderFailure.userFacingMessage(for: error)
             )
         }
     }
@@ -390,7 +449,7 @@ public struct ClaudeTranslationProvider: DiagnosticTranslationProvider {
         guard !apiKey.isEmpty else {
             return TranslationExecutionResult(
                 result: untranslatedResult(lines: lines, source: source, target: target),
-                errorMessage: OCRProviderFailure.missingAPIKey.localizedDescription
+                errorMessage: TranslationProviderFailure.missingAPIKey.localizedDescription
             )
         }
         do {
@@ -411,7 +470,7 @@ public struct ClaudeTranslationProvider: DiagnosticTranslationProvider {
         } catch {
             return TranslationExecutionResult(
                 result: untranslatedResult(lines: lines, source: source, target: target),
-                errorMessage: error.localizedDescription
+                errorMessage: TranslationProviderFailure.userFacingMessage(for: error)
             )
         }
     }

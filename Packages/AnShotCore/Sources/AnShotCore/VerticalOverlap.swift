@@ -438,8 +438,9 @@ public enum VerticalOverlap {
         _ candidate: Match, previous: ScrollshotImage, next: ScrollshotImage, options: Options
     ) -> Match {
         let top = max(1, options.ignoreTopRows)
+        let ignoreBottom = max(0, options.ignoreBottomRows)
         let start = top + max(0, candidate.deltaY)
-        let end = min(previous.height, next.height + candidate.deltaY)
+        let end = min(previous.height - ignoreBottom, next.height - ignoreBottom + candidate.deltaY)
         let left = max(1, options.ignoreLeftColumns)
         let right = previous.width - max(0, options.ignoreRightColumns)
         var features = 0
@@ -899,7 +900,7 @@ public enum VerticalOverlap {
     ) -> (score: Double, matchRatio: Double, evidence: Double)? {
         let (from, to) = delta >= 0 ? (previous, next) : (next, previous)
         let magnitude = abs(delta)
-        let searchable = from.height - max(0, options.ignoreTopRows)
+        let searchable = from.height - max(0, options.ignoreTopRows) - max(0, options.ignoreBottomRows)
         guard searchable >= 8, magnitude < searchable else { return nil }
         let columns = sampleColumns(in: from.width, options: options)
         guard !columns.isEmpty else { return nil }
@@ -936,7 +937,7 @@ public enum VerticalOverlap {
                 nextWidth: next.width, nextHeight: next.height
             )
         }
-        let searchable = previous.height - max(0, options.ignoreTopRows)
+        let searchable = previous.height - max(0, options.ignoreTopRows) - max(0, options.ignoreBottomRows)
         guard searchable >= 8 else { throw Failure.noCandidate }
 
         // 位移的可行区间由重叠比例约束得出：overlap = searchable − delta。
@@ -1123,18 +1124,18 @@ public enum VerticalOverlap {
         columns: [Int],
         options: Options
     ) -> [Double] {
-        let rows = sampledRows(count: min(96, options.sampleRows), overlapRows: max(1, previous.height - options.ignoreTopRows))
         let base = max(0, options.ignoreTopRows)
+        let maxY = max(base, previous.height - max(0, options.ignoreBottomRows))
+        let rows = sampledRows(count: min(96, options.sampleRows), overlapRows: max(1, maxY - base))
         guard !rows.isEmpty else { return columns.map { _ in weightFloor } }
         let width = previous.width
-        let height = previous.height
         return previous.withPixels { p in
             next.withPixels { n in
                 columns.map { x in
                     var accumulated = 0
                     for s in rows {
                         let y = base + s
-                        guard y < height else { continue }
+                        guard y < maxY else { continue }
                         let a = (y * width + x) * 4
                         accumulated += abs(Int(p[a]) - Int(n[a]))
                             + abs(Int(p[a + 1]) - Int(n[a + 1]))
@@ -1160,10 +1161,11 @@ public enum VerticalOverlap {
         var motion = [Double](repeating: weightFloor, count: previous.height)
         guard !columns.isEmpty else { return motion }
         let base = max(0, options.ignoreTopRows)
+        let maxY = max(base, previous.height - max(0, options.ignoreBottomRows))
         let width = previous.width
         return previous.withPixels { p in
             next.withPixels { n in
-                for y in base..<previous.height {
+                for y in base..<maxY {
                     var accumulated = 0
                     for x in columns {
                         let a = (y * width + x) * 4
@@ -1220,14 +1222,14 @@ public enum VerticalOverlap {
         var weightSum = 0.0
         var matchedWeight = 0.0
         let width = previous.width
-        let height = previous.height
+        let maxY = max(base, previous.height - max(0, options.ignoreBottomRows))
 
         previous.withPixels { p in
             next.withPixels { n in
                 for s in rows {
                     let previousY = previousStart + s
                     let nextY = nextStart + s
-                    guard previousY < height, nextY < height else { continue }
+                    guard previousY < maxY, nextY < maxY else { continue }
                     let motion = rowMotion[nextY]
 
                     for (index, x) in columns.enumerated() {
@@ -1264,7 +1266,7 @@ public enum VerticalOverlap {
 
         guard weightSum > 0 else { return nil }
         let sampleCount = Double(rows.count * columns.count)
-        let searchableBase = max(1, previous.height - base)
+        let searchableBase = max(1, maxY - base)
         let overlapRows = searchableBase - delta
         return ScoreResult(
             score: weightedError / (weightSum * 3 * 255),

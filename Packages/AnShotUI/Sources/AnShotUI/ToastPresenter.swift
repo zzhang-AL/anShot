@@ -175,13 +175,21 @@ public final class ToastPresenter {
 
         fileprivate func resolved(for message: String) -> Tone {
             guard self == .auto else { return self }
-            if message.contains("失败") || message.contains("无法") || message.contains("错误") || message.contains("异常") {
+            let lower = message.lowercased()
+            if message.contains("失败") || message.contains("无法") || message.contains("错误") || message.contains("异常")
+                || lower.contains("failed") || lower.contains("error") || lower.contains("unable")
+                || lower.contains("cannot") || lower.contains("invalid") {
                 return .error
             }
-            if message.contains("上限") || message.contains("请先") || message.contains("未授权") || message.contains("暂未") {
+            if message.contains("上限") || message.contains("请先") || message.contains("未授权") || message.contains("暂未")
+                || lower.contains("limit") || lower.contains("permission") || lower.contains("unauthorized")
+                || lower.contains("please ") || lower.contains("not yet") {
                 return .warning
             }
-            if message.contains("已") || message.contains("成功") || message.contains("完成") || message.contains("updated") {
+            if message.contains("已") || message.contains("成功") || message.contains("完成")
+                || lower.contains("updated") || lower.contains("copied") || lower.contains("saved")
+                || lower.contains("exported") || lower.contains("success") || lower.contains("completed")
+                || lower.contains("enabled") || lower.contains("disabled") {
                 return .success
             }
             return .info

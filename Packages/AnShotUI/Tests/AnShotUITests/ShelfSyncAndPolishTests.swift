@@ -394,11 +394,13 @@ struct ShelfSyncAndPolishTests {
         prefsA.autoCopyRemoteToPasteboard = false
 
         let prefsB = ShelfSyncPreferences(defaults: defaultsB)
+        #expect(!prefsB.allowPlaintextShortcuts, "明文快捷指令通道应默认关闭以保护端到端加密与带宽")
         prefsB.isEnabled = true
         prefsB.serverURL = serverURLString
         prefsB.passphrase = sharedPass
         prefsB.deviceName = "iMac Studio"
         prefsB.autoCopyRemoteToPasteboard = true
+        prefsB.allowPlaintextShortcuts = true
 
         let serviceA = ShelfSyncService(preferences: prefsA, store: storeA)
         let serviceB = ShelfSyncService(preferences: prefsB, store: storeB)
@@ -531,6 +533,7 @@ struct ShelfSyncAndPolishTests {
         prefsMac.passphrase = sharedPass
         prefsMac.deviceName = "My Mac"
         prefsMac.autoCopyRemoteToPasteboard = true
+        prefsMac.allowPlaintextShortcuts = true
 
         let serviceMac = ShelfSyncService(preferences: prefsMac, store: storeMac)
         serviceMac.bonjourEnabledForLAN = false

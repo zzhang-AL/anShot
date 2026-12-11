@@ -105,11 +105,27 @@ if [[ "$ACTION" == "status" ]]; then
   exit 0
 fi
 
+if [[ "$ACTION" == "update" && -f "$INSTALL_DIR/.env" ]]; then
+  # 保留已有部署配置，避免 --update 覆盖原有 PORT / DOMAIN / ACCESS_KEY
+  while IFS='=' read -r k v; do
+    [[ -z "$k" || "$k" == \#* ]] && continue
+    case "$k" in
+      DOMAIN) [[ -z "$DOMAIN" ]] && DOMAIN="$v" ;;
+      PORT) [[ "$PORT" == "8787" && -n "$v" ]] && PORT="$v" ;;
+      ANSHOT_SERVER_ACCESS_KEY) [[ -z "$ACCESS_KEY" ]] && ACCESS_KEY="$v" ;;
+      ANSHOT_SYNC_MAX_ITEMS) [[ "$MAX_ITEMS" == "300" && -n "$v" ]] && MAX_ITEMS="$v" ;;
+      ANSHOT_SYNC_MAX_BLOB_MB) [[ "$MAX_BLOB_MB" == "15" && -n "$v" ]] && MAX_BLOB_MB="$v" ;;
+      ANSHOT_SYNC_MAX_ROOM_MB) [[ "$MAX_ROOM_MB" == "512" && -n "$v" ]] && MAX_ROOM_MB="$v" ;;
+    esac
+  done < "$INSTALL_DIR/.env"
+fi
+
 if [[ "$ACTION" == "uninstall" ]]; then
   info "正在停止并卸载 anShot 多端同步服务端..."
   DC="$(docker_compose_cmd)"
   if [[ -n "$DC" && -d "$INSTALL_DIR" ]]; then
     (cd "$INSTALL_DIR" && $DC -f docker-compose.https.yml down 2>/dev/null || true)
+    (cd "$INSTALL_DIR" && $DC -f docker-compose.run.yml down 2>/dev/null || true)
     (cd "$INSTALL_DIR" && $DC down 2>/dev/null || true)
   fi
   if has_cmd docker; then
@@ -151,17 +167,40 @@ fetch_sync_server_files() {
   ok "服务端文件已就绪：${INSTALL_DIR}"
 }
 
-# 2. 优先策略：Docker 快速部署（纯 IP 时先试 5 秒拉预构建镜像，失败或需 HTTPS 时自动 compose 构建）
+write_env_file() {
+  mkdir -p "$INSTALL_DIR"
+  umask 077
+  cat > "$INSTALL_DIR/.env" <<EOF
+DOMAIN=${DOMAIN}
+PORT=${PORT}
+ANSHOT_SYNC_ADDR=:${PORT}
+ANSHOT_SYNC_DATA=${INSTALL_DIR}/data
+ANSHOT_SYNC_MAX_ITEMS=${MAX_ITEMS}
+ANSHOT_SYNC_MAX_BLOB_MB=${MAX_BLOB_MB}
+ANSHOT_SYNC_MAX_ROOM_MB=${MAX_ROOM_MB}
+ANSHOT_SERVER_ACCESS_KEY=${ACCESS_KEY}
+EOF
+  chmod 600 "$INSTALL_DIR/.env" 2>/dev/null || true
+}
+
+# 2. 优先策略：Docker 快速部署（纯 IP 时先尝试拉取预构建镜像，失败或需 HTTPS 时自动 compose 构建）
 deploy_with_docker() {
   local DC
   DC="$(docker_compose_cmd)"
   mkdir -p "$INSTALL_DIR/data"
-  chown -R 10001:10001 "$INSTALL_DIR/data" 2>/dev/null || chmod 777 "$INSTALL_DIR/data" 2>/dev/null || true
+  chmod 750 "$INSTALL_DIR/data" 2>/dev/null || true
+  if ! chown -R 10001:10001 "$INSTALL_DIR/data" 2>/dev/null; then
+    warn "无法将 ${INSTALL_DIR}/data 归属调整为 uid 10001（容器内 anshot 用户）；若容器启动报权限错误，请手动执行：sudo chown -R 10001:10001 ${INSTALL_DIR}/data"
+  fi
+  if [[ -f "$0" && "$0" != "$INSTALL_DIR/install.sh" ]]; then
+    cp -f "$0" "$INSTALL_DIR/install.sh" 2>/dev/null && chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
+  fi
+  write_env_file
 
-  # 情况 A：纯 IP / 端口模式，且无本地构建需求，优先尝试 5 秒拉取预构建多架构镜像
-  if [[ -z "$DOMAIN" && "$ACTION" != "update-build" ]]; then
+  # 情况 A：纯 IP / 端口模式，优先尝试拉取预构建多架构镜像
+  if [[ -z "$DOMAIN" ]]; then
     if docker pull "$IMAGE_NAME" >/dev/null 2>&1; then
-      info "已秒速拉取预构建镜像 ${IMAGE_NAME}，启动容器中..."
+      info "已拉取预构建镜像 ${IMAGE_NAME}，启动容器中..."
       docker rm -f anshot-sync-server >/dev/null 2>&1 || true
       docker run -d \
         --name anshot-sync-server \
@@ -180,14 +219,7 @@ deploy_with_docker() {
   fi
 
   fetch_sync_server_files
-
-  cat > "$INSTALL_DIR/.env" <<EOF
-DOMAIN=${DOMAIN}
-ANSHOT_SYNC_MAX_ITEMS=${MAX_ITEMS}
-ANSHOT_SYNC_MAX_BLOB_MB=${MAX_BLOB_MB}
-ANSHOT_SYNC_MAX_ROOM_MB=${MAX_ROOM_MB}
-ANSHOT_SERVER_ACCESS_KEY=${ACCESS_KEY}
-EOF
+  write_env_file
 
   cd "$INSTALL_DIR"
   if [[ -n "$DOMAIN" ]]; then
@@ -221,15 +253,28 @@ EOF
   fi
 }
 
-# 3. 备选策略：无 Docker 时直接使用 Go 原生编译成 6MB 单二进制（Linux 自动注册 systemd 自启）
+# 3. 备选策略：无 Docker 时直接使用 Go 原生编译成 6MB 单二进制（Linux 自动注册非 root systemd 自启）
 deploy_with_go() {
   fetch_sync_server_files
   mkdir -p "$INSTALL_DIR/data"
+  chmod 750 "$INSTALL_DIR/data" 2>/dev/null || true
+  write_env_file
   info "使用本机 Go 编译 6MB 零依赖单二进制..."
   (cd "$INSTALL_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/anshot-sync-server" .)
 
   if has_cmd systemctl && [[ "$(uname -s)" == "Linux" ]]; then
-    info "注册 systemd 后台自启服务（anshot-sync.service）..."
+    info "注册非 root systemd 后台自启服务（anshot-sync.service）..."
+    local run_user="${SUDO_USER:-$(id -un)}"
+    if [[ "$run_user" == "root" ]]; then
+      if ! id -u anshot >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin anshot 2>/dev/null || true
+      fi
+      if id -u anshot >/dev/null 2>&1; then
+        run_user="anshot"
+        chown -R anshot:anshot "$INSTALL_DIR" 2>/dev/null || true
+      fi
+    fi
+    chmod 600 "$INSTALL_DIR/.env" 2>/dev/null || true
     local svc_content="[Unit]
 Description=anShot Multi-Device Clipboard Sync Server
 After=network-online.target
@@ -237,14 +282,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=${run_user}
 WorkingDirectory=${INSTALL_DIR}
-Environment=ANSHOT_SYNC_ADDR=:${PORT}
-Environment=ANSHOT_SYNC_DATA=${INSTALL_DIR}/data
-Environment=ANSHOT_SYNC_MAX_ITEMS=${MAX_ITEMS}
-Environment=ANSHOT_SYNC_MAX_BLOB_MB=${MAX_BLOB_MB}
-Environment=ANSHOT_SYNC_MAX_ROOM_MB=${MAX_ROOM_MB}
-Environment=ANSHOT_SERVER_ACCESS_KEY=${ACCESS_KEY}
+EnvironmentFile=${INSTALL_DIR}/.env
 ExecStart=${INSTALL_DIR}/anshot-sync-server
+NoNewPrivileges=true
+PrivateTmp=true
 Restart=always
 RestartSec=3
 

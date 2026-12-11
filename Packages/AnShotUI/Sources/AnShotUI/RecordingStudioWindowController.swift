@@ -749,7 +749,8 @@ public final class RecordingStudioWindowController: NSWindowController, NSWindow
                     isMicTrack = true
                     gain = mix.effectiveMicrophoneGain
                 } else {
-                    isMicTrack = (tracks.count == 1)
+                    // 纯系统声单轨录屏绝不对系统音乐/游戏音频跑人声降噪；仅导入外部未知单轨视频允许显式增强
+                    isMicTrack = !telemetry.hasSystemAudio
                     gain = mix.effectiveSystemGain
                 }
                 let p = AVMutableAudioMixInputParameters(track: track)

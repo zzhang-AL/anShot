@@ -279,8 +279,11 @@ public final class RecordingController {
             do {
                 let result = try await recorder.record(configuration: configuration)
                 if self.isCancelling || Task.isCancelled {
-                    // 用户已要求取消并丢弃：安全删除已生成的文件并静默取消。
-                    try? FileManager.default.removeItem(at: result.url)
+                    // 用户已要求取消并丢弃：同步清理主视频、演播室工程 JSON 与旁路摄像头轨，绝不残留孤儿文件。
+                    Self.cleanupCancelledRecordingFiles(
+                        videoURL: result.url,
+                        studioProjectURL: result.studioProjectURL
+                    )
                     self.finish(.cancelled)
                     return
                 }
@@ -297,9 +300,9 @@ public final class RecordingController {
                 let recordingError = error as? RecordingError
                 if self.isCancelling || Task.isCancelled || recordingError == .cancelled {
                     if let keptURL = recorder.keptOutput?.url {
-                        try? FileManager.default.removeItem(at: keptURL)
+                        Self.cleanupCancelledRecordingFiles(videoURL: keptURL, studioProjectURL: nil)
                     }
-                    try? FileManager.default.removeItem(at: outputURL)
+                    Self.cleanupCancelledRecordingFiles(videoURL: outputURL, studioProjectURL: nil)
                     self.finish(.cancelled)
                     return
                 }
@@ -393,6 +396,22 @@ public final class RecordingController {
     }
 
     // MARK: - 内部
+
+    private static func cleanupCancelledRecordingFiles(videoURL: URL, studioProjectURL: URL?) {
+        let fm = FileManager.default
+        let resolvedSidecarURL = studioProjectURL ?? RecordingStudioProject.sidecarURL(forVideoURL: videoURL)
+        if let project = try? RecordingStudioProject.load(from: resolvedSidecarURL),
+           let camURL = project.cameraVideoURL {
+            try? fm.removeItem(at: camURL)
+        }
+        let baseName = videoURL.deletingPathExtension().lastPathComponent
+        let defaultCamURL = videoURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("\(baseName).camera.mp4")
+        try? fm.removeItem(at: defaultCamURL)
+        try? fm.removeItem(at: resolvedSidecarURL)
+        try? fm.removeItem(at: videoURL)
+    }
 
     private func startTicking() {
         tickingTask?.cancel()

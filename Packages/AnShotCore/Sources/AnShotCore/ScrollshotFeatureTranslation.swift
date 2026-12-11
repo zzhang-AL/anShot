@@ -22,11 +22,12 @@ enum ScrollshotFeatureTranslation {
         let top = max(2, options.ignoreTopRows)
         let left = max(1, options.ignoreLeftColumns)
         let right = previous.width - max(1, options.ignoreRightColumns)
-        let bottom = previous.height - 2
+        let bottom = previous.height - max(2, options.ignoreBottomRows)
         guard right - left >= 24, bottom - top >= 16 else { return nil }
         let columns = Array(stride(from: left, to: right - 23, by: max(16, (right - left) / 48)))
-        let maxDelta = Int((Double(previous.height - top) * (1 - options.minOverlapRatio)).rounded())
-        let minDelta = max(1, Int((Double(previous.height - top) * (1 - options.maxOverlapRatio)).rounded()))
+        let searchableHeight = bottom - top
+        let maxDelta = Int((Double(searchableHeight) * (1 - options.minOverlapRatio)).rounded())
+        let minDelta = max(1, Int((Double(searchableHeight) * (1 - options.maxOverlapRatio)).rounded()))
         var votes: [Int: Support] = [:]
 
         previous.withPixels { p in

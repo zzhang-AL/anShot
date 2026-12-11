@@ -137,7 +137,7 @@ class SyncEngine(private val appContext: Context) {
     }
     /** 轻量推收执行器（文本推送、入站中继转发、删除），不被局域网扫描或大图下载阻塞。 */
     private val ioExecutor = ThreadPoolExecutor(
-        0,
+        2,
         2,
         20L,
         TimeUnit.SECONDS,
@@ -145,9 +145,9 @@ class SyncEngine(private val appContext: Context) {
     ).apply {
         allowCoreThreadTimeOut(true)
     }
-    /** 独立发现/下载/对账执行器（2.6~4.2s 局域网扫描、大图直拉竞速、Manifest 图片回补）。 */
+    /** 独立发现/下载/对账执行器（局域网发现、大图直拉竞速、Manifest 图片回补）。 */
     private val discoveryExecutor = ThreadPoolExecutor(
-        0,
+        2,
         2,
         15L,
         TimeUnit.SECONDS,
@@ -485,9 +485,33 @@ class SyncEngine(private val appContext: Context) {
     private var reconnectFuture: ScheduledFuture<*>? = null
     private val seenKeys = ArrayDeque<String>()
     private val seenSet = HashSet<String>()
+    private var activeConfigSignature: String = ""
+    @Volatile
+    private var lastSubnetScanAtMs: Long = 0L
+
+    private fun currentConfigSignature(): String {
+        return listOf(
+            prefs.serverUrl,
+            prefs.fallbackServerUrl,
+            prefs.passphrase,
+            prefs.accessKey,
+            prefs.fallbackAccessKey,
+            prefs.localHostEnabled.toString(),
+            SyncRuntime.activeLocalHostPort.toString()
+        ).joinToString("|")
+    }
+
+    private fun consumeSubnetScanAllowance(force: Boolean): Boolean {
+        val now = System.currentTimeMillis()
+        if (force || (now - lastSubnetScanAtMs) >= 300_000L) {
+            lastSubnetScanAtMs = now
+            return true
+        }
+        return false
+    }
 
     @Synchronized
-    fun start() {
+    fun start(forceRestart: Boolean = true) {
         prefs.normalizeServerCentricIfNeeded()
         if (!prefs.isEnabled || !prefs.isConfigured) {
             stop()
@@ -496,7 +520,16 @@ class SyncEngine(private val appContext: Context) {
             )
             return
         }
+        val configSig = currentConfigSignature()
+        if (!forceRestart && running && activeKeys != null && activeConfigSignature == configSig) {
+            attachLocalRelayBridgeIfNeeded()
+            if (!wsOpened && ws == null && reconnectFuture == null && activeBaseUrl().isNotEmpty()) {
+                openWebSocket()
+            }
+            return
+        }
         stopInternal(resetStatus = false)
+        activeConfigSignature = configSig
         val keys = AnShotCrypto.deriveKeys(prefs.passphrase)
         if (lastActiveRoomId.isNotEmpty() && lastActiveRoomId != keys.roomID) {
             // 切换房间或更换口令时彻底清理旧房间的墓碑与去重状态，严防跨房间串写删除墓碑
@@ -619,6 +652,7 @@ class SyncEngine(private val appContext: Context) {
         } else if (running) {
             reconnectAttempt = 0
             lastLanDiscoveryAtMs = 0L
+            lastSubnetScanAtMs = 0L
             if (isServerCentricMode()) {
                 usingFallback = false
                 if (serverLanFailoverActive) {
@@ -644,7 +678,8 @@ class SyncEngine(private val appContext: Context) {
                         reason = "正在搜索局域网对等节点",
                         fallbackOnMiss = hasFallbackConfigured(),
                         errorCode = SyncErrorCode.NETWORK,
-                        keepLocalReadyOnMiss = hasLocalRelayRunning()
+                        keepLocalReadyOnMiss = hasLocalRelayRunning(),
+                        forceSubnetScan = true
                     )
                 }
                 return
@@ -705,6 +740,7 @@ class SyncEngine(private val appContext: Context) {
             reconnectAttempt = 0
             if (becameWifi) {
                 lastLanDiscoveryAtMs = 0L
+                lastSubnetScanAtMs = 0L
             }
             if (primaryIsLan && hasWifi && (becameWifi || shouldRunLanAutoDiscovery())) {
                 if (!lanDiscoveryInFlight) {
@@ -719,7 +755,8 @@ class SyncEngine(private val appContext: Context) {
                         reason = "Wi-Fi 已重连",
                         fallbackOnMiss = hasFallback,
                         errorCode = SyncErrorCode.NETWORK,
-                        keepLocalReadyOnMiss = hasLocalRelayRunning()
+                        keepLocalReadyOnMiss = hasLocalRelayRunning(),
+                        forceSubnetScan = becameWifi
                     )
                 }
                 return
@@ -1142,6 +1179,7 @@ class SyncEngine(private val appContext: Context) {
 
     private fun stopInternal(resetStatus: Boolean) {
         running = false
+        activeConfigSignature = ""
         heartbeatFuture?.cancel(false)
         heartbeatFuture = null
         reconnectFuture?.cancel(false)
@@ -1478,11 +1516,13 @@ class SyncEngine(private val appContext: Context) {
         reason: String,
         fallbackOnMiss: Boolean,
         errorCode: SyncErrorCode = SyncErrorCode.NETWORK,
-        keepLocalReadyOnMiss: Boolean = false
+        keepLocalReadyOnMiss: Boolean = false,
+        forceSubnetScan: Boolean = false
     ) {
         val keys = activeKeys ?: return
         lanDiscoveryInFlight = true
         lastLanDiscoveryAtMs = System.currentTimeMillis()
+        val allowSubnet = consumeSubnetScanAllowance(force = forceSubnetScan)
         val silentWithLocalRelay = keepLocalReadyOnMiss && hasLocalRelayRunning()
         if (silentWithLocalRelay) {
             publishDecentralizedOrConnectedStatus()
@@ -1510,7 +1550,8 @@ class SyncEngine(private val appContext: Context) {
                     learnedLanHostName = prefs.learnedLanHostName,
                     excludeDeviceId = prefs.deviceId,
                     excludeLocalPort = SyncRuntime.activeLocalHostPort,
-                    maxPeers = extraPeerMaxCount
+                    maxPeers = extraPeerMaxCount,
+                    allowSubnetFallback = allowSubnet
                 )
             }.getOrDefault(emptyList()).filter { it.isNotBlank() && !isSelfTargetUrl(it) }
             lanDiscoveryInFlight = false
@@ -1553,9 +1594,9 @@ class SyncEngine(private val appContext: Context) {
                 )
                 openWebSocket()
             } else if (keepLocalReadyOnMiss && hasLocalRelayRunning()) {
-                // 去中心化本机节点继续在线等待，定期后台探测新节点
+                // 去中心化本机节点继续在线等待，指数退避静默探测（仅走 NSD/已学地址，受 5 分钟冷却限制不触发 /24 风暴）
                 publishDecentralizedOrConnectedStatus()
-                val quietDelay = maxOf(15L, minOf(30L, fallbackDelaySec))
+                val quietDelay = minOf(120L, maxOf(30L, fallbackDelaySec * 2L))
                 reconnectFuture?.cancel(false)
                 reconnectFuture = scheduler.schedule({
                     if (running && !wsOpened && LanDiscoveryHelper.isWifiTransportActive(appContext)) {
@@ -1564,7 +1605,8 @@ class SyncEngine(private val appContext: Context) {
                             reason = "静默搜索同网段节点",
                             fallbackOnMiss = false,
                             errorCode = SyncErrorCode.NONE,
-                            keepLocalReadyOnMiss = true
+                            keepLocalReadyOnMiss = true,
+                            forceSubnetScan = false
                         )
                     }
                 }, quietDelay, TimeUnit.SECONDS)
@@ -2515,6 +2557,7 @@ class SyncEngine(private val appContext: Context) {
         if (now - lastLanDiscoveryAtMs < 15_000L) return
         lanDiscoveryInFlight = true
         lastLanDiscoveryAtMs = now
+        val allowSubnet = consumeSubnetScanAllowance(force = false)
         discoveryExecutor.execute {
             val found = runCatching {
                 LanDiscoveryHelper.discoverLanPeers(
@@ -2527,7 +2570,8 @@ class SyncEngine(private val appContext: Context) {
                     learnedLanHostName = prefs.learnedLanHostName,
                     excludeDeviceId = prefs.deviceId,
                     excludeLocalPort = SyncRuntime.activeLocalHostPort,
-                    maxPeers = extraPeerMaxCount
+                    maxPeers = extraPeerMaxCount,
+                    allowSubnetFallback = allowSubnet
                 )
             }.getOrDefault(emptyList())
             lanDiscoveryInFlight = false
@@ -2550,6 +2594,7 @@ class SyncEngine(private val appContext: Context) {
         if (!force && (now - lastLanDiscoveryAtMs) < minInterval) return
         lanDiscoveryInFlight = true
         lastLanDiscoveryAtMs = now
+        val allowSubnet = consumeSubnetScanAllowance(force = force)
         val seedUrls = LinkedHashSet<String>()
         peerLanEndpointsByDeviceId.values.forEach { seedUrls.addAll(it) }
         seedUrls.addAll(prefs.learnedLanUrls)
@@ -2568,7 +2613,8 @@ class SyncEngine(private val appContext: Context) {
                     learnedLanHostName = prefs.learnedLanHostName,
                     excludeDeviceId = prefs.deviceId,
                     excludeLocalPort = SyncRuntime.activeLocalHostPort,
-                    maxPeers = extraPeerMaxCount
+                    maxPeers = extraPeerMaxCount,
+                    allowSubnetFallback = allowSubnet
                 )
             }.getOrDefault(emptyList())
             lanDiscoveryInFlight = false

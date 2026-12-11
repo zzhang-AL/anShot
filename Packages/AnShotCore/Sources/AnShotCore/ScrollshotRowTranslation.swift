@@ -14,15 +14,16 @@ enum ScrollshotRowTranslation {
         let width = previous.width
         let height = previous.height
         let top = max(1, options.ignoreTopRows)
+        let bottom = height - max(1, options.ignoreBottomRows)
         let left = max(1, options.ignoreLeftColumns)
         // 窗口右侧滚动条不以正文速度移动，不能参与行签名。
         let right = width - max(options.ignoreRightColumns, min(32, width / 20))
-        guard right - left >= 16, height - top >= 16 else { return nil }
+        guard right - left >= 16, bottom - top >= 16 else { return nil }
         let columns = Array(stride(from: left, to: right, by: max(1, (right - left) / 96)))
         func signatures(_ image: ScrollshotImage) -> [UInt64: [Int]] {
             image.withPixels { pixels in
                 var result: [UInt64: [Int]] = [:]
-                for y in top..<(height - 1) {
+                for y in top..<bottom {
                     var hash: UInt64 = 14695981039346656037
                     var minimum = 255
                     var maximum = 0
@@ -46,8 +47,9 @@ enum ScrollshotRowTranslation {
         }
         let previousRows = signatures(previous)
         let nextRows = signatures(next)
-        let maxDelta = Int((Double(height - top) * (1 - options.minOverlapRatio)).rounded())
-        let minDelta = max(0, Int((Double(height - top) * (1 - options.maxOverlapRatio)).rounded()))
+        let searchableHeight = bottom - top
+        let maxDelta = Int((Double(searchableHeight) * (1 - options.minOverlapRatio)).rounded())
+        let minDelta = max(0, Int((Double(searchableHeight) * (1 - options.maxOverlapRatio)).rounded()))
         var votes: [Int: Set<Int>] = [:]
         for (signature, fromRows) in previousRows where fromRows.count <= 8 {
             guard let toRows = nextRows[signature], toRows.count <= 8 else { continue }

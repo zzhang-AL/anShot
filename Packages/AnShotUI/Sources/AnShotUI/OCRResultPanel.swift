@@ -1401,7 +1401,7 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         let card = ThemedSurfaceView(kind: .card, cornerRadius: 10)
         card.translatesAutoresizingMaskIntoConstraints = false
 
-        let symName = item.symbology.lowercased().contains("qr") ? "qrcode" : "barcode"
+        let symName = Self.isQRCodeSymbology(item.symbology) ? "qrcode" : "barcode"
         let iconTile = OCRTintedIconTileView(
             symbolName: symName,
             tintColor: Self.ocrBadgeColor,
@@ -1468,9 +1468,14 @@ final class OCRResultPanel: NSObject, NSWindowDelegate, NSTextViewDelegate {
         return card
     }
 
-    private static func symbologyDisplayName(_ symbology: String) -> String {
+    private static func isQRCodeSymbology(_ symbology: String) -> Bool {
         let lower = symbology.lowercased()
-        if lower.contains("qr") { return "二维码" }
+        return lower.contains("qr") || symbology.contains("二维码")
+    }
+
+    private static func symbologyDisplayName(_ symbology: String) -> String {
+        if isQRCodeSymbology(symbology) { return "二维码" }
+        let lower = symbology.lowercased()
         if lower.contains("aztec") { return "Aztec" }
         if lower.contains("pdf417") { return "PDF417" }
         if lower.contains("datamatrix") { return "DataMatrix" }
