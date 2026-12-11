@@ -1580,7 +1580,7 @@ private final class IslandShadowCapsuleHost: NSView {
 
     private func updateShadowAppearance() {
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         layer.shadowColor = NSColor.black.cgColor
         // 浅色下轻盈克制，深色下沉稳立体；半径 10pt 配合 28pt 外安全区，抵达窗口边沿前衰减至完全透明
         layer.shadowOpacity = isDark ? 0.34 : 0.16
@@ -1651,7 +1651,7 @@ private final class IslandTargetPickerButton: NSButton, IslandHoverReportingCont
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let palette = AnShotTheme.GlassPalette.resolve(for: effectiveAppearance)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
 
         let bg = isHovered
             ? palette.hoverFill
@@ -1741,7 +1741,7 @@ private final class IslandInsetChipView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         let p = AnShotTheme.GlassPalette.resolve(for: effectiveAppearance)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         layer?.backgroundColor = p.controlFill.withAlphaComponent(isDark ? 0.28 : 0.16).cgColor
         layer?.borderColor = p.separator.withAlphaComponent(0.55).cgColor
         layer?.borderWidth = 0.5
@@ -1916,7 +1916,7 @@ private final class IslandToggleTile: NSButton, IslandHoverReportingControl {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let palette = AnShotTheme.GlassPalette.resolve(for: effectiveAppearance)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
 
         // 满格顺滑填充（由外层液态玻璃胶囊统一做 Apple G2 圆角裁切，零补丁方框感）
         if isHovered && isEnabled {
@@ -2060,7 +2060,7 @@ private final class IslandActionRowButton: NSButton {
         if let badgeText {
             let badgeRect = CGRect(x: iconCenterX - 13, y: bounds.midY - 8.5, width: 26, height: 17)
             AnShotTheme.fillRoundedRect(badgeRect, radius: 4.5, color: ink, in: ctx)
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             let badgeAttr = NSAttributedString(string: badgeText, attributes: [
                 .font: NSFont.systemFont(ofSize: 9, weight: .heavy),
                 .foregroundColor: isDark ? NSColor(white: 0.1, alpha: 1) : NSColor.white
@@ -2093,7 +2093,7 @@ private final class IslandActionRowButton: NSButton {
             hintAttr.draw(at: CGPoint(x: bounds.maxX - hs.width - 18, y: bounds.midY - hs.height * 0.5))
         } else if trailingInfoTooltip != nil {
             // 高对比手绘圆底 + 锐利 `?` 字母（浅/深毛玻璃下均 100% 清晰可见，绝不淡化隐形）
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             let circleD: CGFloat = 19
             let circleRect = CGRect(
                 x: bounds.maxX - circleD - 15,
@@ -2565,7 +2565,7 @@ private final class IslandGlassScopeListView: NSView {
         override func draw(_ dirtyRect: NSRect) {
             guard let ctx = NSGraphicsContext.current?.cgContext else { return }
             let palette = AnShotTheme.GlassPalette.resolve(for: effectiveAppearance)
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
             if isHovered {
                 AnShotTheme.fillRoundedRect(bounds, radius: 9, color: palette.hoverFill, in: ctx)
             } else if isSelectedOption {
@@ -2773,7 +2773,7 @@ private final class IslandGlassTargetListView: NSView {
         override func draw(_ dirtyRect: NSRect) {
             guard let ctx = NSGraphicsContext.current?.cgContext else { return }
             let palette = AnShotTheme.GlassPalette.resolve(for: effectiveAppearance)
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let isDark = isDarkAppearance
 
             if isHovered {
                 AnShotTheme.fillRoundedRect(bounds, radius: 9, color: palette.hoverFill, in: ctx)

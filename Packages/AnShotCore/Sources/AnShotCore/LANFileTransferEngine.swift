@@ -1,6 +1,6 @@
 //
 //  LANFileTransferEngine.swift
-//  AnShotUI
+//  AnShotCore
 //
 //  局域网零内存流式文件传输支撑组件（纯 Apple 原生框架，零第三方依赖）：
 //  - RFC 7233 HTTP Range 解析与校验；

@@ -1372,7 +1372,7 @@ private final class StudioSlimProgressBar: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let bg = isDark ? NSColor(white: 1, alpha: 0.12) : NSColor(white: 0, alpha: 0.10)
         AnShotTheme.fillRoundedRect(bounds, radius: bounds.height * 0.5, color: bg, in: ctx)
 

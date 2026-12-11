@@ -892,16 +892,6 @@ final class OCRCompactPopUpContainer: NSView {
 
 // MARK: - 统一极性反色弹性分段胶囊
 
-private final class OCRSegmentedLabelOverlay: NSView {
-    var drawLabels: ((CGContext) -> Void)?
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        drawLabels?(ctx)
-    }
-}
-
 /// 顶栏「原文 / 译文」弹性滑行分段胶囊，复用全站统一 `AnShotMotion.animateSlidingPill`。
 final class OCRSegmentedControl: NSView {
 
@@ -915,7 +905,7 @@ final class OCRSegmentedControl: NSView {
 
     private let segments: [Segment]
     private let indicator = CALayer()
-    private let labelOverlay = OCRSegmentedLabelOverlay()
+    private let labelOverlay = AnShotForegroundOverlayView(isFlipped: true)
     private var segmentEnabled: [Bool]
     private var hoveredIndex: Int?
     private var hasLaidOutIndicator = false
@@ -948,7 +938,7 @@ final class OCRSegmentedControl: NSView {
         refreshIndicatorAppearance()
 
         labelOverlay.autoresizingMask = [.width, .height]
-        labelOverlay.drawLabels = { [weak self] ctx in self?.drawLabels(in: ctx) }
+        labelOverlay.drawHandler = { [weak self] ctx, _ in self?.drawLabels(in: ctx) }
         addSubview(labelOverlay)
 
         setAccessibilityElement(true)

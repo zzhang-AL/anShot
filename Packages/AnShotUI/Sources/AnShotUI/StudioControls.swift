@@ -38,7 +38,7 @@ final class StudioSegmentedControl: NSView {
         }
     }
     private let thumbLayer = CALayer()
-    private let labelsOverlay = SegmentLabelsOverlayView()
+    private let labelsOverlay = AnShotForegroundOverlayView(isFlipped: false)
     private let useGlassStyle: Bool
     private let fontSize: CGFloat
 
@@ -177,7 +177,7 @@ final class StudioSegmentedControl: NSView {
     }
 
     private func updateColors() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if useGlassStyle {
                 let palette = AnShotTheme.GlassPalette.resolve(for: effectiveAppearance)
@@ -232,7 +232,7 @@ final class StudioSegmentedControl: NSView {
 
     private func drawSegmentLabels(in ctx: CGContext, bounds: NSRect) {
         guard !items.isEmpty else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let inset: CGFloat = 2.5
         let segW = (bounds.width - inset * 2) / CGFloat(items.count)
 
@@ -287,16 +287,6 @@ final class StudioSegmentedControl: NSView {
                     y: rect.midY - textSize.height * 0.5
                 ))
             }
-        }
-    }
-
-    private final class SegmentLabelsOverlayView: NSView {
-        var drawHandler: ((CGContext, NSRect) -> Void)?
-        override var isOpaque: Bool { false }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        override func draw(_ dirtyRect: NSRect) {
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-            drawHandler?(ctx, bounds)
         }
     }
 }
@@ -378,7 +368,7 @@ final class StudioToggleSwitch: NSControl {
     }
 
     private func updateAppearance(animated: Bool) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let knobDiameter: CGFloat = 14
         let pad: CGFloat = 2
         let knobX: CGFloat = isOn ? (Self.switchSize.width - knobDiameter - pad) : pad
@@ -504,7 +494,7 @@ final class StudioToggleRow: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard isHovered && isEnabled, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let bg = isDark ? NSColor(white: 1, alpha: 0.055) : NSColor(white: 0, alpha: 0.04)
         AnShotTheme.fillRoundedRect(bounds, radius: 7, color: bg, in: ctx)
     }
@@ -610,7 +600,7 @@ final class StudioSlider: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let pad: CGFloat = 7
         let trackH: CGFloat = 4
         let trackY = bounds.midY - trackH * 0.5
@@ -824,7 +814,7 @@ final class StudioPillButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = isDarkAppearance
         let alpha: CGFloat = isEnabled ? (isHighlighted ? 0.78 : 1.0) : 0.40
 
         let bg: NSColor
