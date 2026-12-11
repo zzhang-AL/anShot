@@ -206,7 +206,7 @@ swift test --package-path Packages/AnShotUI --no-parallel
 anShot/
 ├── App/                      # macOS entry point, entitlements & app icon
 ├── Packages/
-│   ├── AnShotCore/           # Core geometry, annotation/ink engine, stitcher & history models
+│   ├── AnShotCore/           # Core geometry, annotation/ink engine, stitcher, clipboard domain & LAN transfer engine
 │   ├── AnShotCapture/        # ScreenCaptureKit, Recording Studio renderer, Vision OCR & audio DSP
 │   ├── AnShotUI/             # Native AppKit UI: overlay, in-place OCR, scroll bar, studio & shelf
 │   └── AnShotAutomation/     # MCP stdio server, CLI & secure IPC proxy

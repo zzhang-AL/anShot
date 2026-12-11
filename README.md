@@ -206,7 +206,7 @@ swift test --package-path Packages/AnShotUI --no-parallel
 anShot/
 ├── App/                      # macOS 主应用入口、权限配置与图标
 ├── Packages/
-│   ├── AnShotCore/           # 纯核心层：几何、标注渲染、长图拼接与历史模型
+│   ├── AnShotCore/           # 纯核心层：几何、标注渲染、长图拼接、剪贴板领域与局域网传输引擎
 │   ├── AnShotCapture/        # 采集与媒体层：ScreenCaptureKit、演播室渲染、Vision OCR
 │   ├── AnShotUI/             # 原生交互层：覆盖层、原位翻译、长图浮条、录屏与暂存坞
 │   └── AnShotAutomation/     # 自动化层：MCP stdio 服务端、CLI 与跨进程安全代理
