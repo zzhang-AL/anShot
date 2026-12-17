@@ -278,8 +278,14 @@ public final class ClipboardHistoryStore {
     /// 不算「新复制」，避免一开机就把旧剪贴板吸进历史。
     public func startMonitoring() {
         guard pollTimer == nil else { return }
+        installPollTimer(alignChangeCount: true)
+    }
+
+    private func installPollTimer(alignChangeCount: Bool) {
         isMonitoring = true
-        lastChangeCount = pasteboard.changeCount
+        if alignChangeCount {
+            lastChangeCount = pasteboard.changeCount
+        }
 
         // Timer 挂 `.common`：截图 / 拖拽期间主线程可能处在事件追踪循环，
         // 默认模式的定时器会停摆，剪贴板历史就会出现整段空窗。
@@ -324,8 +330,8 @@ public final class ClipboardHistoryStore {
         lastChangeCount = pasteboard.changeCount
     }
 
-    /// 动态调整剪贴板轮询节拍（多端实时同步开启时提速至 0.25s 压低复制同步延迟，关闭时恢复 0.8s）。
-    /// 未发生变化时仍只做 `pasteboard.changeCount` 单次整数比较，0 分配 0 I/O。
+    /// 动态调整剪贴板轮询节拍（多端实时同步开启时提速至 0.35s 压低复制同步延迟，关闭时恢复 0.8s）。
+    /// 切换频率期间保留既有 `lastChangeCount` 并立即检查一次变化，避免切频瞬间漏采剪贴板更新。
     public func setPollInterval(_ newInterval: TimeInterval) {
         let clamped = max(0.15, newInterval)
         guard abs(clamped - pollInterval) > 0.01 else { return }
@@ -333,7 +339,8 @@ public final class ClipboardHistoryStore {
         if isMonitoring {
             pollTimer?.invalidate()
             pollTimer = nil
-            startMonitoring()
+            installPollTimer(alignChangeCount: false)
+            _ = pollNow()
         }
     }
 
@@ -368,8 +375,9 @@ public final class ClipboardHistoryStore {
 
         // 1) 文件 URL 优先：从访达复制文件时剪贴板往往同时带图标位图，
         //    但用户意图是「这个文件」，记录路径才能保留原文件引用。
-        //    先检查 types 中是否含 .fileURL，避免每次纯文本/图片复制都触发 NSPasteboard.readObjects IPC。
-        let hasFileURLType = pasteboard.types?.contains(.fileURL) ?? false
+        //    先读取一次 types 供文件与图片分支复用，避免纯文本复制触发多余跨进程 IPC。
+        let availableTypes = pasteboard.types ?? []
+        let hasFileURLType = availableTypes.contains(.fileURL)
         let urls = hasFileURLType ? fileURLs(from: pasteboard) : []
         if !urls.isEmpty {
             let paths = urls.map { $0.standardizedFileURL.path }
@@ -390,7 +398,7 @@ public final class ClipboardHistoryStore {
         }
 
         // 2) 图片：先算内容指纹，若已存在相同字节的图片则直接复用旧文件（0 多余写盘），再入库去重。
-        if let payload = imagePayload(from: pasteboard) {
+        if let payload = imagePayload(from: pasteboard, availableTypes: availableTypes) {
             if policy.maximumImageBytes > 0, Int64(payload.data.count) > policy.maximumImageBytes {
                 let limitText = ShelfStorageStats.formattedByteCount(policy.maximumImageBytes)
                 lastError = "剪贴板图片超过单图大小上限（\(limitText)），已跳过缓存"

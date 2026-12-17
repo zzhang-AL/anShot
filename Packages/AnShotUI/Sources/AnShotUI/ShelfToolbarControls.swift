@@ -1729,6 +1729,19 @@ final class ShelfEmptyStateView: NSView {
         didSet { needsDisplay = true }
     }
 
+    private(set) var hasActiveFilter: Bool = false
+    private(set) var totalStoredCount: Int = 0
+
+    /// 区分「暂存坞本身无记录」与「存在记录但被当前搜索/分类筛选隐藏」，避免误导用户以为数据丢失。
+    func update(hasActiveFilter: Bool, totalStoredCount: Int) {
+        guard self.hasActiveFilter != hasActiveFilter || self.totalStoredCount != totalStoredCount else {
+            return
+        }
+        self.hasActiveFilter = hasActiveFilter
+        self.totalStoredCount = totalStoredCount
+        needsDisplay = true
+    }
+
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1747,9 +1760,11 @@ final class ShelfEmptyStateView: NSView {
         ringPath.lineWidth = 0.8
         ringPath.stroke()
 
+        let isFilteredEmpty = hasActiveFilter && totalStoredCount > 0
+        let symbolName = isFilteredEmpty ? "line.3.horizontal.decrease.circle" : "tray.and.arrow.down"
         let symConfig = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
             .applying(NSImage.SymbolConfiguration(paletteColors: [palette.secondaryInk]))
-        if let img = NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: nil)?
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(symConfig)
         {
             let s = img.size
@@ -1763,7 +1778,7 @@ final class ShelfEmptyStateView: NSView {
             )
         }
 
-        let title = "暂存坞暂无内容"
+        let title = isFilteredEmpty ? "未找到匹配内容" : "暂存坞暂无内容"
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
             .foregroundColor: palette.primaryInk.withAlphaComponent(0.85),
@@ -1774,7 +1789,9 @@ final class ShelfEmptyStateView: NSView {
             withAttributes: titleAttrs
         )
 
-        let subtitle = "复制文字、色值、链接或截图后会自动收纳于此，拖出即可使用"
+        let subtitle = isFilteredEmpty
+            ? "当前共有 \(totalStoredCount) 条记录，按 Esc 清空搜索或切回「全部」即可查看"
+            : "复制文字、色值、链接或截图后会自动收纳于此，拖出即可使用"
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         paragraph.lineBreakMode = .byWordWrapping

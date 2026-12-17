@@ -22,6 +22,7 @@ import AnShotCore
 import AppKit
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 
 @testable import AnShotUI
 
@@ -2479,6 +2480,127 @@ struct TopDockShelfAndClipboardTests {
 
         controller.toggleShelf()
         #expect(panel.becomesKeyOnlyIfNeeded, "收起面板后应立即恢复 becomesKeyOnlyIfNeeded 保护底层焦点")
+    }
+
+    @Test("回归：收起与休眠销毁重建后彻底清理搜索词，防止幽灵搜索词隐藏新复制内容，且过滤空态精准提示")
+    func hideAndIdlePurgeClearsGhostSearchQueryAndSyncsEmptyState() async throws {
+        _ = NSApplication.shared
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let (controller, store, prefs) = makeController(
+            root: root,
+            defaults: defaults,
+            isEnabled: true,
+            thumbnailPurgeDelay: 0.04
+        )
+        prefs.placement = .rightEdge
+        controller.shelfAnimationDuration = 0
+        controller.suppressesToast = true
+        controller.syncWithPreferences()
+        defer { controller.discard() }
+
+        store.addText("早期旧条目-Alpha")
+        store.addText("早期旧条目-Beta")
+
+        // 1. 展开后搜索一个无匹配关键词，确认空态区分「过滤无命中」而非「暂无内容」
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+        controller.updateSearchQuery("不存在的关键词")
+        #expect(controller.filteredItemsForDisplay().isEmpty)
+        let firstRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+        let firstEmptyView = try #require(findFirstEmptyStateView(in: firstRoot))
+        #expect(!firstEmptyView.isHidden)
+        #expect(firstEmptyView.hasActiveFilter, "存在搜索词时应标记为过滤空态")
+        #expect(firstEmptyView.totalStoredCount == 2)
+
+        // 2. 不按 Esc 直接关闭面板，并等待超过休眠阈值销毁 panelWindow 与 rootView
+        controller.toggleShelf()
+        #expect(!controller.isShelfVisible)
+        #expect(controller.searchQuery.isEmpty, "收起面板时必须清空临时搜索词")
+
+        for _ in 0..<20 {
+            if controller.panelWindowForTesting == nil { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(controller.panelWindowForTesting == nil, "空闲休眠后面板窗口应已释放")
+
+        // 3. 休眠期间用户新复制内容，再重新呼出暂存坞：不得被幽灵搜索词隐藏
+        let latest = try #require(store.addText("刚刚新复制的重要内容"))
+        controller.toggleShelf()
+        #expect(controller.isShelfVisible)
+        let rebuiltRoot = try #require(controller.panelWindowForTesting?.contentView as? ShelfRootView)
+        let rebuiltSearchField = try #require(findFirstSearchField(in: rebuiltRoot))
+        #expect(rebuiltSearchField.stringValue.isEmpty)
+        #expect(controller.filteredItemsForDisplay().first?.id == latest.id, "重新展开后应立即可见最近复制条目")
+
+        // 4. 双保险防脱节：即使代码路径带着非空 searchQuery 重建视图，搜索框文本也必须与控制器严格同步
+        controller.updateSearchQuery("Alpha")
+        #expect(rebuiltSearchField.stringValue == "Alpha", "reloadContent 应同步回填 searchField 杜绝空框隐形过滤")
+    }
+
+    @Test("回归：剪贴板采集防御空 PNG 截胡、支持 JPEG 图片兜底，且切换轮询频率保留 changeCount 不漏采")
+    func clipboardCaptureResistsEmptyPNGSupportsJPEGAndPreservesChangeCountOnIntervalChange() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_710_000_000))
+        let (store, board) = makeStore(root: root, defaults: defaults, clock: clock)
+        defer { store.stopMonitoring() }
+
+        // 1. 空 PNG 占位 + 有效纯文本：不得被 0 字节 PNG 截胡导致文本漏采
+        let emptyPNGAndText = NSPasteboardItem()
+        emptyPNGAndText.setData(Data(), forType: .png)
+        emptyPNGAndText.setString("空PNG占位后的真实文本", forType: .string)
+        board.clearContents()
+        #expect(board.writeObjects([emptyPNGAndText]))
+
+        let capturedText = try #require(store.pollNow())
+        #expect(capturedText.kind == .text)
+        #expect(capturedText.textContent == "空PNG占位后的真实文本")
+
+        // 2. 仅写入 public.jpeg（无 .png / .tiff）：应自动通过 ImageIO 转存为图片条目
+        let pngData = try makeNoisePNG(width: 48, height: 32)
+        let bitmapRep = try #require(NSBitmapImageRep(data: pngData))
+        let jpegData = try #require(bitmapRep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]))
+        let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+        let jpegItem = NSPasteboardItem()
+        jpegItem.setData(jpegData, forType: jpegType)
+        board.clearContents()
+        #expect(board.writeObjects([jpegItem]))
+
+        clock.advance(5)
+        let capturedJPEG = try #require(store.pollNow())
+        #expect(capturedJPEG.kind == .image)
+        #expect(capturedJPEG.imagePixelWidth == 48)
+        #expect(capturedJPEG.imagePixelHeight == 32)
+        let savedPath = try #require(capturedJPEG.imagePath)
+        #expect(FileManager.default.fileExists(atPath: savedPath))
+
+        // 3. 监听中切换轮询频率：未及被旧 Timer 采集的变化不得因切频重置 lastChangeCount 而丢失
+        store.startMonitoring()
+        clock.advance(5)
+        board.clearContents()
+        #expect(board.setString("切频窗口内的关键复制", forType: .string))
+        store.setPollInterval(0.35)
+        #expect(
+            store.items.first?.textContent == "切频窗口内的关键复制",
+            "setPollInterval 必须保留既有 changeCount 并即时补采"
+        )
+    }
+
+    private func findFirstEmptyStateView(in root: NSView) -> ShelfEmptyStateView? {
+        if let view = root as? ShelfEmptyStateView { return view }
+        for child in root.subviews {
+            if let found = findFirstEmptyStateView(in: child) {
+                return found
+            }
+        }
+        return nil
     }
 
     private func findFirstSearchField(in root: NSView) -> NSSearchField? {

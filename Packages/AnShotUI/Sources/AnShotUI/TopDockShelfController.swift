@@ -480,6 +480,11 @@ public final class TopDockShelfController {
         guard isShelfVisible else { return }
         dismissQuickPreview(restorePanelKey: false)
         closeCollectionEditorPopover()
+        // 收起时清理临时搜索词，避免窗口休眠销毁重建后残留幽灵过滤条件导致「搜索框为空却看不到新复制内容」。
+        if !searchQuery.isEmpty {
+            searchQuery = ""
+            rootView?.clearSearchField()
+        }
         rootView?.clearCardHoverStates()
         rootView?.setKeyboardSelection(index: nil, scrollToVisible: false)
         isShelfVisible = false

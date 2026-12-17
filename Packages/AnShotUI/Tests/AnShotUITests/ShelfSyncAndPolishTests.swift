@@ -2,6 +2,7 @@ import AnShotCore
 import AppKit
 import CryptoKit
 import Foundation
+import Network
 import Testing
 
 @testable import AnShotUI
@@ -1741,5 +1742,144 @@ struct ShelfSyncAndPolishTests {
 
         let missingIDs = rec["missingIds"] as? [String] ?? []
         #expect(missingIDs == ["client-only-live"], "客户端孤立 delete 墓碑不得进入 missingIds")
+    }
+
+    @Test("回归：SyncWebSocketClient 心跳看门狗在服务端无 pong 回包时精准超时断开，正常回 pong 保持稳定")
+    func webSocketClientHeartbeatWatchdogDisconnectsStaleConnectionAndPreservesHealthyOne() async throws {
+        // 1. 构造静默黑洞 WebSocket 服务端：完成握手后忽略客户端所有 ping 不回复 pong
+        let wsOptions = NWProtocolWebSocket.Options()
+        wsOptions.autoReplyPing = false
+        let params = NWParameters.tcp
+        params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        let listener = try NWListener(using: params, on: .any)
+        let queue = DispatchQueue(label: "com.anshot.test.silent-ws")
+        final class ConnectionHolder: @unchecked Sendable {
+            let lock = NSLock()
+            var connections: [NWConnection] = []
+            func append(_ c: NWConnection) {
+                lock.lock()
+                connections.append(c)
+                lock.unlock()
+            }
+            func cancelAll() {
+                lock.lock()
+                let snapshot = connections
+                connections.removeAll()
+                lock.unlock()
+                snapshot.forEach { $0.cancel() }
+            }
+        }
+        let holder = ConnectionHolder()
+        listener.newConnectionHandler = { conn in
+            holder.append(conn)
+            conn.start(queue: queue)
+            // 仅静默吞掉客户端帧而不回复任何 pong，模拟半开/卡死连接
+            @Sendable func drain(_ c: NWConnection) {
+                c.receiveMessage { _, _, _, error in
+                    if error == nil {
+                        drain(c)
+                    }
+                }
+            }
+            drain(conn)
+        }
+        let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            final class ResumeOnce: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func run(_ block: () -> Void) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    block()
+                }
+            }
+            let once = ResumeOnce()
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let p = listener.port?.rawValue {
+                        once.run { cont.resume(returning: p) }
+                    }
+                case .failed(let err):
+                    once.run { cont.resume(throwing: err) }
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer {
+            holder.cancelAll()
+            listener.cancel()
+        }
+
+        let staleClient = SyncWebSocketClient()
+        var disconnectErrors: [NSError] = []
+        staleClient.onDisconnected = { error in
+            disconnectErrors.append(error as NSError)
+        }
+        let silentURL = try #require(URL(string: "ws://127.0.0.1:\(boundPort)/ws"))
+        staleClient.connect(
+            request: URLRequest(url: silentURL),
+            heartbeatIntervalSeconds: 0.08,
+            heartbeatTimeoutSeconds: 0.12
+        )
+
+        for _ in 0..<40 {
+            if !disconnectErrors.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(disconnectErrors.count == 1, "心跳超时应幂等触发恰好 1 次断连回调")
+        #expect(disconnectErrors.first?.code == NSURLErrorTimedOut, "无 pong 回包应以超时错误码上报重连")
+        #expect(!staleClient.hasActiveSession && !staleClient.hasActiveTask, "超时后旧会话与任务应立即销毁")
+
+        // 2. 对接真实 ShelfLANRelayServer（正常响应 pong）：跨越多个心跳周期不得误断
+        let workDir = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let relay = ShelfLANRelayServer(
+            blobDirectory: workDir.appendingPathComponent("ws-pong-blobs"),
+            bonjourServiceName: nil
+        )
+        let relayPort = try await relay.start(preferredPort: 0)
+        defer { relay.stop() }
+
+        let keys = ShelfSyncCrypto.deriveKeys(passphrase: ShelfSyncCrypto.generateStrongPassphrase())
+        let baseURL = try #require(URL(string: "http://127.0.0.1:\(relayPort)"))
+        let wsURL = try #require(
+            SyncWebSocketClient.buildWebSocketURL(
+                baseURL: baseURL,
+                keys: keys,
+                sinceSeq: 0,
+                deviceID: "test-pong-client",
+                deviceName: "PongTester"
+            )
+        )
+        let req = SyncWebSocketClient.buildWebSocketRequest(wsURL: wsURL, keys: keys)
+
+        let healthyClient = SyncWebSocketClient()
+        defer { healthyClient.disconnect() }
+        var pongCount = 0
+        var healthyDisconnects = 0
+        healthyClient.onMessage = { data in
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (obj["type"] as? String) == "pong"
+            {
+                pongCount += 1
+            }
+        }
+        healthyClient.onDisconnected = { _ in
+            healthyDisconnects += 1
+        }
+        healthyClient.connect(
+            request: req,
+            heartbeatIntervalSeconds: 0.08,
+            heartbeatTimeoutSeconds: 0.25
+        )
+        try await Task.sleep(for: .milliseconds(360))
+        #expect(pongCount >= 2, "正常服务端应在多个心跳周期内持续返回 pong（实得 \(pongCount) 次）")
+        #expect(healthyDisconnects == 0, "正常回包连接绝不得被看门狗误杀")
+        #expect(healthyClient.isTaskRunning)
     }
 }

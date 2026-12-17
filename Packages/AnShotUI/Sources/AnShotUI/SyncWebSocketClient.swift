@@ -17,6 +17,8 @@ internal final class SyncWebSocketClient {
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
+    private var pongWatchdogTask: Task<Void, Never>?
+    private var activeHeartbeatTimeoutSeconds: TimeInterval = 10
 
     var hasActiveSession: Bool { session != nil }
     var hasActiveTask: Bool { wsTask != nil }
@@ -77,12 +79,19 @@ internal final class SyncWebSocketClient {
     }
 
     /// 拆除旧会话并建立全新的 WebSocket 长连接、心跳与接收循环。
+    ///
+    /// 心跳除定期发送应用层 `ping` 外，还会监听发送失败并挂载 `pong` 超时看门狗，
+    /// 彻底避免休眠、切网或 NAT 回收导致的 TCP 半开僵尸连接长期不重连。
     func connect(
         request: URLRequest,
         maximumMessageSize: Int = 2 * 1024 * 1024,
-        heartbeatIntervalSeconds: Int = 25
+        heartbeatIntervalSeconds: TimeInterval = 25,
+        heartbeatTimeoutSeconds: TimeInterval = 10
     ) {
         disconnect(closeCode: .goingAway, reclaimMemory: false)
+
+        let resolvedInterval = max(0.05, heartbeatIntervalSeconds)
+        activeHeartbeatTimeoutSeconds = max(0.05, heartbeatTimeoutSeconds)
 
         let wsSession = URLSession(configuration: ShelfSyncService.makeWebSocketSessionConfiguration())
         session = wsSession
@@ -95,7 +104,7 @@ internal final class SyncWebSocketClient {
 
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(heartbeatIntervalSeconds))
+                try? await Task.sleep(for: .seconds(resolvedInterval))
                 guard !Task.isCancelled, let self, self.wsTask === task else { return }
                 self.sendPingNow()
             }
@@ -106,6 +115,7 @@ internal final class SyncWebSocketClient {
                 do {
                     let message = try await task.receive()
                     guard let self, self.wsTask === task else { return }
+                    self.clearPongWatchdog()
                     switch message {
                     case .string(let text):
                         if let data = text.data(using: .utf8) {
@@ -118,7 +128,7 @@ internal final class SyncWebSocketClient {
                     }
                 } catch {
                     guard !Task.isCancelled, let self, self.wsTask === task else { return }
-                    self.onDisconnected?(error)
+                    self.reportTransportFailure(error, for: task)
                     return
                 }
             }
@@ -148,15 +158,54 @@ internal final class SyncWebSocketClient {
         return true
     }
 
-    /// 立即发送一帧标准协议心跳 ping（带毫秒时间戳用于计算 RTT）。
+    /// 立即发送一帧标准协议心跳 ping（带毫秒时间戳用于计算 RTT），并挂载发送错误与回包超时看门狗。
     @discardableResult
     func sendPingNow() -> Bool {
+        guard let task = wsTask, task.state == .running else { return false }
         let ping = WSControlMessageDTO(
             type: "ping",
             ts: Int64(Date().timeIntervalSince1970 * 1000),
             since: nil
         )
-        return sendEncodable(ping)
+        let sent = sendEncodable(ping) { [weak self, weak task] error in
+            guard let error, let task else { return }
+            Task { @MainActor [weak self] in
+                self?.reportTransportFailure(error, for: task)
+            }
+        }
+        if sent {
+            armPongWatchdog(for: task)
+        }
+        return sent
+    }
+
+    private func armPongWatchdog(for task: URLSessionWebSocketTask) {
+        guard pongWatchdogTask == nil else { return }
+        let timeout = activeHeartbeatTimeoutSeconds
+        pongWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled, let self, self.wsTask === task else { return }
+            self.pongWatchdogTask = nil
+            let timeoutError = NSError(
+                domain: "SyncWebSocketClient",
+                code: NSURLErrorTimedOut,
+                userInfo: [NSLocalizedDescriptionKey: "WebSocket 心跳超时"]
+            )
+            self.reportTransportFailure(timeoutError, for: task)
+        }
+    }
+
+    private func clearPongWatchdog() {
+        pongWatchdogTask?.cancel()
+        pongWatchdogTask = nil
+    }
+
+    /// 幂等上报传输层失败：先断开失效会话再通知外部重连，避免收发/心跳看门狗并发重复回调。
+    private func reportTransportFailure(_ error: Error, for task: URLSessionWebSocketTask) {
+        guard wsTask === task else { return }
+        let callback = onDisconnected
+        disconnect(closeCode: .abnormalClosure, reclaimMemory: true)
+        callback?(error)
     }
 
     /// 彻底取消心跳/接收任务、关闭 WebSocket 并 `invalidateAndCancel()` 专属 `URLSession`。
@@ -166,6 +215,7 @@ internal final class SyncWebSocketClient {
     ) {
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        clearPongWatchdog()
         receiveTask?.cancel()
         receiveTask = nil
 

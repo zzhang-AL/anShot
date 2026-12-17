@@ -1514,6 +1514,12 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
             controller.preferences.antiAccidentalModifier.rawValue,
         ].joined(separator: "#")
 
+        // 确保搜索框显示与控制器 searchQuery 严格同源，防止视图重建或状态切换后出现「空框隐形过滤」。
+        let isEditingSearchField = (window?.firstResponder as? NSText).map { $0 === searchField.currentEditor() } ?? false
+        if !isEditingSearchField, searchField.stringValue != controller.searchQuery {
+            searchField.stringValue = controller.searchQuery
+        }
+
         if !animateFilterChange, snapshotKey == lastRenderedSnapshotKey {
             if !preserveScroll {
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
@@ -1529,9 +1535,21 @@ final class ShelfRootView: NSView, NSSearchFieldDelegate {
         cardsContainer.setItems(items, theme: theme, controller: controller) { [weak self] index in
             self?.rotationDegrees(for: index) ?? 0
         }
+        let trimmedQuery = controller.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasActiveFilter = !trimmedQuery.isEmpty
+            || controller.selectedKind != nil
+            || controller.selectedScope != .all
         emptyStateView.isHidden = !items.isEmpty
-        if let activeKind = controller.selectedKind {
+        emptyStateView.update(
+            hasActiveFilter: hasActiveFilter,
+            totalStoredCount: totalCount
+        )
+        if !trimmedQuery.isEmpty {
+            titleLabel.stringValue = "暂存坞 · 搜索 \(items.count)"
+        } else if let activeKind = controller.selectedKind {
             titleLabel.stringValue = "暂存坞 · \(activeKind.displayName) \(items.count)"
+        } else if controller.selectedScope != .all {
+            titleLabel.stringValue = "暂存坞 · \(items.count)/\(totalCount)"
         } else {
             titleLabel.stringValue = totalCount > 0 ? "暂存坞 · \(totalCount)" : "暂存坞"
         }

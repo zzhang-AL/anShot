@@ -1334,18 +1334,73 @@ extension ClipboardHistoryStore {
         let pixelHeight: Int
     }
 
-    /// 读取剪贴板图片（PNG 优先，零解码直接透传原始字节，尺寸由后续 ImageIO 元数据头读取；仅 TIFF 转码为 PNG）。
-    func imagePayload(from pasteboard: NSPasteboard) -> ImagePayload? {
-        if let png = pasteboard.data(forType: .png) {
+    private static let fallbackImagePasteboardTypes: [NSPasteboard.PasteboardType] = [
+        NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+        NSPasteboard.PasteboardType(UTType.heic.identifier),
+        NSPasteboard.PasteboardType(UTType.webP.identifier),
+        NSPasteboard.PasteboardType(UTType.gif.identifier),
+    ]
+
+    /// 读取剪贴板图片：
+    /// 1. 优先非空 PNG（零解码透传原始字节，尺寸由后续 ImageIO 元数据头读取）；
+    /// 2. 其次兼容 TIFF 与 JPEG/HEIC/WebP/GIF（仅在 types 声明对应 UTI 时读取，保证纯文本复制零额外 IPC）。
+    func imagePayload(
+        from pasteboard: NSPasteboard,
+        availableTypes: [NSPasteboard.PasteboardType]? = nil
+    ) -> ImagePayload? {
+        let types = availableTypes ?? (pasteboard.types ?? [])
+        if types.contains(.png),
+           let png = pasteboard.data(forType: .png),
+           !png.isEmpty
+        {
             return ImagePayload(data: png, pixelWidth: 0, pixelHeight: 0)
         }
-        if let tiff = pasteboard.data(forType: .tiff),
-            let rep = NSBitmapImageRep(data: tiff),
-            let png = rep.representation(using: .png, properties: [:])
+        if types.contains(.tiff),
+           let tiff = pasteboard.data(forType: .tiff),
+           !tiff.isEmpty,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]),
+           !png.isEmpty
         {
             return ImagePayload(data: png, pixelWidth: rep.pixelsWide, pixelHeight: rep.pixelsHigh)
         }
+        for imageType in Self.fallbackImagePasteboardTypes where types.contains(imageType) {
+            guard let raw = pasteboard.data(forType: imageType), !raw.isEmpty else { continue }
+            if let converted = Self.transcodeImageDataToPNG(raw) {
+                return converted
+            }
+        }
         return nil
+    }
+
+    /// 通过 ImageIO 将 JPEG / HEIC / WebP / GIF 等栅格图片无损转存为 PNG，供暂存坞与跨端同步统一复用。
+    private static func transcodeImageDataToPNG(_ rawData: Data) -> ImagePayload? {
+        autoreleasepool {
+            let srcOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(rawData as CFData, srcOptions),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else {
+                return nil
+            }
+            let outData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                outData,
+                UTType.png.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return nil
+            }
+            CGImageDestinationAddImage(dest, cgImage, nil)
+            guard CGImageDestinationFinalize(dest), outData.length > 0 else {
+                return nil
+            }
+            return ImagePayload(
+                data: outData as Data,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height
+            )
+        }
     }
 
     /// 只接受本地文件 URL（网页链接交给文本分类器处理）。
