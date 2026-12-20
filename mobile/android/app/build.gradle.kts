@@ -146,7 +146,13 @@ android {
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
                 "META-INF/AL2.0",
-                "META-INF/LGPL2.1"
+                "META-INF/LGPL2.1",
+                "META-INF/native-image/**",
+                "META-INF/*.version",
+                "DebugProbesKt.bin",
+                "org/fusesource/jansi/**",
+                "kotlin/*.kotlin_builtins",
+                "kotlin/**/*.kotlin_builtins"
             )
         }
     }
@@ -160,10 +166,23 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // 轻量协程嵌入式局域网 HTTP + RFC 6455 WebSocket 服务端（取代 1,731 行手写 Socket 解析）
+    // 剔除桌面终端原生库 jansi（Windows DLL/macOS jnilib）、HOCON 配置文件解析器与全量 kotlin-reflect（纯代码配置路由无需反射）
     val ktorVersion = "3.1.3"
-    implementation("io.ktor:ktor-server-core:$ktorVersion")
-    implementation("io.ktor:ktor-server-cio:$ktorVersion")
-    implementation("io.ktor:ktor-server-websockets:$ktorVersion")
+    implementation("io.ktor:ktor-server-core:$ktorVersion") {
+        exclude(group = "org.fusesource.jansi")
+        exclude(group = "com.typesafe", module = "config")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-reflect")
+    }
+    implementation("io.ktor:ktor-server-cio:$ktorVersion") {
+        exclude(group = "org.fusesource.jansi")
+        exclude(group = "com.typesafe", module = "config")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-reflect")
+    }
+    implementation("io.ktor:ktor-server-websockets:$ktorVersion") {
+        exclude(group = "org.fusesource.jansi")
+        exclude(group = "com.typesafe", module = "config")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-reflect")
+    }
 
     // 现代 Camera2/CameraX 硬件连续相位对焦 + 点击对焦 + 捏合变焦，彻底取代老旧失焦的 Camera1 zxing-android-embedded
     val cameraXVersion = "1.4.2"

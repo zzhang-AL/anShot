@@ -26,6 +26,11 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+# 已在 Android 剔除的桌面端 Ktor 可选依赖（jansi / HOCON / kotlin-reflect）
+-dontwarn org.fusesource.jansi.**
+-dontwarn com.typesafe.config.**
+-dontwarn kotlin.reflect.jvm.**
+-dontwarn kotlin.reflect.full.**
 
 -keep class io.ktor.server.cio.** { *; }
 
