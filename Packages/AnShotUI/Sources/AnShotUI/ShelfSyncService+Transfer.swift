@@ -559,6 +559,34 @@ extension ShelfSyncService {
         }
     }
 
+    /// 建连自部署服务器或刚打开快捷指令开关后，将本机暂存坞最新一条静默预热到服务端 `/api/v1/shortcuts/latest`，
+    /// 避免 iPhone 首次执行快捷指令时服务端热槽为空而无反应。
+    internal func publishSeededShortcutSnapshotToSelfHostedIfNeeded() {
+        guard isRunning,
+              preferences.allowPlaintextShortcuts,
+              let keys = activeKeys,
+              let remoteURL = selfHostedShortcutTargetURL()
+        else { return }
+        if activeMode == .lanWithSelfHosted, !fallbackConnected { return }
+        if latestShortcutSnapshotBox.get() == nil {
+            seedLatestShortcutSnapshotFromStore()
+        }
+        let box = latestShortcutSnapshotBox
+        let accessKey = preferences.serverAccessKey
+        Task.detached(priority: .utility) { [weak self] in
+            guard let snap = box.get(), !snap.data.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                self?.publishShortcutSnapshotToSelfHosted(
+                    contentType: snap.contentType,
+                    data: snap.data,
+                    serverURL: remoteURL,
+                    keys: keys,
+                    accessKey: accessKey
+                )
+            }
+        }
+    }
+
     /// 记录最新快捷指令快照（局域网直接读本机内存；自部署模式顺手更新服务端纯内存热槽）。
     internal func recordAndPublishShortcutSnapshot(
         contentType: String,

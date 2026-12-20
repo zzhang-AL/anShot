@@ -149,16 +149,18 @@ struct ShelfSyncAndPolishTests {
         #expect(actionIDs.contains("is.workflow.actions.getitemtype"), "必须先识别剪贴板本地类型，避免 URL 走 File Body 被自动抓成 HTML 网页源码")
         #expect(actionIDs.contains("is.workflow.actions.text.match"))
         #expect(actionIDs.contains("is.workflow.actions.downloadurl"))
+        #expect(actionIDs.contains("is.workflow.actions.setvariable"), "必须显式写入 AnShotResp 变量，避免跨版本嵌套 End If 输出丢失")
         #expect(actionIDs.contains("is.workflow.actions.conditional"))
         #expect(actionIDs.contains("is.workflow.actions.setclipboard"))
+        #expect(actionIDs.contains("is.workflow.actions.notification"), "执行完成必须给出静默横幅反馈，避免用户感知为无反应")
         let bodyTypes = actions.compactMap { ($0["WFWorkflowActionParameters"] as? [String: Any])?["WFHTTPBodyType"] as? String }
         #expect(bodyTypes.contains("JSON"), "URL 与纯文本必须走 JSON Body，彻底杜绝网页 HTML 抓取")
         #expect(bodyTypes.contains("File"), "图片分支仍需保留 File 二进制上传")
         let urlValues = actions.compactMap { ($0["WFWorkflowActionParameters"] as? [String: Any])?["WFURL"] as? String }
-        #expect(urlValues.contains(where: { $0.contains("/api/v1/shortcuts/sync") }))
+        #expect(urlValues.contains(where: { $0.contains("/api/v1/shortcuts/sync") && $0.contains("v=2") }))
         #expect(urlValues.contains(where: { $0.contains("force=push") }))
 
-        // 验证通用导入版模板（单源 Swift 生成器）同样合法并携带 1 步导入问题与词典解析动作
+        // 验证通用导入版模板（单源 Swift 生成器）同样合法并携带 1 步导入问题、空配置守卫与词典解析动作
         let templatePlist = try IOSShortcutGenerator.buildUnsignedTemplateWorkflowData(kind: .sync)
         let templateParsed = try PropertyListSerialization.propertyList(from: templatePlist, format: nil) as? [String: Any]
         let templateActions = try #require(templateParsed?["WFWorkflowActions"] as? [[String: Any]])
@@ -167,8 +169,11 @@ struct ShelfSyncAndPolishTests {
         let templateActionIDs = templateActions.compactMap { $0["WFWorkflowActionIdentifier"] as? String }
         #expect(templateActionIDs.contains("is.workflow.actions.detect.dictionary"))
         #expect(templateActionIDs.contains("is.workflow.actions.getvalueforkey"))
+        #expect(templateActionIDs.contains("is.workflow.actions.exit"))
+        #expect(templateActionIDs.contains("is.workflow.actions.setvariable"))
         #expect(templateActionIDs.contains("is.workflow.actions.downloadurl"))
         #expect(templateActionIDs.contains("is.workflow.actions.setclipboard"))
+        #expect(templateActionIDs.contains("is.workflow.actions.notification"))
     }
 
     // MARK: 2. 暂存坞本轮交互修复验证（一键新建分组、设置页搜索与状态栏快照）
@@ -407,13 +412,12 @@ struct ShelfSyncAndPolishTests {
         prefsA.autoCopyRemoteToPasteboard = false
 
         let prefsB = ShelfSyncPreferences(defaults: defaultsB)
-        #expect(!prefsB.allowPlaintextShortcuts, "明文快捷指令通道应默认关闭以保护端到端加密与带宽")
+        #expect(prefsB.allowPlaintextShortcuts, "iOS 快捷指令通道应默认开启，避免 iPhone 扫码安装后收不到内容或推送被静默丢弃")
         prefsB.isEnabled = true
         prefsB.serverURL = serverURLString
         prefsB.passphrase = sharedPass
         prefsB.deviceName = "iMac Studio"
         prefsB.autoCopyRemoteToPasteboard = true
-        prefsB.allowPlaintextShortcuts = true
 
         let serviceA = ShelfSyncService(preferences: prefsA, store: storeA)
         let serviceB = ShelfSyncService(preferences: prefsB, store: storeB)

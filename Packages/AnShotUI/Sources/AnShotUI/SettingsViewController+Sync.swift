@@ -1472,6 +1472,7 @@ extension SettingsViewController {
         if let row = syncShortcutsRow { shelfSyncPreferences.allowPlaintextShortcuts = row.isOn }
         if let row = syncIPv6FallbackRow { shelfSyncPreferences.enableIPv6Fallback = row.isOn }
         shelfSyncServiceProvider?()?.syncLANPublicIPv6AccessPolicy()
+        shelfSyncServiceProvider?()?.refreshShortcutSnapshotPolicy()
         refreshSyncPageIfLoaded()
     }
 

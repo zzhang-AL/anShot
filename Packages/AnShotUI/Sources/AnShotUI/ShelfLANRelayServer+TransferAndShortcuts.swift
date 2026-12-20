@@ -863,6 +863,10 @@ extension ShelfLANRelayServer {
     }
 
     private static let shortcutSyncedSentinel = "__ANSHOT_SYNCED__"
+    private static let shortcutPushedSentinel = "__ANSHOT_PUSHED__"
+    private static let shortcutNoopSentinel = "__ANSHOT_NOOP__"
+    private static let shortcutDisabledSentinel = "__ANSHOT_DISABLED__"
+    private static let shortcutColdPullWindowMs: Int64 = 10 * 60 * 1000
 
     internal func handleShortcutSmartSync(_ req: LANHTTPRequest, on client: LANConnection) {
         guard req.method == "POST" else {
@@ -870,6 +874,22 @@ extension ShelfLANRelayServer {
             return
         }
         guard let (roomID, _) = authorizeRoomWithRateLimit(req, on: client) else {
+            return
+        }
+
+        let protocolV2 = (req.query["v"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == "2"
+        if !allowPlaintextShortcuts {
+            let bodyStr = protocolV2 ? Self.shortcutDisabledSentinel : "iOS 快捷指令接入已在 Mac 端关闭"
+            client.sendHTTP(
+                status: protocolV2 ? 200 : 403,
+                reason: protocolV2 ? "OK" : "Forbidden",
+                contentType: "text/plain; charset=utf-8",
+                body: Data(bodyStr.utf8),
+                extraHeaders: [
+                    "Cache-Control": "no-store",
+                    "X-AnShot-Action": "disabled",
+                ]
+            )
             return
         }
 
@@ -881,11 +901,17 @@ extension ShelfLANRelayServer {
         let lastSynced = rooms[roomID]?.lastSyncedFingerprint
 
         func sendSyncedSentinel(action: String) {
+            let sentinelBody: String
+            if protocolV2 {
+                sentinelBody = (action == "pushed") ? Self.shortcutPushedSentinel : Self.shortcutNoopSentinel
+            } else {
+                sentinelBody = Self.shortcutSyncedSentinel
+            }
             client.sendHTTP(
                 status: 200,
                 reason: "OK",
                 contentType: "text/plain; charset=utf-8",
-                body: Data(Self.shortcutSyncedSentinel.utf8),
+                body: Data(sentinelBody.utf8),
                 extraHeaders: [
                     "Cache-Control": "no-store",
                     "X-AnShot-Action": action,
@@ -961,9 +987,9 @@ extension ShelfLANRelayServer {
             return
         }
 
-        // 6) 首次同步且 Mac 在最近 60 秒内刚产生新截图/复制 → 优先拉取 Mac 最新内容
+        // 6) 首次同步且 Mac 在最近 10 分钟内刚产生新截图/复制 → 优先拉取 Mac 最新内容，避免手机旧剪贴板反盖 Mac
         let nowMs = Self.epochMsNow()
-        if lastSynced == nil, serverLatest.createdAtMs > 0, (nowMs - serverLatest.createdAtMs) <= 60_000 {
+        if lastSynced == nil, serverLatest.createdAtMs > 0, (nowMs - serverLatest.createdAtMs) <= Self.shortcutColdPullWindowMs {
             sendPulledSnapshot(serverLatest, precomputedFP: serverFP)
             return
         }

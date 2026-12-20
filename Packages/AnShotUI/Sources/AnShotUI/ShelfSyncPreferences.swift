@@ -253,10 +253,10 @@ public final class ShelfSyncPreferences {
         set { defaults.set(newValue, forKey: Keys.syncPinnedAndFavorites) }
     }
 
-    /// 是否启用 iOS 快捷指令或第三方 HTTP 自动化明文热槽通道（默认关闭，保护端到端加密且节省双份上传流量；按需开启）。
+    /// 是否启用 iOS 快捷指令或第三方 HTTP 自动化通道（默认开启，与 Android 端保持一致确保 iPhone 扫码即用；可按需关闭以强制仅走 E2EE 密文）。
     public var allowPlaintextShortcuts: Bool {
         get {
-            guard defaults.object(forKey: Keys.allowPlaintextShortcuts) != nil else { return false }
+            guard defaults.object(forKey: Keys.allowPlaintextShortcuts) != nil else { return true }
             return defaults.bool(forKey: Keys.allowPlaintextShortcuts)
         }
         set { defaults.set(newValue, forKey: Keys.allowPlaintextShortcuts) }

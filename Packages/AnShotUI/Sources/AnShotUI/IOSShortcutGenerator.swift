@@ -74,7 +74,7 @@ public enum IOSShortcutGenerator {
         let config: IOSShortcutConfig
     }
 
-    private static let templateVersion = "v2"
+    private static let templateVersion = "v3"
     private static let diskCacheMaxAgeSeconds: TimeInterval = 180 * 24 * 3600
     private static let diskCacheMaxFiles = 16
     public static let defaultSignTimeoutSeconds: TimeInterval = 20
@@ -301,8 +301,8 @@ public enum IOSShortcutGenerator {
             throw IOSShortcutGeneratorError.invalidConfiguration
         }
         let encodedRoom = config.roomID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.roomID
-        let smartSyncURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&device=iPhone&platform=ios"
-        let sharePushURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&force=push&device=iPhone&platform=ios"
+        let smartSyncURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&v=2&device=iPhone&platform=ios"
+        let sharePushURL = "\(config.serverURL)/api/v1/shortcuts/sync?room=\(encodedRoom)&v=2&force=push&device=iPhone&platform=ios"
 
         var headerItems: [(String, [String: Any])] = [
             ("Authorization", plainTokenString("Bearer \(config.authToken)")),
@@ -336,13 +336,13 @@ public enum IOSShortcutGenerator {
             .actionOutput(uuid: loader.urlUUID, name: "词典值"),
             .literal("/api/v1/shortcuts/sync?room="),
             .actionOutput(uuid: loader.roomUUID, name: "词典值"),
-            .literal("&force=push&device=iPhone&platform=ios"),
+            .literal("&v=2&force=push&device=iPhone&platform=ios"),
         ])
         let smartSyncURL = compositeTokenString([
             .actionOutput(uuid: loader.urlUUID, name: "词典值"),
             .literal("/api/v1/shortcuts/sync?room="),
             .actionOutput(uuid: loader.roomUUID, name: "词典值"),
-            .literal("&device=iPhone&platform=ios"),
+            .literal("&v=2&device=iPhone&platform=ios"),
         ])
         let actions = loader.actions + buildSmartSyncActions(
             sharePushURL: sharePushURL,
@@ -547,21 +547,25 @@ public enum IOSShortcutGenerator {
     // MARK: - 动作构造辅助
 
     private static let syncedSentinel = "__ANSHOT_SYNCED__"
+    private static let pushedSentinel = "__ANSHOT_PUSHED__"
+    private static let noopSentinel = "__ANSHOT_NOOP__"
+    private static let disabledSentinel = "__ANSHOT_DISABLED__"
+    private static let responseVariableName = "AnShotResp"
     private static let imageTypePattern = "image|photo|图像|影像|圖片|照片|画像|png|jpeg|jpg|heic|heif|gif|webp|tiff|bmp"
     private static let webPageTypePattern = "safari|web\\s*page|网页|網頁"
 
     /// 类型安全的 POST 动作段（彻底规避 Apple Shortcuts 对 URL 使用 File Body 时自动抓取整页 HTML 的陷阱）：
     /// - 图片类型（截图/相册）：以 `File` 发送原始图片二进制；
     /// - Safari 网页对象：提取 `WFURLContentItem` 后以 `JSON({"text": ...})` 发送纯 URL；
-    /// - URL / 纯文本 / 富文本 / 空：强转为 `WFStringContentItem` 以 `JSON({"text": ...})` 发送原文，零网页抓取。
-    /// 返回 `(actions, resultUUID)`，`resultUUID` 为外层 `End If` 的输出（即命中的 `downloadurl` 响应内容）。
+    /// - URL / 纯文本 / 富文本 / 空：强转为 `WFStringContentItem` 以 `JSON({"text": ...})` 发送原文，零网页抓取；
+    /// - 每个分支均显式通过 `setvariable("AnShotResp")` 固化响应，彻底规避跨版本嵌套 `End If` 输出丢失问题。
     private static func buildTypedPostActions(
         sourceAttachment: [String: Any],
         sourceTokenValue: [String: Any],
         sourceURLTokenValue: [String: Any],
         targetURL: Any,
         headerItems: [(String, [String: Any])]
-    ) -> (actions: [[String: Any]], resultUUID: String) {
+    ) -> [[String: Any]] {
         let typeUUID = UUID().uuidString.uppercased()
         let matchImgUUID = UUID().uuidString.uppercased()
         let imgGroupID = UUID().uuidString.uppercased()
@@ -570,11 +574,9 @@ public enum IOSShortcutGenerator {
         let webGroupID = UUID().uuidString.uppercased()
         let webReqUUID = UUID().uuidString.uppercased()
         let textReqUUID = UUID().uuidString.uppercased()
-        let webResultUUID = UUID().uuidString.uppercased()
-        let finalResultUUID = UUID().uuidString.uppercased()
 
         let headersDict = dictionaryFieldValue(headerItems)
-        let actions: [[String: Any]] = [
+        return [
             // 1) 读取项目本地类型名（纯元数据，0 网络请求）
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.getitemtype",
@@ -591,6 +593,7 @@ public enum IOSShortcutGenerator {
                     "text": singleActionTokenString(uuid: typeUUID, name: "类型"),
                     "WFMatchTextPattern": imageTypePattern,
                     "WFMatchTextCaseSensitive": false,
+                    "ShowWhenRun": false,
                 ] as [String: Any],
             ],
             [
@@ -617,6 +620,10 @@ public enum IOSShortcutGenerator {
                     "WFHTTPHeaders": headersDict,
                 ] as [String: Any],
             ],
+            setVariableAction(
+                name: responseVariableName,
+                input: actionOutputAttachment(uuid: imgReqUUID, name: "URL 的内容")
+            ),
             // 2b) 非图片分支（URL / Safari 网页 / 纯文本 / 空）
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
@@ -632,6 +639,7 @@ public enum IOSShortcutGenerator {
                     "text": singleActionTokenString(uuid: typeUUID, name: "类型"),
                     "WFMatchTextPattern": webPageTypePattern,
                     "WFMatchTextCaseSensitive": false,
+                    "ShowWhenRun": false,
                 ] as [String: Any],
             ],
             [
@@ -658,6 +666,10 @@ public enum IOSShortcutGenerator {
                     "WFHTTPHeaders": headersDict,
                 ] as [String: Any],
             ],
+            setVariableAction(
+                name: responseVariableName,
+                input: actionOutputAttachment(uuid: webReqUUID, name: "URL 的内容")
+            ),
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
                 "WFWorkflowActionParameters": [
@@ -678,10 +690,13 @@ public enum IOSShortcutGenerator {
                     "WFHTTPHeaders": headersDict,
                 ] as [String: Any],
             ],
+            setVariableAction(
+                name: responseVariableName,
+                input: actionOutputAttachment(uuid: textReqUUID, name: "URL 的内容")
+            ),
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
                 "WFWorkflowActionParameters": [
-                    "UUID": webResultUUID,
                     "GroupingIdentifier": webGroupID,
                     "WFControlFlowMode": 2,
                 ] as [String: Any],
@@ -689,30 +704,31 @@ public enum IOSShortcutGenerator {
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
                 "WFWorkflowActionParameters": [
-                    "UUID": finalResultUUID,
                     "GroupingIdentifier": imgGroupID,
                     "WFControlFlowMode": 2,
                 ] as [String: Any],
             ],
         ]
-        return (actions, finalResultUUID)
     }
 
     /// 单指令智能双向同步动作流（预填版与通用导入版共用单一实现）：
-    /// - 从相册/网页「共享」触发：按类型安全强制推送到 Mac（URL 仅发纯链接，绝不抓 HTML）；
-    /// - 常规/自动化/轻点背面触发：读取剪贴板提交 `/api/v1/shortcuts/sync`，由服务端自动判断方向；
-    ///   若返回 Mac 新内容则自动写入 iPhone 剪贴板，若返回同步完成哨兵则保持原剪贴板不变，全程静默无菜单。
+    /// - 从相册/网页「共享」触发：按类型安全强制推送并弹出静默确认横幅；
+    /// - 常规/自动化/轻点背面触发：读取剪贴板提交 `/api/v1/shortcuts/sync?v=2`，按明确哨兵给出「已发送 / 已拉取 / 已是最新 / 已关闭 / 未响应」即时静默横幅反馈。
     private static func buildSmartSyncActions(
         sharePushURL: Any,
         smartSyncURL: Any,
         headerItems: [(String, [String: Any])]
     ) -> [[String: Any]] {
         let shareGroupID = UUID().uuidString.uppercased()
+        let shareDisabledGroupID = UUID().uuidString.uppercased()
         let clipUUID = UUID().uuidString.uppercased()
-        let sentinelGroupID = UUID().uuidString.uppercased()
+        let pushedGroupID = UUID().uuidString.uppercased()
+        let legacySyncedGroupID = UUID().uuidString.uppercased()
+        let noopGroupID = UUID().uuidString.uppercased()
+        let disabledGroupID = UUID().uuidString.uppercased()
         let nonEmptyGroupID = UUID().uuidString.uppercased()
 
-        let sharePost = buildTypedPostActions(
+        let sharePostActions = buildTypedPostActions(
             sourceAttachment: extensionInputAttachment(),
             sourceTokenValue: singleExtensionTokenString(coerceClass: "WFStringContentItem"),
             sourceURLTokenValue: singleExtensionTokenString(coerceClass: "WFURLContentItem"),
@@ -720,7 +736,7 @@ public enum IOSShortcutGenerator {
             headerItems: headerItems
         )
 
-        let clipPost = buildTypedPostActions(
+        let clipPostActions = buildTypedPostActions(
             sourceAttachment: actionOutputAttachment(uuid: clipUUID, name: "剪贴板"),
             sourceTokenValue: singleActionTokenString(uuid: clipUUID, name: "剪贴板", coerceClass: "WFStringContentItem"),
             sourceURLTokenValue: singleActionTokenString(uuid: clipUUID, name: "剪贴板", coerceClass: "WFURLContentItem"),
@@ -728,8 +744,11 @@ public enum IOSShortcutGenerator {
             headerItems: headerItems
         )
 
+        let respAsText = variableAttachment(name: responseVariableName, coerceToString: true)
+        let respRaw = variableAttachment(name: responseVariableName, coerceToString: false)
+
         var list: [[String: Any]] = [
-            // 1) 若通过系统共享表单传入图片/链接/文本，直接推送到 Mac
+            // 1) 若通过系统共享表单传入图片/链接/文本，直接推送到其他设备
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
                 "WFWorkflowActionParameters": [
@@ -740,16 +759,22 @@ public enum IOSShortcutGenerator {
                 ] as [String: Any],
             ],
         ]
-        list.append(contentsOf: sharePost.actions)
+        list.append(contentsOf: sharePostActions)
         list.append(contentsOf: [
+            conditionalEqualsAction(groupID: shareDisabledGroupID, input: respAsText, expected: disabledSentinel),
+            notificationAction(
+                title: "anShot · 同步端已关闭快捷指令",
+                body: "请在 Mac 设置 → 多端同步中开启「允许 iOS 快捷指令接入」"
+            ),
+            conditionalElseAction(groupID: shareDisabledGroupID),
+            notificationAction(
+                title: "anShot · 已发送到其他设备",
+                body: "共享内容已同步"
+            ),
+            conditionalEndAction(groupID: shareDisabledGroupID),
+
             // 2) 否则（自动化 / 轻点背面 / 直接点击）：读取剪贴板走智能双向同步
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
-                "WFWorkflowActionParameters": [
-                    "GroupingIdentifier": shareGroupID,
-                    "WFControlFlowMode": 1,
-                ] as [String: Any],
-            ],
+            conditionalElseAction(groupID: shareGroupID),
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.getclipboard",
                 "WFWorkflowActionParameters": [
@@ -757,69 +782,146 @@ public enum IOSShortcutGenerator {
                 ],
             ],
         ])
-        list.append(contentsOf: clipPost.actions)
+        list.append(contentsOf: clipPostActions)
         list.append(contentsOf: [
-            // 若服务端返回哨兵（说明已把手机新内容推到 Mac 或两边一致），跳过写入以保护原剪贴板
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
-                "WFWorkflowActionParameters": [
-                    "GroupingIdentifier": sentinelGroupID,
-                    "WFControlFlowMode": 0,
-                    "WFCondition": 4,
-                    "WFConditionalActionString": syncedSentinel,
-                    "WFInput": conditionalVariableInput(
-                        actionOutputAttachment(uuid: clipPost.resultUUID, name: "如果的结果", coerceToString: true)
-                    ),
-                ] as [String: Any],
-            ],
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
-                "WFWorkflowActionParameters": [
-                    "GroupingIdentifier": sentinelGroupID,
-                    "WFControlFlowMode": 1,
-                ] as [String: Any],
-            ],
-            // 服务端返回了 Mac 的新文本或截图 → 写入 iPhone 剪贴板
+            // 分支 A：已推送 iPhone 新剪贴板到其他设备
+            conditionalEqualsAction(groupID: pushedGroupID, input: respAsText, expected: pushedSentinel),
+            notificationAction(
+                title: "anShot · 已发送到其他设备",
+                body: "手机剪贴板已同步"
+            ),
+            conditionalElseAction(groupID: pushedGroupID),
+
+            // 分支 B：兼容旧版服务端哨兵 __ANSHOT_SYNCED__
+            conditionalEqualsAction(groupID: legacySyncedGroupID, input: respAsText, expected: syncedSentinel),
+            notificationAction(
+                title: "anShot · 已同步完成",
+                body: "剪贴板已完成同步"
+            ),
+            conditionalElseAction(groupID: legacySyncedGroupID),
+
+            // 分支 C：两端内容已经一致
+            conditionalEqualsAction(groupID: noopGroupID, input: respAsText, expected: noopSentinel),
+            notificationAction(
+                title: "anShot · 两端已是最新",
+                body: "剪贴板内容一致，无需重复同步"
+            ),
+            conditionalElseAction(groupID: noopGroupID),
+
+            // 分支 D：对端显式关闭了快捷指令通道
+            conditionalEqualsAction(groupID: disabledGroupID, input: respAsText, expected: disabledSentinel),
+            notificationAction(
+                title: "anShot · 同步端已关闭快捷指令",
+                body: "请在 Mac 设置 → 多端同步中开启「允许 iOS 快捷指令接入」"
+            ),
+            conditionalElseAction(groupID: disabledGroupID),
+
+            // 分支 E：服务端返回了 Mac/Android 新文本或截图 → 写入 iPhone 剪贴板并静默横幅提示
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
                 "WFWorkflowActionParameters": [
                     "GroupingIdentifier": nonEmptyGroupID,
                     "WFControlFlowMode": 0,
                     "WFCondition": 100,
-                    "WFInput": conditionalVariableInput(
-                        actionOutputAttachment(uuid: clipPost.resultUUID, name: "如果的结果")
-                    ),
+                    "WFInput": conditionalVariableInput(respRaw),
                 ] as [String: Any],
             ],
             [
                 "WFWorkflowActionIdentifier": "is.workflow.actions.setclipboard",
                 "WFWorkflowActionParameters": [
-                    "WFInput": actionOutputAttachment(uuid: clipPost.resultUUID, name: "如果的结果"),
+                    "WFInput": respRaw,
                 ],
             ],
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
-                "WFWorkflowActionParameters": [
-                    "GroupingIdentifier": nonEmptyGroupID,
-                    "WFControlFlowMode": 2,
-                ] as [String: Any],
-            ],
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
-                "WFWorkflowActionParameters": [
-                    "GroupingIdentifier": sentinelGroupID,
-                    "WFControlFlowMode": 2,
-                ] as [String: Any],
-            ],
-            [
-                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
-                "WFWorkflowActionParameters": [
-                    "GroupingIdentifier": shareGroupID,
-                    "WFControlFlowMode": 2,
-                ] as [String: Any],
-            ],
+            notificationAction(
+                title: "anShot · 已同步到剪贴板",
+                body: "已拉取最新内容，直接粘贴即可"
+            ),
+            conditionalElseAction(groupID: nonEmptyGroupID),
+            notificationAction(
+                title: "anShot · 同步未响应",
+                body: "请检查网络或确认 Mac / 服务器在线"
+            ),
+            conditionalEndAction(groupID: nonEmptyGroupID),
+            conditionalEndAction(groupID: disabledGroupID),
+            conditionalEndAction(groupID: noopGroupID),
+            conditionalEndAction(groupID: legacySyncedGroupID),
+            conditionalEndAction(groupID: pushedGroupID),
+            conditionalEndAction(groupID: shareGroupID),
         ])
         return list
+    }
+
+    private static func setVariableAction(name: String, input: [String: Any]) -> [String: Any] {
+        [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
+            "WFWorkflowActionParameters": [
+                "WFVariableName": name,
+                "WFInput": input,
+            ] as [String: Any],
+        ]
+    }
+
+    private static func notificationAction(title: String, body: String) -> [String: Any] {
+        [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+            "WFWorkflowActionParameters": [
+                "WFNotificationActionTitle": title,
+                "WFNotificationActionBody": body,
+                "WFNotificationActionSound": false,
+            ] as [String: Any],
+        ]
+    }
+
+    private static func conditionalEqualsAction(groupID: String, input: [String: Any], expected: String) -> [String: Any] {
+        [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": [
+                "GroupingIdentifier": groupID,
+                "WFControlFlowMode": 0,
+                "WFCondition": 4,
+                "WFConditionalActionString": expected,
+                "WFInput": conditionalVariableInput(input),
+            ] as [String: Any],
+        ]
+    }
+
+    private static func conditionalElseAction(groupID: String) -> [String: Any] {
+        [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": [
+                "GroupingIdentifier": groupID,
+                "WFControlFlowMode": 1,
+            ] as [String: Any],
+        ]
+    }
+
+    private static func conditionalEndAction(groupID: String) -> [String: Any] {
+        [
+            "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+            "WFWorkflowActionParameters": [
+                "GroupingIdentifier": groupID,
+                "WFControlFlowMode": 2,
+            ] as [String: Any],
+        ]
+    }
+
+    private static func variableAttachment(name: String, coerceToString: Bool = false) -> [String: Any] {
+        var value: [String: Any] = [
+            "VariableName": name,
+            "Type": "Variable",
+        ]
+        if coerceToString {
+            value["Aggrandizements"] = [
+                [
+                    "Type": "WFCoercionVariableAggrandizement",
+                    "CoercionItemClass": "WFStringContentItem",
+                ],
+            ]
+        }
+        return [
+            "Value": value,
+            "WFSerializationType": "WFTextTokenAttachment",
+        ]
     }
 
     private static func singleActionTokenString(uuid: String, name: String, coerceClass: String? = nil) -> [String: Any] {
@@ -948,6 +1050,7 @@ public enum IOSShortcutGenerator {
         let roomUUID = UUID().uuidString.uppercased()
         let tokenUUID = UUID().uuidString.uppercased()
         let keyUUID = UUID().uuidString.uppercased()
+        let missingCfgGroupID = UUID().uuidString.uppercased()
 
         let actions: [[String: Any]] = [
             [
@@ -996,6 +1099,27 @@ public enum IOSShortcutGenerator {
                     "WFInput": actionOutputAttachment(uuid: dictUUID, name: "词典"),
                 ] as [String: Any],
             ],
+            // 未填写或跳过配置时给出明确提示并提前退出，避免无声失败
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
+                "WFWorkflowActionParameters": [
+                    "GroupingIdentifier": missingCfgGroupID,
+                    "WFControlFlowMode": 0,
+                    "WFCondition": 101,
+                    "WFInput": conditionalVariableInput(
+                        actionOutputAttachment(uuid: urlUUID, name: "词典值")
+                    ),
+                ] as [String: Any],
+            ],
+            notificationAction(
+                title: "anShot 同步未配置",
+                body: "请编辑此快捷指令，在首行粘贴扫码页复制的配对配置 JSON"
+            ),
+            [
+                "WFWorkflowActionIdentifier": "is.workflow.actions.exit",
+                "WFWorkflowActionParameters": [String: Any](),
+            ],
+            conditionalEndAction(groupID: missingCfgGroupID),
         ]
 
         let importQuestions: [[String: Any]] = [

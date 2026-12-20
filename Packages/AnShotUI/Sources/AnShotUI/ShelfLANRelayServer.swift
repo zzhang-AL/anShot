@@ -73,6 +73,7 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     internal var isStopped = true
     internal let atomicStateLock = NSLock()
     internal var atomicAllowPublicIPv6: Bool
+    internal var atomicAllowPlaintextShortcuts: Bool = true
     internal var atomicListeningPort: UInt16 = 0
     internal var atomicIsRunning: Bool = false
     internal var atomicConnectedPeerDeviceIDs: Set<String> = []
@@ -138,6 +139,20 @@ public final class ShelfLANRelayServer: @unchecked Sendable {
     public var latestClipboardProvider: (@Sendable () -> LANShortcutClipboardSnapshot?)? {
         get { queue.sync { latestClipboardProviderStorage } }
         set { queue.async { self.latestClipboardProviderStorage = newValue } }
+    }
+
+    /// 是否允许 iOS 快捷指令明文通道（默认 true；关闭时向快捷指令明确返回禁用哨兵而非静默吞消息）。
+    public var allowPlaintextShortcuts: Bool {
+        get {
+            atomicStateLock.lock()
+            defer { atomicStateLock.unlock() }
+            return atomicAllowPlaintextShortcuts
+        }
+        set {
+            atomicStateLock.lock()
+            atomicAllowPlaintextShortcuts = newValue
+            atomicStateLock.unlock()
+        }
     }
 
     /// 当手机通过局域网分片通道上传完成文件时触发（可用于自动收录进暂存坞与提示）。

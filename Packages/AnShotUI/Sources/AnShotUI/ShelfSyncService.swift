@@ -923,6 +923,7 @@ public final class ShelfSyncService {
         relay.latestClipboardProvider = { [weak snapshotBox] in
             snapshotBox?.get()
         }
+        relay.allowPlaintextShortcuts = preferences.allowPlaintextShortcuts
         relay.onFileReceived = { [weak self] info in
             Task { @MainActor [weak self] in
                 self?.handleIncomingLANReceivedFile(info)
@@ -1121,9 +1122,19 @@ public final class ShelfSyncService {
         activeKeys = keys
         reconnectAttempt = 0
         urlSession = Self.makeEphemeralSession(timeout: 30)
+        seedLatestShortcutSnapshotFromStore()
         bindStoreHooks()
         observeSystemWake()
         openWebSocketIfRunning()
+    }
+
+    /// 用户在设置页切换「允许 iOS 快捷指令接入」后立即刷新本地热槽并同步至自部署服务器。
+    public func refreshShortcutSnapshotPolicy() {
+        lanRelayServer?.allowPlaintextShortcuts = preferences.allowPlaintextShortcuts
+        seedLatestShortcutSnapshotFromStore()
+        if preferences.allowPlaintextShortcuts {
+            publishSeededShortcutSnapshotToSelfHostedIfNeeded()
+        }
     }
 
     private func stopInternal(resetState: Bool, reclaimMemory: Bool = true) {
@@ -1691,6 +1702,12 @@ public final class ShelfSyncService {
             if willSeedFreshLocalRelay {
                 didSeedLANHistory = true
                 seedRecentItemsToLANRoom()
+            }
+            if msg.type == "hello",
+               preferences.allowPlaintextShortcuts,
+               (activeMode == .selfHosted && channel == .primary) || (activeMode == .lanWithSelfHosted && channel == .fallback)
+            {
+                publishSeededShortcutSnapshotToSelfHostedIfNeeded()
             }
             lastSyncDate = Date()
 
