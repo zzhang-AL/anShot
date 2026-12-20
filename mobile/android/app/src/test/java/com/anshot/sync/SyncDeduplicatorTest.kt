@@ -21,9 +21,20 @@ class SyncDeduplicatorTest {
         assertEquals(d1, d2)
 
         assertTrue(SyncDeduplicator.shouldAutoPushClipboard(d1, clipTimestampMs = 1000L))
+        // 相同时间戳必须零副作用短路，新时间戳立刻放行探查
+        assertTrue(SyncDeduplicator.isClipboardTimestampUnchanged(1000L))
+        assertFalse(SyncDeduplicator.isClipboardTimestampUnchanged(2000L))
+        assertFalse(SyncDeduplicator.isClipboardTimestampUnchanged(0L))
+
         // 即使过了很久再次读取相同剪贴板，也必须永久拦截
         assertFalse(SyncDeduplicator.shouldAutoPushClipboard(d2, clipTimestampMs = 1000L))
         assertFalse(SyncDeduplicator.shouldAutoPushClipboard(d2, clipTimestampMs = 99999L))
+
+        // 发送失败回滚后时间戳锁必须一并解除，允许后续重试
+        SyncDeduplicator.rollbackOutgoing(d1)
+        assertFalse(SyncDeduplicator.isClipboardTimestampUnchanged(99999L))
+        SyncDeduplicator.recordClipboardTimestamp(88888L)
+        assertTrue(SyncDeduplicator.isClipboardTimestampUnchanged(88888L))
     }
 
     @Test
@@ -237,5 +248,34 @@ class SyncDeduplicatorTest {
         assertEquals(expected, streamed)
         assertTrue(sample.contentEquals(copied.toByteArray()))
         assertEquals("", SyncDeduplicator.imageStreamDigest(java.io.ByteArrayInputStream(ByteArray(0))))
+    }
+
+    @Test
+    fun `去重器脏写保护：重复命中未变更状态时不触发冗余持久化写入`() {
+        var saveCount = 0
+        var saved = SyncDeduplicator.PersistedState()
+        val countingStore = object : SyncDeduplicator.StatePersistence {
+            override fun load(): SyncDeduplicator.PersistedState = saved
+            override fun save(state: SyncDeduplicator.PersistedState) {
+                saved = state
+                saveCount++
+            }
+        }
+        SyncDeduplicator.attachPersistence(countingStore)
+        try {
+            val d = SyncDeduplicator.textDigest("重复剪贴板文本")
+            assertTrue(SyncDeduplicator.shouldAutoPushClipboard(d, clipTimestampMs = 12345L))
+            val writesAfterFirst = saveCount
+            assertTrue(writesAfterFirst >= 1)
+
+            // 连续重复命中完全相同的指纹与时间戳，不应再次落盘
+            repeat(10) {
+                assertFalse(SyncDeduplicator.shouldAutoPushClipboard(d, clipTimestampMs = 12345L))
+                SyncDeduplicator.recordClipboardTimestamp(12345L)
+            }
+            assertEquals(writesAfterFirst, saveCount)
+        } finally {
+            SyncDeduplicator.attachPersistence(null)
+        }
     }
 }

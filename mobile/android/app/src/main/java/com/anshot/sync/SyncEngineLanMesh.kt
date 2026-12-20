@@ -339,7 +339,6 @@ internal fun SyncEngine.verifyPeerLanRoomProof(
         .connectTimeout(350, TimeUnit.MILLISECONDS)
         .readTimeout(450, TimeUnit.MILLISECONDS)
         .callTimeout(700, TimeUnit.MILLISECONDS)
-        .pingInterval(0, TimeUnit.MILLISECONDS)
         .build()
     val detail = LanDiscoveryHelper.probeEndpointDetailed(
         client = probeClient,

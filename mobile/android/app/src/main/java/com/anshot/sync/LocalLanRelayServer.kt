@@ -93,6 +93,8 @@ internal class LocalLanRelayServer(
         private const val DEFAULT_RELEASES_URL =
             "https://github.com/zzhang-AL/anShot/releases"
         private val PORT_CANDIDATES = intArrayOf(8787, 8788, 8789, 8790, 8791, 8792, 8793, 8794, 8795, 8796, 8797, 8798)
+        private val SAFE_NSD_NAME_REGEX = Regex("""[^A-Za-z0-9\-\u4e00-\u9fa5 ]""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
 
         data class LocalLanAddress(
             val interfaceName: String,
@@ -468,7 +470,7 @@ internal class LocalLanRelayServer(
             }
         ) {
             install(WebSockets) {
-                pingPeriod = 30.seconds
+                pingPeriod = 45.seconds
                 timeout = 30.seconds
                 maxFrameSize = MAX_BODY_BYTES.toLong()
                 masking = false
@@ -554,7 +556,7 @@ internal class LocalLanRelayServer(
         unregisterNsdService()
         runCatching {
             val mgr = ctx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return@runCatching
-            val safeName = deviceNameProvider().replace(Regex("""[^A-Za-z0-9\-\u4e00-\u9fa5 ]"""), "").trim().take(24)
+            val safeName = deviceNameProvider().replace(SAFE_NSD_NAME_REGEX, "").trim().take(24)
             val serviceInfo = NsdServiceInfo().apply {
                 serviceName = if (safeName.isNotEmpty()) "anShot-$safeName" else "anShot-Android"
                 serviceType = SERVICE_TYPE
@@ -905,10 +907,17 @@ internal class LocalLanRelayServer(
         val serverLatest = resolveLatestShortcut(room)
         val lastSynced = room.shortcutLastSyncedFp
 
+        val protocolV2 = call.request.queryParameters["v"]?.trim() == "2"
+
         suspend fun sendSentinel(action: String) {
+            val sentinel = if (protocolV2) {
+                if (action == "pushed") "__ANSHOT_PUSHED__" else "__ANSHOT_NOOP__"
+            } else {
+                SHORTCUT_SYNCED_SENTINEL
+            }
             call.response.header(HttpHeaders.CacheControl, "no-store")
             call.response.header("X-AnShot-Action", action)
-            call.respondText(SHORTCUT_SYNCED_SENTINEL, ContentType.Text.Plain, HttpStatusCode.OK)
+            call.respondText(sentinel, ContentType.Text.Plain, HttpStatusCode.OK)
         }
 
         suspend fun sendPulled(snap: ShortcutSnapshot) {
@@ -957,7 +966,7 @@ internal class LocalLanRelayServer(
             return
         }
         val now = System.currentTimeMillis()
-        if (lastSynced.isEmpty() && serverLatest.updatedAtMs > 0 && (now - serverLatest.updatedAtMs) <= 60_000L) {
+        if (lastSynced.isEmpty() && serverLatest.updatedAtMs > 0 && (now - serverLatest.updatedAtMs) <= 600_000L) {
             sendPulled(serverLatest)
             return
         }
@@ -1063,7 +1072,7 @@ internal class LocalLanRelayServer(
         setShortcutLatest(room, "text/plain; charset=utf-8", item.data)
         val payloadObj = JSONObject()
             .put("kind", "text")
-            .put("title", item.text.replace(Regex("""\s+"""), " ").take(80))
+            .put("title", item.text.replace(WHITESPACE_REGEX, " ").take(80))
             .put("textContent", item.text)
             .put("sourceAppName", item.deviceName)
             .put("createdAtMs", now)

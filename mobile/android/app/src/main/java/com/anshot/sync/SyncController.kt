@@ -37,7 +37,9 @@ internal object SyncController {
         val localHostLanUrl: String = "",
         val allowShortcutLatestSync: Boolean = true,
         val syncImages: Boolean = true,
-        val decentralizedLanMode: Boolean = false
+        val decentralizedLanMode: Boolean = false,
+        val autoCaptureOnAppSwitch: Boolean = true,
+        val pendingOutboxCount: Int = 0
     )
 
     private val stateListeners = CopyOnWriteArrayList<() -> Unit>()
@@ -50,6 +52,7 @@ internal object SyncController {
     fun ensureAttached() {
         if (attached.compareAndSet(false, true)) {
             SyncRepository.addListener(repositoryListener)
+            PendingOutbox.addListener(repositoryListener)
         }
     }
 
@@ -95,7 +98,9 @@ internal object SyncController {
             localHostLanUrl = hostInfo.lanUrl,
             allowShortcutLatestSync = prefs.allowShortcutLatestSync,
             syncImages = prefs.syncImages,
-            decentralizedLanMode = hostInfo.decentralizedLanMode
+            decentralizedLanMode = hostInfo.decentralizedLanMode,
+            autoCaptureOnAppSwitch = prefs.autoCaptureOnAppSwitch,
+            pendingOutboxCount = PendingOutbox.size()
         )
     }
 
@@ -107,7 +112,8 @@ internal object SyncController {
         hideFromRecents: Boolean? = null,
         allowShortcutLatestSync: Boolean? = null,
         deviceName: String? = null,
-        syncImages: Boolean? = null
+        syncImages: Boolean? = null,
+        autoCaptureOnAppSwitch: Boolean? = null
     ) {
         val ctx = context.applicationContext
         val prefs = SyncPrefs(ctx)
@@ -142,6 +148,9 @@ internal object SyncController {
         if (syncImages != null) {
             prefs.syncImages = syncImages
         }
+        if (autoCaptureOnAppSwitch != null) {
+            prefs.autoCaptureOnAppSwitch = autoCaptureOnAppSwitch
+        }
         if (changedEnabled) {
             if (prefs.isEnabled && prefs.isConfigured) {
                 SyncRuntime.startOrRestart(ctx)
@@ -175,6 +184,7 @@ internal object SyncController {
         val prefs = SyncPrefs(ctx)
         val nextPass = prefs.regeneratePassphrase()
         SyncRepository.clear()
+        PendingOutbox.clear()
         if (prefs.isEnabled && prefs.isConfigured) {
             SyncRuntime.startOrRestart(ctx)
         }
@@ -189,6 +199,7 @@ internal object SyncController {
             val shouldClearHistory = prefs.applyPairing(cfg)
             if (shouldClearHistory) {
                 SyncRepository.clear()
+                PendingOutbox.clear()
             }
             SyncRuntime.startOrRestart(ctx)
             true
@@ -204,6 +215,7 @@ internal object SyncController {
         val prefs = SyncPrefs(ctx)
         prefs.clearPairing()
         SyncRepository.clear()
+        PendingOutbox.clear()
         SyncRuntime.stop(ctx)
         notifyStateChanged()
     }

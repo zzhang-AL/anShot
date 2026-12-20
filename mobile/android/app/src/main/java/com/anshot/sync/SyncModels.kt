@@ -328,6 +328,13 @@ object SyncRepository {
                 contentDigest = resolvedDigest,
                 secondaryDigest = resolvedSecondary
             )
+            // 同 ID 条目被正式图片替换（如 pending_*.jpg -> <blobId>.jpg）时立即清理旧图，避免孤儿文件滞留磁盘
+            if (prev?.localImagePath != null &&
+                merged.localImagePath != null &&
+                prev.localImagePath != merged.localImagePath
+            ) {
+                runCatching { File(prev.localImagePath).delete() }
+            }
             // 同内容去重：若仓库中已有不同 ID 但内容完全一致的旧条目，先移除旧重复项再写入最新状态
             if (resolvedDigest.isNotEmpty() || resolvedSecondary.isNotEmpty()) {
                 val dupKeys = itemsMap.entries

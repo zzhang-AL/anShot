@@ -18,15 +18,16 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * 可选通知栏保活外壳（默认不启动，绝不在手机状态栏常驻图标）。
+ * 24/7 常驻保活前台服务（默认开启，静默低打扰，无声无震动无横幅）：
  *
- * 所有同步引擎与推送能力均已下沉至零通知的 SyncRuntime；
- * 仅当用户在设置中手动开启「通知栏保活」时，本服务才挂载极低存在感（IMPORTANCE_MIN）通知。
+ * - 使用 Android 14–16 `specialUse` 前台服务类型，彻底解除 `dataSync` 6 小时/24 小时硬超时与开机启动限制；
+ * - 升级为静默 `IMPORTANCE_LOW` 渠道 + `setOngoing(true)`，使进程稳居前台保活优先级，防止系统冻结 WebSocket；
+ * - 监听 `onTaskRemoved` 自动调度 `SyncWatchdog` 自愈，多任务划卡后仍可恢复后台同步。
  */
 class SyncForegroundService : Service() {
 
     companion object {
-        const val CHANNEL_ID = "anshot_sync_silent_keeper_v2"
+        const val CHANNEL_ID = "anshot_sync_keeper_v3"
         const val NOTIFICATION_ID = 1001
 
         const val ACTION_START_KEEPER = "com.anshot.sync.ACTION_START_KEEPER"
@@ -36,9 +37,16 @@ class SyncForegroundService : Service() {
 
         private const val STOP_CONFIRM_WINDOW_MS = 5_000L
 
-        fun startNotificationKeeper(context: Context) {
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun startNotificationKeeper(context: Context): Boolean {
             val intent = Intent(context, SyncForegroundService::class.java).setAction(ACTION_START_KEEPER)
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            return runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            }.getOrDefault(false)
         }
 
         fun stopNotificationKeeper(context: Context) {
@@ -48,12 +56,39 @@ class SyncForegroundService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { SyncPrefs(applicationContext) }
+    private val notificationManager by lazy { getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }
+    private val openPendingIntent by lazy {
+        PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+    private val sendClipPendingIntent by lazy {
+        PendingIntent.getService(
+            this,
+            1,
+            Intent(this, SyncForegroundService::class.java).setAction(ACTION_CAPTURE_CLIPBOARD),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+    private val stopPendingIntent by lazy {
+        PendingIntent.getService(
+            this,
+            2,
+            Intent(this, SyncForegroundService::class.java).setAction(ACTION_STOP_ALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
     private var resetStopArmRunnable: Runnable? = null
+
     @Volatile
     private var lastNotifiedText: String? = null
 
     private val statusListener: () -> Unit = {
-        if (SyncPrefs(this).keepAliveNotification && !isStopArmed()) {
+        if (prefs.keepAliveNotification && !isStopArmed()) {
             updateNotification(resolveStatusNotificationText())
         }
     }
@@ -66,9 +101,16 @@ class SyncForegroundService : Service() {
         stopArmedAtMs != 0L && SystemClock.elapsedRealtime() - stopArmedAtMs <= STOP_CONFIRM_WINDOW_MS
 
     private fun resolveStatusNotificationText(): String {
-        val prefs = SyncPrefs(this)
-        val pres = StatusPresenter.present(SyncRepository.status, prefs.isEnabled, prefs.isConfigured)
-        return StatusPresenter.resolve(this, pres.title)
+        // 通知栏仅展示稳定连接态/设备数/待发数，剥离高频抖动的 rttMs，避免每轮心跳唤醒 SystemUI 重绘通知
+        val stableStatus = SyncRepository.status.copy(rttMs = null)
+        val pres = StatusPresenter.present(stableStatus, prefs.isEnabled, prefs.isConfigured)
+        val base = StatusPresenter.resolve(this, pres.title)
+        val pending = SyncRuntime.pendingOutboxCount()
+        return if (pending > 0) {
+            getString(R.string.notification_status_with_pending, base, pending)
+        } else {
+            base
+        }
     }
 
     private fun clearStopArmTimer() {
@@ -78,8 +120,10 @@ class SyncForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         ensureChannel()
         SyncRepository.addListener(statusListener)
+        PendingOutbox.addListener(statusListener)
         val initialText = resolveStatusNotificationText()
         lastNotifiedText = initialText
         startForegroundWithType(buildNotification(initialText))
@@ -103,7 +147,7 @@ class SyncForegroundService : Service() {
                     val task = Runnable {
                         if (stopArmedAtMs != 0L) {
                             stopArmedAtMs = 0L
-                            if (SyncPrefs(this).keepAliveNotification) {
+                            if (prefs.keepAliveNotification) {
                                 updateNotification(resolveStatusNotificationText())
                             }
                         }
@@ -114,7 +158,7 @@ class SyncForegroundService : Service() {
                 }
                 clearStopArmTimer()
                 stopArmedAtMs = 0L
-                SyncPrefs(this).isEnabled = false
+                prefs.isEnabled = false
                 SyncRuntime.stop(this)
                 SyncController.notifyStateChanged()
                 Toast.makeText(this, R.string.notification_paused, Toast.LENGTH_SHORT).show()
@@ -127,89 +171,95 @@ class SyncForegroundService : Service() {
                 val cap = Intent(this, ClipboardCaptureActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
                     .putExtra("force", true)
-                startActivity(cap)
+                runCatching { startActivity(cap) }
             }
 
             else -> {
-                if (!SyncPrefs(this).keepAliveNotification) {
+                if (!prefs.keepAliveNotification || !prefs.isEnabled || !prefs.isConfigured) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                SyncWatchdog.ensureScheduled(this)
                 SyncRuntime.startIfNeeded(this)
+                updateNotification(resolveStatusNotificationText())
             }
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (prefs.isEnabled && prefs.isConfigured && prefs.keepAliveNotification) {
+            SyncWatchdog.scheduleImmediateRecovery(applicationContext)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        isRunning = false
         clearStopArmTimer()
         SyncRepository.removeListener(statusListener)
+        PendingOutbox.removeListener(statusListener)
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15+ (targetSdk 36) 对 dataSync 前台服务施加 6h/24h 配额，超时必须立即自停防 RemoteServiceException 崩溃
         clearStopArmTimer()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf(startId)
+        if (prefs.isEnabled && prefs.isConfigured) {
+            SyncWatchdog.scheduleImmediateRecovery(applicationContext, delayMs = 3_000L)
+        }
     }
 
     private fun startForegroundWithType(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
 
     private fun updateNotification(statusText: String) {
-        // 通知正文未变时跳过重建 Notification 与 3 个 PendingIntent 及跨进程 NotificationManager IPC
         if (statusText == lastNotifiedText) return
         lastNotifiedText = statusText
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(statusText))
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(statusText))
     }
 
     private fun ensureChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        // 清理旧版 IMPORTANCE_LOW 渠道，彻底不留状态栏图标残留
+        val nm = notificationManager
         runCatching { nm.deleteNotificationChannel("anshot_sync_channel") }
+        runCatching { nm.deleteNotificationChannel("anshot_sync_silent_keeper_v2") }
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-        val ch = NotificationChannel(CHANNEL_ID, getString(R.string.notification_channel_name), NotificationManager.IMPORTANCE_MIN).apply {
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
             description = getString(R.string.notification_channel_desc)
             setShowBadge(false)
+            setSound(null, null)
+            enableLights(false)
+            enableVibration(false)
         }
         nm.createNotificationChannel(ch)
     }
 
     private fun buildNotification(statusText: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val sendClipIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, SyncForegroundService::class.java).setAction(ACTION_CAPTURE_CLIPBOARD),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this, 2,
-            Intent(this, SyncForegroundService::class.java).setAction(ACTION_STOP_ALL),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sync_tile)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(statusText)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setOngoing(true)
             .setSilent(true)
-            .setContentIntent(openIntent)
-            .addAction(0, getString(R.string.notification_action_sync_clip), sendClipIntent)
-            .addAction(0, getString(R.string.notification_action_pause), stopIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(openPendingIntent)
+            .addAction(0, getString(R.string.notification_action_sync_clip), sendClipPendingIntent)
+            .addAction(0, getString(R.string.notification_action_pause), stopPendingIntent)
             .build()
     }
 }

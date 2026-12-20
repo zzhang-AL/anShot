@@ -37,6 +37,7 @@ object SyncDeduplicator {
 
     private val lock = Any()
     private var persistence: StatePersistence? = null
+    private var lastPersistedState: PersistedState? = null
 
     /** 最近一次系统剪贴板已被处理（已推或已写远端）的指纹与剪贴板时间戳 */
     private var lastClipboardDigest: String = ""
@@ -58,7 +59,11 @@ object SyncDeduplicator {
     fun attachPersistence(store: StatePersistence?) {
         synchronized(lock) {
             persistence = store
-            if (store != null && lastClipboardDigest.isEmpty() && latestKnownDigest.isEmpty() && lastRemoteWrittenDigest.isEmpty()) {
+            if (store == null) {
+                lastPersistedState = null
+                return
+            }
+            if (lastClipboardDigest.isEmpty() && latestKnownDigest.isEmpty() && lastRemoteWrittenDigest.isEmpty()) {
                 val restored = runCatching { store.load() }.getOrNull()
                 if (restored != null) {
                     lastClipboardDigest = restored.lastClipboardDigest
@@ -66,6 +71,7 @@ object SyncDeduplicator {
                     lastRemoteWrittenDigest = restored.lastRemoteWrittenDigest
                     lastRemoteWrittenAtMs = restored.lastRemoteWrittenAtMs
                     latestKnownDigest = restored.latestKnownDigest
+                    lastPersistedState = restored
                 }
             }
         }
@@ -80,6 +86,8 @@ object SyncDeduplicator {
             lastRemoteWrittenAtMs = lastRemoteWrittenAtMs,
             latestKnownDigest = latestKnownDigest
         )
+        if (snapshot == lastPersistedState) return
+        lastPersistedState = snapshot
         runCatching { store.save(snapshot) }
     }
 
@@ -139,6 +147,29 @@ object SyncDeduplicator {
         synchronized(lock) {
             latestKnownDigest = topDigest
             persistLocked()
+        }
+    }
+
+    /**
+     * 仅基于系统剪贴板时间戳做零副作用短路判断：
+     * Android 12+ 可在不调用 `cm.primaryClip`（不触发系统「粘贴了剪贴板内容」提示、零正文 Binder 拷贝）的前提下，
+     * 先比对 `primaryClipDescription.timestamp`，时间戳未变化则立即跳过。
+     */
+    fun isClipboardTimestampUnchanged(clipTimestampMs: Long): Boolean {
+        if (clipTimestampMs <= 0L) return false
+        synchronized(lock) {
+            return lastClipboardTimestampMs > 0L && clipTimestampMs == lastClipboardTimestampMs
+        }
+    }
+
+    /** 记录已知且无需再推送的系统剪贴板时间戳（例如刚写入远端内容或跳过自身 FileProvider 图片后）。 */
+    fun recordClipboardTimestamp(clipTimestampMs: Long) {
+        if (clipTimestampMs <= 0L) return
+        synchronized(lock) {
+            if (lastClipboardTimestampMs != clipTimestampMs) {
+                lastClipboardTimestampMs = clipTimestampMs
+                persistLocked()
+            }
         }
     }
 
@@ -257,6 +288,7 @@ object SyncDeduplicator {
                 (rawClipboardDigest.isNotEmpty() && lastClipboardDigest == rawClipboardDigest)
             ) {
                 lastClipboardDigest = ""
+                lastClipboardTimestampMs = 0L
             }
             persistLocked()
         }

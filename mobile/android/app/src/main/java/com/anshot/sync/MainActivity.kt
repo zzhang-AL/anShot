@@ -55,6 +55,7 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * anShot 同步 · Android 原生旗舰客户端主界面：
@@ -106,6 +107,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
     private lateinit var axBanner: LinearLayout
+    private lateinit var axBannerText: TextView
     private lateinit var filterBar: LinearLayout
     private lateinit var searchBar: LinearLayout
     private lateinit var searchInput: EditText
@@ -158,6 +160,12 @@ class MainActivity : AppCompatActivity() {
 
     private var activeFilter: FilterTab = FilterTab.ALL
     private var axBannerDismissed: Boolean = false
+    @Volatile
+    private var cachedHealthReport: BackgroundHealthChecker.Report? = null
+    private val healthRefreshInFlight = AtomicBoolean(false)
+    private val healthRefreshPending = AtomicBoolean(false)
+    private var lastHealthKeepAlive: Boolean? = null
+    private var lastHealthAxConnected: Boolean? = null
     private var searchQuery: String = ""
     private var selectionMode: Boolean = false
     private var lastRenderedSelectionMode: Boolean = false
@@ -191,6 +199,7 @@ class MainActivity : AppCompatActivity() {
             pushImageViaBridge(uri, isManual = true, fromClipboard = false) { status ->
                 when (status) {
                     SyncEngine.PushStatus.SENT -> showFeedback(getString(R.string.push_image_sent))
+                    SyncEngine.PushStatus.QUEUED -> showFeedback(getString(R.string.push_queued))
                     SyncEngine.PushStatus.DUPLICATE -> showFeedback(getString(R.string.push_image_duplicate))
                     SyncEngine.PushStatus.OFFLINE -> showFeedback(getString(R.string.push_offline))
                     SyncEngine.PushStatus.FAILED -> showFeedback(getString(R.string.push_image_failed))
@@ -199,7 +208,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        refreshHealthReportAsync()
+    }
 
     private val installPermLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val pending = pendingInstallApk
@@ -327,6 +338,11 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         UiKit.applyExcludeFromRecents(this, latestSnapshot.hideFromRecents)
+        refreshHealthReportAsync()
+        if (latestSnapshot.isEnabled && latestSnapshot.isConfigured) {
+            val appCtx = applicationContext
+            bridgeIo.execute { runCatching { SyncRuntime.onDeviceAwake(appCtx, probeClipboard = false) } }
+        }
     }
 
     override fun onStop() {
@@ -395,8 +411,14 @@ class MainActivity : AppCompatActivity() {
             pendingExternalResumeSync = false
             val snap = latestSnapshot
             if (snap.isEnabled && snap.isConfigured) {
-                // 主线程只轻量读取 primaryClip，图片流暂存与 SHA-256 全部放入后台单次流完成
-                when (val payload = ClipboardBridge.readRawClipboardLightweight(this, skipOwnFileProvider = true)) {
+                // 主线程只轻量读取 primaryClip（先用时间戳零副作用短路，未复制新内容时不触发系统粘贴提示），图片流暂存与 SHA-256 全部放入后台单次流完成
+                when (
+                    val payload = ClipboardBridge.readRawClipboardLightweight(
+                        this,
+                        skipOwnFileProvider = true,
+                        allowTimestampShortCircuit = true
+                    )
+                ) {
                     is ClipboardBridge.LocalClipboardPayload.Text ->
                         pushTextViaBridge(payload.value, isManual = false, fromClipboard = true, clipTs = payload.clipTimestamp)
                     is ClipboardBridge.LocalClipboardPayload.ImageUri ->
@@ -541,6 +563,12 @@ class MainActivity : AppCompatActivity() {
         val ok = SyncController.applyPairing(this, cfg)
         renderState()
         if (ok) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                latestSnapshot.keepAliveNotification &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
             showFeedback(getString(R.string.pair_success))
         } else {
             showFeedback(getString(R.string.pair_save_failed))
@@ -553,6 +581,7 @@ class MainActivity : AppCompatActivity() {
     private fun showPushStatusFeedback(status: SyncEngine.PushStatus, successMsg: String) {
         when (status) {
             SyncEngine.PushStatus.SENT -> showFeedback(successMsg)
+            SyncEngine.PushStatus.QUEUED -> showFeedback(getString(R.string.push_queued))
             SyncEngine.PushStatus.DUPLICATE -> showFeedback(getString(R.string.push_duplicate))
             SyncEngine.PushStatus.OFFLINE -> showFeedback(getString(R.string.push_offline))
             SyncEngine.PushStatus.FAILED -> showFeedback(getString(R.string.push_failed))
@@ -622,7 +651,10 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun openSettingsSheet(autoStartDownload: AppUpdateManager.ReleaseInfo? = null) {
+    private fun openSettingsSheet(
+        autoStartDownload: AppUpdateManager.ReleaseInfo? = null,
+        openBackgroundGroup: Boolean = false
+    ) {
         latestSnapshot = SyncController.fetchSnapshot(this)
         SettingsSheet.show(
             activity = this,
@@ -660,7 +692,8 @@ class MainActivity : AppCompatActivity() {
             },
             onStateChanged = { scheduleAsyncSnapshotRefresh() },
             onFeedback = { showFeedback(it) },
-            autoStartDownload = autoStartDownload
+            autoStartDownload = autoStartDownload,
+            openBackgroundGroup = openBackgroundGroup
         )
     }
 
@@ -739,28 +772,66 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun isAccessibilityEnabled(): Boolean {
-        val expected = "$packageName/${ClipboardAccessibilityService::class.java.name}"
-        val enabledServices = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            ?: return false
-        return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
-    }
+    private fun isAccessibilityEnabled(): Boolean =
+        cachedHealthReport?.clipboardAutoCaptureReady ?: ClipboardAccessibilityService.isConnected
 
     /**
-     * 「复制后自动同步」前置说明：先讲清只在你点复制时读剪贴板，确认后才跳系统无障碍设置页。
+     * 在后台单线程执行系统权限/无障碍健康体检（避免在 UI 渲染热路径触发多次跨进程 Binder/ContentProvider IPC），
+     * 合并高频触发后将结果缓存至 `cachedHealthReport` 并轻刷新顶部提醒横幅。
      */
-    private fun promptEnableAutoCopy() {
+    private fun refreshHealthReportAsync() {
         if (isFinishing || isDestroyed) return
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.settings_auto_copy_explain_title)
-            .setMessage(R.string.settings_auto_copy_explain_body)
-            .setPositiveButton(R.string.settings_auto_copy_explain_go) { _, _ ->
-                suppressNextResumeClipboardSync = true
-                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                    .onFailure { showFeedback(getString(R.string.settings_open_accessibility_failed)) }
+        if (!healthRefreshInFlight.compareAndSet(false, true)) {
+            healthRefreshPending.set(true)
+            return
+        }
+        val appCtx = applicationContext
+        val actRef = WeakReference(this)
+        runCatching {
+            bridgeIo.execute {
+                try {
+                    do {
+                        healthRefreshPending.set(false)
+                        val report = BackgroundHealthChecker.inspect(appCtx)
+                        val act = actRef.get() ?: break
+                        act.cachedHealthReport = report
+                        act.toastHandler.post { act.onHealthReportReady(report) }
+                    } while (healthRefreshPending.get() && actRef.get()?.let { !it.isFinishing && !it.isDestroyed } == true)
+                } finally {
+                    healthRefreshInFlight.set(false)
+                    if (healthRefreshPending.getAndSet(false)) {
+                        actRef.get()?.toastHandler?.post { actRef.get()?.refreshHealthReportAsync() }
+                    }
+                }
             }
-            .setNegativeButton(R.string.common_cancel, null)
-            .show()
+        }.onFailure {
+            healthRefreshInFlight.set(false)
+            healthRefreshPending.set(false)
+        }
+    }
+
+    private fun onHealthReportReady(report: BackgroundHealthChecker.Report) {
+        if (isFinishing || isDestroyed || !::axBanner.isInitialized) return
+        applyHealthBanner(latestSnapshot, report)
+    }
+
+    private fun applyHealthBanner(snap: SyncController.Snapshot, healthReport: BackgroundHealthChecker.Report?) {
+        if (!snap.isConfigured || !snap.isEnabled || healthReport == null) {
+            axBanner.visibility = View.GONE
+            return
+        }
+        val isZombieAx = healthReport.accessibilityState == BackgroundHealthChecker.AccessibilityState.ZOMBIE_ENABLED_NOT_RUNNING &&
+            !healthReport.directBgClipboardGranted
+        // 僵尸无障碍异常态即便用户曾关闭横幅也要提醒修复；常规未配置态遵循用户暂不提醒偏好
+        val showHealthBanner = isZombieAx || (!axBannerDismissed && !healthReport.isFullyReady)
+        axBanner.visibility = if (showHealthBanner) View.VISIBLE else View.GONE
+        if (showHealthBanner) {
+            axBannerText.text = if (isZombieAx) {
+                getString(R.string.bg_banner_zombie)
+            } else {
+                getString(R.string.bg_banner_missing, healthReport.missingEssentialCount)
+            }
+        }
     }
 
     /**
@@ -966,8 +1037,16 @@ class MainActivity : AppCompatActivity() {
         }
         statusText.text = StatusPresenter.resolve(this, pres.pill)
 
-        val showAx = snap.isEnabled && !axBannerDismissed && !isAccessibilityEnabled()
-        axBanner.visibility = if (showAx) View.VISIBLE else View.GONE
+        applyHealthBanner(snap, cachedHealthReport)
+        val axConnectedNow = ClipboardAccessibilityService.isConnected
+        if (cachedHealthReport == null ||
+            lastHealthKeepAlive != snap.keepAliveNotification ||
+            lastHealthAxConnected != axConnectedNow
+        ) {
+            lastHealthKeepAlive = snap.keepAliveNotification
+            lastHealthAxConnected = axConnectedNow
+            refreshHealthReportAsync()
+        }
 
         if (lastRenderedFilterTab != activeFilter) {
             lastRenderedFilterTab = activeFilter
@@ -1565,7 +1644,7 @@ class MainActivity : AppCompatActivity() {
                 setImageResource(R.drawable.ic_bolt)
                 imageTintList = ColorStateList.valueOf(UiKit.color(this@MainActivity, R.color.status_warn))
             })
-            addView(TextView(this@MainActivity).apply {
+            axBannerText = TextView(this@MainActivity).apply {
                 text = getString(R.string.settings_auto_copy_sub)
                 textSize = 12.5f
                 typeface = Typography.medium
@@ -1575,7 +1654,8 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = UiKit.dp(this@MainActivity, 8)
                 }
-            })
+            }
+            addView(axBannerText)
             addView(
                 UiKit.makeCircleIconButton(
                     this@MainActivity,
@@ -1594,7 +1674,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 clearComposerFocus(hideKeyboard = true)
-                promptEnableAutoCopy()
+                openSettingsSheet(openBackgroundGroup = true)
             }
         }
         middleCol.addView(axBanner)
@@ -2272,7 +2352,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pushTextViaBridge(text, isManual = true) { status ->
-            if (status == SyncEngine.PushStatus.SENT || status == SyncEngine.PushStatus.DUPLICATE) {
+            if (status == SyncEngine.PushStatus.SENT ||
+                status == SyncEngine.PushStatus.QUEUED ||
+                status == SyncEngine.PushStatus.DUPLICATE
+            ) {
                 composerInput.setText("")
             }
             renderState()

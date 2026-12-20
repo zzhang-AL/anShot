@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.PowerManager
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
@@ -42,12 +43,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class SyncEngine(internal val appContext: Context) {
 
+    companion object {
+        /** 亮屏交互态单一应用层心跳周期（秒）：远低于服务端 90s ReadDeadline，兼顾实时 RTT 与断线感知。 */
+        internal const val HEARTBEAT_INTERACTIVE_SEC = 25L
+        /** 息屏待机态单一应用层心跳周期（秒）：显著减少蜂窝/Wi-Fi 基带唤醒，仍远低于服务端 90s ReadDeadline。 */
+        internal const val HEARTBEAT_IDLE_SEC = 55L
+        /** 心跳 ping 发出后最大等待入站帧超时（毫秒），超时即判定为移动网络半开僵尸连接并立即自愈。 */
+        internal const val PONG_TIMEOUT_MS = 12_000L
+        /** 亮屏态发送前判定长连接疑似半开僵尸的静默阈值（毫秒）。 */
+        internal const val STALE_SOCKET_INTERACTIVE_MS = 35_000L
+        /** 息屏态发送前判定长连接疑似半开僵尸的静默阈值（毫秒），与 55s 心跳对齐避免误判。 */
+        internal const val STALE_SOCKET_IDLE_MS = 65_000L
+    }
+
     internal val prefs = SyncPrefs(appContext)
     // 图片持久化至私有 filesDir/sync_images，避免覆盖升级或系统清理 cacheDir 导致历史图片丢失（仍受 50 条上限淘汰控制）
     internal val imageCacheDir = File(appContext.filesDir, "sync_images").apply { mkdirs() }
 
     init {
         SyncRepository.attachStorage(File(appContext.filesDir, "sync_history.json"))
+        PendingOutbox.attachStorage(
+            File(appContext.filesDir, "sync_outbox.json"),
+            File(appContext.filesDir, "outbox_images")
+        )
         SyncDeduplicator.attachPersistence(object : SyncDeduplicator.StatePersistence {
             override fun load(): SyncDeduplicator.PersistedState = prefs.loadDeduplicatorState()
             override fun save(state: SyncDeduplicator.PersistedState) = prefs.saveDeduplicatorState(state)
@@ -72,14 +90,20 @@ class SyncEngine(internal val appContext: Context) {
         })
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        // 关闭 OkHttp 独立协议 pingInterval，统一收口到自适应单应用层心跳（亮屏 25s / 息屏 55s），减少 >65% 射频唤醒
         .build()
 
     internal val defaultHttpClient: OkHttpClient = client.newBuilder()
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
-        .pingInterval(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    internal val defaultFastLanClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(450, TimeUnit.MILLISECONDS)
+        .writeTimeout(1200, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .callTimeout(2200, TimeUnit.MILLISECONDS)
         .build()
 
     internal val lanClientCacheLock = Any()
@@ -87,6 +111,7 @@ class SyncEngine(internal val appContext: Context) {
     internal var cachedLocalWifiIp: String? = null
     internal var cachedLanClient: OkHttpClient? = null
     internal var cachedLanHttpClient: OkHttpClient? = null
+    internal var cachedLanFastClient: OkHttpClient? = null
     internal var cachedLanRouteAtMs: Long = 0L
 
     internal fun invalidateLanClientCache() {
@@ -95,6 +120,7 @@ class SyncEngine(internal val appContext: Context) {
             cachedLocalWifiIp = null
             cachedLanClient = null
             cachedLanHttpClient = null
+            cachedLanFastClient = null
             cachedLanRouteAtMs = 0L
         }
     }
@@ -125,7 +151,14 @@ class SyncEngine(internal val appContext: Context) {
                             .readTimeout(15, TimeUnit.SECONDS)
                             .writeTimeout(15, TimeUnit.SECONDS)
                             .callTimeout(20, TimeUnit.SECONDS)
-                            .pingInterval(0, TimeUnit.MILLISECONDS)
+                            .build()
+                    }
+                    cachedLanFastClient = cachedLanClient?.let {
+                        it.newBuilder()
+                            .connectTimeout(450, TimeUnit.MILLISECONDS)
+                            .writeTimeout(1200, TimeUnit.MILLISECONDS)
+                            .readTimeout(1500, TimeUnit.MILLISECONDS)
+                            .callTimeout(2200, TimeUnit.MILLISECONDS)
                             .build()
                     }
                 }
@@ -149,12 +182,27 @@ class SyncEngine(internal val appContext: Context) {
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
-            .pingInterval(0, TimeUnit.MILLISECONDS)
             .build()
     }
 
+    internal fun fastLanClientForUrl(baseUrl: String): OkHttpClient {
+        val base = clientForUrl(baseUrl)
+        if (base === client) return defaultFastLanClient
+        synchronized(lanClientCacheLock) {
+            val cached = cachedLanFastClient
+            if (cached != null && base === cachedLanClient) return cached
+        }
+        return base.newBuilder()
+            .connectTimeout(450, TimeUnit.MILLISECONDS)
+            .writeTimeout(1200, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .callTimeout(2200, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    // 保活时长 70s > 息屏 55s 单心跳周期，避免息屏每 55s 销毁并重建定时器线程；停止同步时自动回收
     internal val scheduler = ScheduledThreadPoolExecutor(1).apply {
-        setKeepAliveTime(30L, TimeUnit.SECONDS)
+        setKeepAliveTime(70L, TimeUnit.SECONDS)
         allowCoreThreadTimeOut(true)
         removeOnCancelPolicy = true
     }
@@ -187,6 +235,23 @@ class SyncEngine(internal val appContext: Context) {
 
     @Volatile
     internal var wsOpened = false
+
+    @Volatile
+    internal var lastInboundAtMs: Long = 0L
+
+    @Volatile
+    internal var pendingPingSentAtMs: Long = 0L
+
+    @Volatile
+    internal var isScreenInteractive: Boolean =
+        runCatching { (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive }.getOrNull() ?: true
+
+    @Volatile
+    internal var activeWsUseFallback: Boolean = false
+
+    internal val heartbeatLock = Any()
+
+    internal val outboxFlushing = AtomicBoolean(false)
 
     @Volatile
     internal var lastActiveRoomId: String = ""
@@ -472,9 +537,10 @@ class SyncEngine(internal val appContext: Context) {
         activeConfigSignature = configSig
         val keys = AnShotCrypto.deriveKeys(prefs.passphrase)
         if (lastActiveRoomId.isNotEmpty() && lastActiveRoomId != keys.roomID) {
-            // 切换房间或更换口令时彻底清理旧房间的墓碑与去重状态，严防跨房间串写删除墓碑
+            // 切换房间或更换口令时彻底清理旧房间的墓碑、待发队列与去重状态，严防跨房间串写
             recentDeletedAtMs.clear()
             syncedTimestampById.clear()
+            PendingOutbox.clear()
             synchronized(seenSet) {
                 seenSet.clear()
                 seenKeys.clear()
@@ -555,17 +621,32 @@ class SyncEngine(internal val appContext: Context) {
                 seenSet.remove(seenKeys.removeFirst())
             }
         }
+        val now = System.currentTimeMillis()
+        verifiedPeerLanEndpoints.entries.removeIf { now - it.value.first >= 90_000L }
         ioExecutor.execute {
             runCatching { pruneOrphanImageFiles() }
         }
     }
 
     internal fun pruneOrphanImageFiles() {
-        val activePaths = SyncRepository.activeImagePaths()
-        val files = imageCacheDir.listFiles() ?: return
         val cutoff = System.currentTimeMillis() - 10 * 60_000L
-        for (f in files) {
+        val activePaths = SyncRepository.activeImagePaths()
+        imageCacheDir.listFiles()?.forEach { f ->
             if (f.absolutePath !in activePaths && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
+        // 清理异常闪退遗留的剪贴板暂存临时文件与离线队列孤儿图片
+        val stageDir = File(appContext.cacheDir, "clip_stage")
+        stageDir.listFiles()?.forEach { f ->
+            if (f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
+        val outboxDir = File(appContext.filesDir, "outbox_images")
+        val activeOutboxPaths = PendingOutbox.activeImagePaths()
+        outboxDir.listFiles()?.forEach { f ->
+            if (f.absolutePath !in activeOutboxPaths && f.lastModified() < cutoff) {
                 runCatching { f.delete() }
             }
         }
@@ -723,17 +804,146 @@ class SyncEngine(internal val appContext: Context) {
 
     enum class PushStatus {
         SENT,
+        QUEUED,
         DUPLICATE,
         OFFLINE,
         FAILED
     }
 
+    /**
+     * 亮屏 / 解锁 / Doze 退出 / 看门狗唤醒时主动探测 WebSocket 活性：
+     * - 若连接已断则零退避立刻重连；
+     * - 若连接超过 10 秒未收到任何帧，立即发 ping 并在 4 秒后验活，无 pong 立刻踢掉半开僵尸连接重连；
+     * - 若连接健康则直接尝试补发离线待发队列。
+     */
+    fun onDeviceAwake() {
+        if (!prefs.isEnabled || !prefs.isConfigured) return
+        if (!running) {
+            start(forceRestart = false)
+            return
+        }
+        val currentWs = ws
+        val closedToken = currentWsClosed
+        if (currentWs != null && wsOpened && closedToken != null && !closedToken.get()) {
+            val now = System.currentTimeMillis()
+            if (lastInboundAtMs == 0L || (now - lastInboundAtMs) >= 10_000L) {
+                val pingAt = now
+                pendingPingSentAtMs = pingAt
+                val sent = runCatching {
+                    currentWs.send(JSONObject().put("type", "ping").put("ts", pingAt).toString())
+                }.getOrDefault(false)
+                if (!sent) {
+                    if (closedToken.compareAndSet(false, true)) {
+                        runCatching { currentWs.cancel() }
+                        scheduleReconnect(failedOnFallback = usingFallback, errorCode = SyncErrorCode.NETWORK)
+                    }
+                    return
+                }
+                scheduler.schedule({
+                    if (!running || closedToken.get()) return@schedule
+                    if (lastInboundAtMs < pingAt && ws === currentWs) {
+                        if (closedToken.compareAndSet(false, true)) {
+                            runCatching { currentWs.cancel() }
+                            scheduleReconnect(failedOnFallback = usingFallback, errorCode = SyncErrorCode.NETWORK)
+                        }
+                    } else if (wsOpened) {
+                        flushPendingOutboxAsync()
+                    }
+                }, 4L, TimeUnit.SECONDS)
+            } else {
+                flushPendingOutboxAsync()
+            }
+            return
+        }
+        if (!lanDiscoveryInFlight) {
+            reconnectAttempt = 0
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            if (activeBaseUrl().isNotEmpty()) {
+                openWebSocket()
+            } else if (isDecentralizedLanMode() && LanDiscoveryHelper.isWifiTransportActive(appContext)) {
+                triggerLanAutoDiscoveryAsync(
+                    fallbackDelaySec = 6L,
+                    fallbackOnMiss = hasFallbackConfigured(),
+                    errorCode = SyncErrorCode.NONE,
+                    keepLocalReadyOnMiss = hasLocalRelayRunning()
+                )
+            }
+        }
+    }
+
+
+    /**
+     * 屏幕亮灭切换时动态调整单应用层心跳周期（亮屏 25s / 息屏 55s）：
+     * 仅在状态真正变化且主 WebSocket 已打开时平滑重排定时器，使用独立 heartbeatLock 避免与引擎主锁死锁。
+     */
+    fun onScreenStateChanged(interactive: Boolean) {
+        val changed = (isScreenInteractive != interactive)
+        isScreenInteractive = interactive
+        if (!changed || !running || !wsOpened) return
+        val currentWs = ws ?: return
+        val closedToken = currentWsClosed ?: return
+        if (closedToken.get()) return
+        scheduleHeartbeat(currentWs, closedToken, activeWsUseFallback)
+    }
+
+    internal fun cancelHeartbeat() {
+        synchronized(heartbeatLock) {
+            heartbeatFuture?.cancel(false)
+            heartbeatFuture = null
+        }
+    }
+
+    internal fun scheduleHeartbeat(
+        webSocket: WebSocket,
+        wsClosedToken: AtomicBoolean,
+        useFb: Boolean
+    ) {
+        val intervalSec = if (isScreenInteractive) HEARTBEAT_INTERACTIVE_SEC else HEARTBEAT_IDLE_SEC
+        synchronized(heartbeatLock) {
+            heartbeatFuture?.cancel(false)
+            heartbeatFuture = null
+            if (!running || wsClosedToken.get()) return
+            heartbeatFuture = scheduler.scheduleWithFixedDelay({
+                if (!running || wsClosedToken.get()) return@scheduleWithFixedDelay
+                val now = System.currentTimeMillis()
+                val lastPing = pendingPingSentAtMs
+                // 超过 12 秒未收到任何入站帧（含上一轮 pong），判定为移动网络半开僵尸连接并立即自愈重连
+                if (lastPing > 0L && lastInboundAtMs < lastPing && (now - lastPing) >= PONG_TIMEOUT_MS) {
+                    if (wsClosedToken.compareAndSet(false, true)) {
+                        runCatching { webSocket.cancel() }
+                        scheduleReconnect(failedOnFallback = useFb, errorCode = SyncErrorCode.NETWORK)
+                    }
+                    return@scheduleWithFixedDelay
+                }
+                pendingPingSentAtMs = now
+                sendJson(JSONObject().put("type", "ping").put("ts", now))
+                // 顺路给局域网副连捎带一次保活 ping（零额外定时器、零额外射频唤醒）
+                if (extraLanPeers.isNotEmpty()) {
+                    val peerPing = JSONObject().put("type", "ping").put("ts", now).toString()
+                    for (peer in extraLanPeers.values) {
+                        if (peer.opened) {
+                            runCatching { peer.ws?.send(peerPing) }
+                        }
+                    }
+                }
+                if (useFb) {
+                    if (isServerCentricMode()) {
+                        probePrimaryServerFailbackIfNeeded(force = false, minIntervalMs = 30_000L)
+                    } else if (LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl) &&
+                        LanDiscoveryHelper.isWifiTransportActive(appContext)
+                    ) {
+                        probeLanFailbackIfNeeded(force = false, minIntervalMs = 45_000L)
+                    }
+                }
+            }, intervalSec, intervalSec, TimeUnit.SECONDS)
+        }
+    }
 
     internal fun stopInternal(resetStatus: Boolean) {
         running = false
         activeConfigSignature = ""
-        heartbeatFuture?.cancel(false)
-        heartbeatFuture = null
+        cancelHeartbeat()
         reconnectFuture?.cancel(false)
         reconnectFuture = null
         currentWsClosed?.set(true)
@@ -741,6 +951,8 @@ class SyncEngine(internal val appContext: Context) {
         ws?.close(1000, "stopped")
         ws = null
         wsOpened = false
+        lastInboundAtMs = 0L
+        pendingPingSentAtMs = 0L
         outboundPeerDeviceId = ""
         outboundReportedPeers = 1
         synchronized(lanMeshLock) {
@@ -778,13 +990,14 @@ class SyncEngine(internal val appContext: Context) {
         val keys = activeKeys ?: return
         reconnectFuture?.cancel(false)
         reconnectFuture = null
-        heartbeatFuture?.cancel(false)
-        heartbeatFuture = null
+        cancelHeartbeat()
         currentWsClosed?.set(true)
         currentWsClosed = null
         ws?.cancel()
         ws = null
         wsOpened = false
+        lastInboundAtMs = 0L
+        pendingPingSentAtMs = 0L
         outboundPeerDeviceId = ""
         outboundReportedPeers = 1
 
@@ -836,29 +1049,19 @@ class SyncEngine(internal val appContext: Context) {
                 if (wsClosedToken.get()) return
                 ws = webSocket
                 wsOpened = true
+                lastInboundAtMs = System.currentTimeMillis()
+                pendingPingSentAtMs = 0L
                 reconnectAttempt = 0
                 if (!useFb && LanDiscoveryHelper.isPrivateLanUrl(base)) {
                     prefs.recordLearnedLanEndpoints(emptyList(), activeUrl = base)
                 }
-                heartbeatFuture?.cancel(false)
-                heartbeatFuture = scheduler.scheduleWithFixedDelay({
-                    if (running && !wsClosedToken.get()) {
-                        sendJson(JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
-                        if (useFb) {
-                            if (isServerCentricMode()) {
-                                probePrimaryServerFailbackIfNeeded(force = false, minIntervalMs = 30_000L)
-                            } else if (LanDiscoveryHelper.isPrivateLanUrl(prefs.serverUrl) &&
-                                LanDiscoveryHelper.isWifiTransportActive(appContext)
-                            ) {
-                                probeLanFailbackIfNeeded(force = false, minIntervalMs = 45_000L)
-                            }
-                        }
-                    }
-                }, 25, 25, TimeUnit.SECONDS)
+                activeWsUseFallback = useFb
+                scheduleHeartbeat(webSocket, wsClosedToken, useFb)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (wsClosedToken.get()) return
+                lastInboundAtMs = System.currentTimeMillis()
                 handleInboundMessage(text, useFb)
             }
 
@@ -887,8 +1090,7 @@ class SyncEngine(internal val appContext: Context) {
         errorCode: SyncErrorCode = SyncErrorCode.NETWORK
     ) {
         if (!running) return
-        heartbeatFuture?.cancel(false)
-        heartbeatFuture = null
+        cancelHeartbeat()
         ws = null
         wsOpened = false
         outboundPeerDeviceId = ""

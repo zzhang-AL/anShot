@@ -108,11 +108,18 @@ class SyncPrefs(context: Context) {
             sp.edit().putBoolean("sync_images", value).commit()
         }
 
-    /** 可选通知栏保活开关（默认关闭，绝不在状态栏常驻图标；仅易杀后台机型按需开启）。 */
+    /** 常驻保活前台通知开关（默认开启，使用静默低打扰渠道防止系统冻结或清理后台同步进程）。 */
     var keepAliveNotification: Boolean
-        get() = sp.getBoolean("keep_alive_notification", false)
+        get() = sp.getBoolean("keep_alive_notification", true)
         set(value) {
             sp.edit().putBoolean("keep_alive_notification", value).commit()
+        }
+
+    /** 切换应用时是否静默补采一次剪贴板（专治无「复制」文字按钮的自定义 WebView/Flutter/小程序）。 */
+    var autoCaptureOnAppSwitch: Boolean
+        get() = sp.getBoolean("auto_capture_on_app_switch", true)
+        set(value) {
+            sp.edit().putBoolean("auto_capture_on_app_switch", value).commit()
         }
 
     /** 是否在系统最近任务（后台多任务列表）中隐藏本应用卡片。 */

@@ -37,6 +37,66 @@ import java.util.concurrent.atomic.AtomicBoolean
  * SyncEngine 数据平面扩展：本地文本/图片推送、入站信封解密应用、Blob 传输、Manifest 差集对账与 EXIF 图片压缩。
  */
 
+private val LINK_REGEX = Regex("""^https?://\S+$""", RegexOption.IGNORE_CASE)
+private val HEX_COLOR_REGEX = Regex("""^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$""")
+private val RGB_COLOR_REGEX = Regex(
+    """^rgba?\(\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*,\s*\d{1,3}%?(\s*,\s*[\d.]+%?)?\s*\)$""",
+    RegexOption.IGNORE_CASE
+)
+private val WHITESPACE_REGEX = Regex("""\s+""")
+private val SAFE_FILENAME_ID_REGEX = Regex("""[^a-zA-Z0-9_-]""")
+
+private data class PreparedTextEnvelope(
+    val kind: String,
+    val title: String,
+    val isColor: Boolean,
+    val envelope: JSONObject
+)
+
+private fun SyncEngine.buildEncryptedTextEnvelope(
+    id: String,
+    text: String,
+    digest: String,
+    createdAtMs: Long,
+    keys: AnShotCrypto.DerivedKeys
+): PreparedTextEnvelope {
+    val isLink = LINK_REGEX.matches(text)
+    val isHexColor = HEX_COLOR_REGEX.matches(text)
+    val isRgbColor = !isHexColor && RGB_COLOR_REGEX.matches(text)
+    val isColor = isHexColor || isRgbColor
+    val kind = when {
+        isLink -> "link"
+        isColor -> "color"
+        else -> "text"
+    }
+    val title = text.replace(WHITESPACE_REGEX, " ").take(80)
+    val payload = JSONObject()
+        .put("v", 1)
+        .put("id", id)
+        .put("kind", kind)
+        .put("title", title)
+        .put("textContent", text)
+        .put("sourceAppName", prefs.deviceName)
+        .put("colorHex", if (isHexColor) text.uppercase(Locale.ROOT) else "")
+        .put("contentHash", digest)
+        .put("isPinned", false)
+        .put("isFavorite", false)
+        .put("createdAtMs", createdAtMs)
+        .put("lastUsedAtMs", createdAtMs)
+    val encryptedPayload = AnShotCrypto.encryptStringBase64(payload.toString(), keys.aesKeyBytes)
+    val env = JSONObject()
+        .put("id", id)
+        .put("room", keys.roomID)
+        .put("originDeviceId", prefs.deviceId)
+        .put("originDeviceName", prefs.deviceName)
+        .put("platform", "android")
+        .put("op", "upsert")
+        .put("encrypted", true)
+        .put("payload", encryptedPayload)
+        .put("createdAt", createdAtMs)
+    return PreparedTextEnvelope(kind = kind, title = title, isColor = isColor, envelope = env)
+}
+
 internal fun SyncEngine.handleLocalRelayInboundEnvelope(env: JSONObject, senderDeviceId: String = "") {
     val keys = activeKeys ?: return
     if (!running) return
@@ -89,8 +149,11 @@ fun SyncEngine.pushLocalText(
     onResult: ((SyncEngine.PushStatus) -> Unit)? = null
 ): SyncDeduplicator.OutgoingDecision {
     val text = SyncDeduplicator.normalizeText(rawText)
-    val keys = activeKeys
-    if (text.isEmpty() || !running || keys == null) {
+    if (text.isEmpty()) {
+        onResult?.invoke(SyncEngine.PushStatus.DUPLICATE)
+        return SyncDeduplicator.OutgoingDecision.SKIP_DUPLICATE
+    }
+    if (!prefs.isEnabled || !prefs.isConfigured) {
         onResult?.invoke(SyncEngine.PushStatus.OFFLINE)
         return SyncDeduplicator.OutgoingDecision.SKIP_DUPLICATE
     }
@@ -107,86 +170,70 @@ fun SyncEngine.pushLocalText(
     }
 
     ioExecutor.execute {
-        val ok = runCatching {
-            // 若历史记录中已存在相同内容，复用原条目 ID 置顶更新，避免两端堆积重复条目
-            val id = SyncRepository.findIdByContentDigest(digest) ?: UUID.randomUUID().toString()
-            val now = System.currentTimeMillis()
-            val isLink = Regex("""^https?://\S+$""", RegexOption.IGNORE_CASE).matches(text)
-            val isHexColor = Regex("""^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$""").matches(text)
-            val isRgbColor = Regex("""^rgba?\(\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*,\s*\d{1,3}%?(\s*,\s*[\d.]+%?)?\s*\)$""", RegexOption.IGNORE_CASE).matches(text)
-            val isColor = isHexColor || isRgbColor
-            val kind = when {
-                isLink -> "link"
-                isColor -> "color"
-                else -> "text"
-            }
-            val title = text.replace(Regex("""\s+"""), " ").take(80)
-            val normalizedColorHex = if (isHexColor) text.uppercase() else ""
-            val payload = JSONObject()
-                .put("v", 1)
-                .put("id", id)
-                .put("kind", kind)
-                .put("title", title)
-                .put("textContent", text)
-                .put("sourceAppName", prefs.deviceName)
-                .put("colorHex", normalizedColorHex)
-                .put("contentHash", digest)
-                .put("isPinned", false)
-                .put("isFavorite", false)
-                .put("createdAtMs", now)
-                .put("lastUsedAtMs", now)
+        val keys = activeKeys ?: runCatching { AnShotCrypto.deriveKeys(prefs.passphrase) }.getOrNull()
+        val id = SyncRepository.findIdByContentDigest(digest) ?: UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val isLink = LINK_REGEX.matches(text)
+        val isHexColor = HEX_COLOR_REGEX.matches(text)
+        val isRgbColor = !isHexColor && RGB_COLOR_REGEX.matches(text)
+        val isColor = isHexColor || isRgbColor
+        val kind = when {
+            isLink -> "link"
+            isColor -> "color"
+            else -> "text"
+        }
+        val title = text.replace(WHITESPACE_REGEX, " ").take(80)
 
-            val encryptedPayload = AnShotCrypto.encryptStringBase64(payload.toString(), keys.aesKeyBytes)
-            val env = JSONObject()
-                .put("id", id)
-                .put("room", keys.roomID)
-                .put("originDeviceId", prefs.deviceId)
-                .put("originDeviceName", prefs.deviceName)
-                .put("platform", "android")
-                .put("op", "upsert")
-                .put("encrypted", true)
-                .put("payload", encryptedPayload)
-                .put("createdAt", now)
-
-            recentDeletedAtMs.remove(id.trim().lowercase(Locale.ROOT))
-            recordSyncedTimestamp(id, now)
-            if (!transmitEnvelope(env, keys)) {
-                return@runCatching false
-            }
-            if (prefs.allowShortcutLatestSync) {
-                publishShortcutLatestSnapshot(
-                    keys = keys,
-                    contentType = "text/plain; charset=utf-8",
-                    body = text.toByteArray(Charsets.UTF_8)
-                )
-            }
-            SyncRepository.upsert(
-                SyncedItem(
-                    id = id,
-                    seq = prefs.lastSeq + 1,
-                    kind = kind,
-                    title = title,
-                    textContent = text,
-                    sourceAppName = prefs.deviceName,
-                    colorHex = if (isColor) text else "",
-                    blobId = "",
-                    imageMime = "",
-                    localImagePath = null,
-                    isPinned = false,
-                    isFavorite = false,
-                    createdAtMs = now,
-                    lastUsedAtMs = now,
-                    contentDigest = digest
-                )
-            )
-            true
-        }.getOrDefault(false)
-
-        if (!ok) {
-            SyncDeduplicator.rollbackOutgoing(digest)
-            onResult?.invoke(SyncEngine.PushStatus.FAILED)
+        val sent = if (running && keys != null) {
+            runCatching {
+                val prepared = buildEncryptedTextEnvelope(id, text, digest, now, keys)
+                recentDeletedAtMs.remove(id.trim().lowercase(Locale.ROOT))
+                recordSyncedTimestamp(id, now)
+                if (!transmitEnvelope(prepared.envelope, keys)) {
+                    return@runCatching false
+                }
+                if (prefs.allowShortcutLatestSync) {
+                    publishShortcutLatestSnapshot(
+                        keys = keys,
+                        contentType = "text/plain; charset=utf-8",
+                        body = text.toByteArray(Charsets.UTF_8)
+                    )
+                }
+                true
+            }.getOrDefault(false)
         } else {
+            false
+        }
+
+        SyncRepository.upsert(
+            SyncedItem(
+                id = id,
+                seq = prefs.lastSeq + 1,
+                kind = kind,
+                title = title,
+                textContent = text,
+                sourceAppName = prefs.deviceName,
+                colorHex = if (isColor) text else "",
+                blobId = "",
+                imageMime = "",
+                localImagePath = null,
+                isPinned = false,
+                isFavorite = false,
+                createdAtMs = now,
+                lastUsedAtMs = now,
+                contentDigest = digest
+            )
+        )
+
+        if (sent) {
+            PendingOutbox.remove(id)
             onResult?.invoke(SyncEngine.PushStatus.SENT)
+        } else {
+            // 网络瞬断 / 休眠刚唤醒 / 重连中：落盘至离线待发队列，连网瞬间自动补发，绝不静默丢弃用户刚复制的内容
+            PendingOutbox.enqueueText(id = id, text = text, digest = digest, createdAtMs = now)
+            SyncController.notifyStateChanged()
+            onDeviceAwake()
+            onResult?.invoke(SyncEngine.PushStatus.QUEUED)
         }
     }
     return SyncDeduplicator.OutgoingDecision.ALLOW_NEW
@@ -198,8 +245,7 @@ fun SyncEngine.pushLocalImageUri(
     rawClipboardDigest: String = "",
     onResult: ((SyncEngine.PushStatus) -> Unit)? = null
 ) {
-    val keys = activeKeys
-    if (!running || keys == null || !prefs.syncImages) {
+    if (!prefs.isEnabled || !prefs.isConfigured || !prefs.syncImages) {
         onResult?.invoke(SyncEngine.PushStatus.OFFLINE)
         return
     }
@@ -221,116 +267,275 @@ fun SyncEngine.pushLocalImageUri(
             }
             reservedDigest = digest
 
-            val encryptedBlob = AnShotCrypto.encrypt(compressed.bytes, keys.aesKeyBytes)
-            val blobId = "and-${UUID.randomUUID().toString().replace("-", "").take(20)}"
-            val localBlobOk = if (hasLocalRelayRunning()) {
-                SyncRuntime.getLocalRelayServer()?.saveLocalBlob(keys.roomID, keys.authToken, blobId, encryptedBlob) == true
-            } else {
-                false
-            }
-            val baseUrl = activeBaseUrl()
-            val outboundBlobOk = if (baseUrl.isNotEmpty() && !serverLanFailoverActive) {
-                uploadBlobToUrl(baseUrl, activeAccessKey(), keys, blobId, encryptedBlob)
-            } else {
-                false
-            }
-            var meshBlobOk = false
-            if (extraLanPeers.isNotEmpty()) {
-                for (peer in extraLanPeers.values) {
-                    if (peer.opened && uploadBlobToUrl(peer.baseUrl, "", keys, blobId, encryptedBlob)) {
-                        meshBlobOk = true
-                    }
-                }
-            }
-            if (!outboundBlobOk && !localBlobOk && !meshBlobOk) return@runCatching SyncEngine.PushStatus.FAILED
-
-            val localFile = File(imageCacheDir, "$blobId.jpg")
-            localFile.writeBytes(compressed.bytes)
-
             val id = SyncRepository.findIdByContentDigest(digest)
                 ?: (if (rawClipboardDigest.isNotEmpty()) SyncRepository.findIdByContentDigest(rawClipboardDigest) else null)
                 ?: UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
-            val payload = JSONObject()
-                .put("v", 1)
-                .put("id", id)
-                .put("kind", "image")
-                .put("title", "图片 ${compressed.width}×${compressed.height}")
-                .put("sourceAppName", prefs.deviceName)
-                .put("imageMime", "image/jpeg")
-                .put("pixelWidth", compressed.width)
-                .put("pixelHeight", compressed.height)
-                .put("blobId", blobId)
-                .put("contentHash", rawSha256)
-                .put("isPinned", false)
-                .put("isFavorite", false)
-                .put("createdAtMs", now)
-                .put("lastUsedAtMs", now)
-
-            val encryptedPayload = AnShotCrypto.encryptStringBase64(payload.toString(), keys.aesKeyBytes)
-            val env = JSONObject()
-                .put("id", id)
-                .put("room", keys.roomID)
-                .put("originDeviceId", prefs.deviceId)
-                .put("originDeviceName", prefs.deviceName)
-                .put("platform", "android")
-                .put("op", "upsert")
-                .put("encrypted", true)
-                .put("payload", encryptedPayload)
-                .put("blobId", blobId)
-                .put("blobSize", encryptedBlob.size)
-                .put("contentType", "image/jpeg")
-                .put("createdAt", now)
-
-            recentDeletedAtMs.remove(id.trim().lowercase(Locale.ROOT))
-            recordSyncedTimestamp(id, now)
-            if (!transmitEnvelope(env, keys)) {
-                return@runCatching SyncEngine.PushStatus.FAILED
+            val keys = activeKeys ?: runCatching { AnShotCrypto.deriveKeys(prefs.passphrase) }.getOrNull()
+            val sent = if (running && keys != null) {
+                transmitCompressedImageItem(
+                    id = id,
+                    compressedBytes = compressed.bytes,
+                    imageMime = "image/jpeg",
+                    width = compressed.width,
+                    height = compressed.height,
+                    digest = digest,
+                    rawSha256 = rawSha256,
+                    secondaryDigest = rawClipboardDigest,
+                    createdAtMs = now,
+                    keys = keys
+                )
+            } else {
+                false
             }
-            // 服务器在线且处于同 Wi-Fi 时：异步将加密 Blob 预推至已过 HMAC 验签的同子网对端缓存，不阻塞主发送链路
-            if (outboundBlobOk && isServerCentricMode() && !serverLanFailoverActive &&
-                LanDiscoveryHelper.isWifiTransportActive(appContext)
-            ) {
-                discoveryExecutor.execute {
-                    if (running && !serverLanFailoverActive) {
-                        prepushBlobToSameSubnetPeers(keys, blobId, encryptedBlob)
-                    }
+            if (sent) {
+                PendingOutbox.remove(id)
+                SyncEngine.PushStatus.SENT
+            } else {
+                val queued = PendingOutbox.enqueueImage(
+                    id = id,
+                    compressedBytes = compressed.bytes,
+                    imageMime = "image/jpeg",
+                    width = compressed.width,
+                    height = compressed.height,
+                    digest = digest,
+                    secondaryDigest = rawClipboardDigest,
+                    createdAtMs = now
+                )
+                if (queued != null) {
+                    val localFile = File(imageCacheDir, "pending_${id.replace(SAFE_FILENAME_ID_REGEX, "_")}.jpg")
+                    runCatching { localFile.writeBytes(compressed.bytes) }
+                    SyncRepository.upsert(
+                        SyncedItem(
+                            id = id,
+                            seq = prefs.lastSeq + 1,
+                            kind = "image",
+                            title = "图片 ${compressed.width}×${compressed.height}",
+                            textContent = "",
+                            sourceAppName = prefs.deviceName,
+                            colorHex = "",
+                            blobId = "",
+                            imageMime = "image/jpeg",
+                            localImagePath = localFile.takeIf { it.isFile }?.absolutePath,
+                            isPinned = false,
+                            isFavorite = false,
+                            createdAtMs = now,
+                            lastUsedAtMs = now,
+                            contentDigest = digest,
+                            secondaryDigest = rawClipboardDigest
+                        )
+                    )
+                    SyncController.notifyStateChanged()
+                    onDeviceAwake()
+                    SyncEngine.PushStatus.QUEUED
+                } else {
+                    SyncEngine.PushStatus.FAILED
                 }
             }
-            if (prefs.allowShortcutLatestSync) {
-                publishShortcutLatestSnapshot(
-                    keys = keys,
-                    contentType = "image/jpeg",
-                    body = compressed.bytes
-                )
-            }
-            SyncRepository.upsert(
-                SyncedItem(
-                    id = id,
-                    seq = prefs.lastSeq + 1,
-                    kind = "image",
-                    title = "图片 ${compressed.width}×${compressed.height}",
-                    textContent = "",
-                    sourceAppName = prefs.deviceName,
-                    colorHex = "",
-                    blobId = blobId,
-                    imageMime = "image/jpeg",
-                    localImagePath = localFile.absolutePath,
-                    isPinned = false,
-                    isFavorite = false,
-                    createdAtMs = now,
-                    lastUsedAtMs = now,
-                    contentDigest = digest,
-                    secondaryDigest = rawClipboardDigest
-                )
-            )
-            SyncEngine.PushStatus.SENT
         }.getOrDefault(SyncEngine.PushStatus.FAILED)
 
         if (status == SyncEngine.PushStatus.FAILED && reservedDigest != null) {
             SyncDeduplicator.rollbackOutgoing(reservedDigest!!, rawClipboardDigest)
         }
         onResult?.invoke(status)
+    }
+}
+
+internal fun SyncEngine.transmitCompressedImageItem(
+    id: String,
+    compressedBytes: ByteArray,
+    imageMime: String,
+    width: Int,
+    height: Int,
+    digest: String,
+    rawSha256: String,
+    secondaryDigest: String,
+    createdAtMs: Long,
+    keys: AnShotCrypto.DerivedKeys
+): Boolean {
+    val encryptedBlob = AnShotCrypto.encrypt(compressedBytes, keys.aesKeyBytes)
+    val blobId = "and-${UUID.randomUUID().toString().replace("-", "").take(20)}"
+    val localBlobOk = if (hasLocalRelayRunning()) {
+        SyncRuntime.getLocalRelayServer()?.saveLocalBlob(keys.roomID, keys.authToken, blobId, encryptedBlob) == true
+    } else {
+        false
+    }
+    val baseUrl = activeBaseUrl()
+    val outboundBlobOk = if (baseUrl.isNotEmpty() && !serverLanFailoverActive) {
+        uploadBlobToUrl(baseUrl, activeAccessKey(), keys, blobId, encryptedBlob)
+    } else {
+        false
+    }
+    var meshBlobOk = false
+    if (extraLanPeers.isNotEmpty()) {
+        for (peer in extraLanPeers.values) {
+            if (peer.opened && uploadBlobToUrl(peer.baseUrl, "", keys, blobId, encryptedBlob)) {
+                meshBlobOk = true
+            }
+        }
+    }
+    if (!outboundBlobOk && !localBlobOk && !meshBlobOk) return false
+
+    val localFile = File(imageCacheDir, "$blobId.jpg")
+    localFile.writeBytes(compressedBytes)
+
+    val payload = JSONObject()
+        .put("v", 1)
+        .put("id", id)
+        .put("kind", "image")
+        .put("title", "图片 ${width}×${height}")
+        .put("sourceAppName", prefs.deviceName)
+        .put("imageMime", imageMime.ifEmpty { "image/jpeg" })
+        .put("pixelWidth", width)
+        .put("pixelHeight", height)
+        .put("blobId", blobId)
+        .put("contentHash", rawSha256)
+        .put("isPinned", false)
+        .put("isFavorite", false)
+        .put("createdAtMs", createdAtMs)
+        .put("lastUsedAtMs", createdAtMs)
+
+    val encryptedPayload = AnShotCrypto.encryptStringBase64(payload.toString(), keys.aesKeyBytes)
+    val env = JSONObject()
+        .put("id", id)
+        .put("room", keys.roomID)
+        .put("originDeviceId", prefs.deviceId)
+        .put("originDeviceName", prefs.deviceName)
+        .put("platform", "android")
+        .put("op", "upsert")
+        .put("encrypted", true)
+        .put("payload", encryptedPayload)
+        .put("blobId", blobId)
+        .put("blobSize", encryptedBlob.size)
+        .put("contentType", imageMime.ifEmpty { "image/jpeg" })
+        .put("createdAt", createdAtMs)
+
+    recentDeletedAtMs.remove(id.trim().lowercase(Locale.ROOT))
+    recordSyncedTimestamp(id, createdAtMs)
+    if (!transmitEnvelope(env, keys)) {
+        return false
+    }
+    if (outboundBlobOk && isServerCentricMode() && !serverLanFailoverActive &&
+        LanDiscoveryHelper.isWifiTransportActive(appContext)
+    ) {
+        discoveryExecutor.execute {
+            if (running && !serverLanFailoverActive) {
+                prepushBlobToSameSubnetPeers(keys, blobId, encryptedBlob)
+            }
+        }
+    }
+    if (prefs.allowShortcutLatestSync) {
+        publishShortcutLatestSnapshot(
+            keys = keys,
+            contentType = imageMime.ifEmpty { "image/jpeg" },
+            body = compressedBytes
+        )
+    }
+    SyncRepository.upsert(
+        SyncedItem(
+            id = id,
+            seq = prefs.lastSeq + 1,
+            kind = "image",
+            title = "图片 ${width}×${height}",
+            textContent = "",
+            sourceAppName = prefs.deviceName,
+            colorHex = "",
+            blobId = blobId,
+            imageMime = imageMime.ifEmpty { "image/jpeg" },
+            localImagePath = localFile.absolutePath,
+            isPinned = false,
+            isFavorite = false,
+            createdAtMs = createdAtMs,
+            lastUsedAtMs = createdAtMs,
+            contentDigest = digest,
+            secondaryDigest = secondaryDigest
+        )
+    )
+    return true
+}
+
+/**
+ * 连接就绪 / 亮屏唤醒后自动按序重放离线待发队列（单并发防重放风暴）。
+ */
+internal fun SyncEngine.flushPendingOutboxAsync() {
+    val keys = activeKeys ?: return
+    if (!running || PendingOutbox.size() <= 0) return
+    val canDeliver = wsOpened || hasLocalRelayRunning() || extraLanPeers.values.any { it.opened }
+    if (!canDeliver) return
+    if (!outboxFlushing.compareAndSet(false, true)) return
+
+    ioExecutor.execute {
+        try {
+            val pending = PendingOutbox.snapshot()
+            for (entry in pending) {
+                if (!running) break
+                val delivered = when (entry.kind) {
+                    "image" -> {
+                        val file = entry.imagePath?.let { File(it) }?.takeIf { it.isFile }
+                        if (file == null) {
+                            PendingOutbox.remove(entry.id)
+                            true
+                        } else {
+                            val bytes = runCatching { file.readBytes() }.getOrNull()
+                            if (bytes == null || bytes.isEmpty()) {
+                                PendingOutbox.remove(entry.id)
+                                true
+                            } else {
+                                val rawSha = SyncDeduplicator.rawBytesSha256(bytes)
+                                transmitCompressedImageItem(
+                                    id = entry.id,
+                                    compressedBytes = bytes,
+                                    imageMime = entry.imageMime,
+                                    width = entry.pixelWidth,
+                                    height = entry.pixelHeight,
+                                    digest = entry.digest,
+                                    rawSha256 = rawSha,
+                                    secondaryDigest = entry.secondaryDigest,
+                                    createdAtMs = entry.createdAtMs,
+                                    keys = keys
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val text = entry.textContent
+                        if (text.isBlank()) {
+                            PendingOutbox.remove(entry.id)
+                            true
+                        } else {
+                            val prepared = buildEncryptedTextEnvelope(
+                                id = entry.id,
+                                text = text,
+                                digest = entry.digest,
+                                createdAtMs = entry.createdAtMs,
+                                keys = keys
+                            )
+                            recentDeletedAtMs.remove(entry.id.trim().lowercase(Locale.ROOT))
+                            recordSyncedTimestamp(entry.id, entry.createdAtMs)
+                            val ok = transmitEnvelope(prepared.envelope, keys)
+                            if (ok && prefs.allowShortcutLatestSync) {
+                                publishShortcutLatestSnapshot(
+                                    keys = keys,
+                                    contentType = "text/plain; charset=utf-8",
+                                    body = text.toByteArray(Charsets.UTF_8)
+                                )
+                            }
+                            ok
+                        }
+                    }
+                }
+                if (delivered) {
+                    PendingOutbox.remove(entry.id)
+                } else {
+                    PendingOutbox.recordAttemptFailure(entry.id)
+                    break
+                }
+            }
+            SyncController.notifyStateChanged()
+        } finally {
+            outboxFlushing.set(false)
+        }
     }
 }
 
@@ -524,6 +729,7 @@ internal fun SyncEngine.handleInboundMessage(raw: String, fromFallback: Boolean)
             val seq = msg.optLong("seq", 0L)
             prefs.updateLastSeqFor(fromFallback, seq)
             publishConnectedStatus(fromFallback)
+            flushPendingOutboxAsync()
         }
 
         "reconcile" -> {
@@ -870,10 +1076,21 @@ internal fun SyncEngine.transmitEnvelope(env: JSONObject, keys: AnShotCrypto.Der
         }
     }
     val currentWs = ws
-    if (currentWs != null && wsOpened &&
+    val staleThresholdMs = if (isScreenInteractive) {
+        SyncEngine.STALE_SOCKET_INTERACTIVE_MS
+    } else {
+        SyncEngine.STALE_SOCKET_IDLE_MS
+    }
+    val socketFresh = wsOpened &&
+        (lastInboundAtMs == 0L || (System.currentTimeMillis() - lastInboundAtMs) < staleThresholdMs)
+    if (currentWs != null && socketFresh &&
         currentWs.send(JSONObject().put("type", "push").put("item", env).toString())
     ) {
         return true
+    }
+    if (wsOpened && !socketFresh) {
+        // 疑似休眠后的半开僵尸长连接：本次直走 HTTP POST 确认真实送达，同时异步触发 4s 探活自愈
+        onDeviceAwake()
     }
     if (serverLanFailoverActive) {
         return localOk || extraOk
@@ -1094,13 +1311,7 @@ internal fun SyncEngine.uploadBlobToUrl(
         .applyAuthHeaders(keys, accessKey)
         .build()
     val effectiveClient = if (fastLanTimeout) {
-        clientForUrl(baseUrl).newBuilder()
-            .connectTimeout(450, TimeUnit.MILLISECONDS)
-            .writeTimeout(1200, TimeUnit.MILLISECONDS)
-            .readTimeout(1000, TimeUnit.MILLISECONDS)
-            .callTimeout(1800, TimeUnit.MILLISECONDS)
-            .pingInterval(0, TimeUnit.MILLISECONDS)
-            .build()
+        fastLanClientForUrl(baseUrl)
     } else {
         httpClientForUrl(baseUrl)
     }
@@ -1116,12 +1327,7 @@ internal fun SyncEngine.downloadRawBlobFastLan(
         .url("$lanBaseUrl/api/v1/blobs/$blobId")
         .applyAuthHeaders(keys, "")
         .build()
-    val fastClient = clientForUrl(lanBaseUrl).newBuilder()
-        .connectTimeout(450, TimeUnit.MILLISECONDS)
-        .readTimeout(1500, TimeUnit.MILLISECONDS)
-        .callTimeout(2200, TimeUnit.MILLISECONDS)
-        .pingInterval(0, TimeUnit.MILLISECONDS)
-        .build()
+    val fastClient = fastLanClientForUrl(lanBaseUrl)
     return runCatching {
         fastClient.newCall(req).execute().use { resp ->
             if (resp.isSuccessful) resp.body?.bytes() else null
@@ -1205,7 +1411,7 @@ internal fun SyncEngine.compressImageUri(uri: Uri): CompressedImage? {
 
     val upright = applyExifOrientation(decoded, exifOrientation)
     return try {
-        val baos = ByteArrayOutputStream()
+        val baos = ByteArrayOutputStream(64 * 1024)
         upright.compress(Bitmap.CompressFormat.JPEG, 84, baos)
         CompressedImage(baos.toByteArray(), upright.width, upright.height)
     } finally {

@@ -1,12 +1,18 @@
 package com.anshot.sync
 
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 
 /**
  * 零通知、零状态栏常驻图标的进程内同步运行时。
@@ -34,6 +40,29 @@ object SyncRuntime {
     private var clipboardManager: ClipboardManager? = null
     private var connectivityManager: ConnectivityManager? = null
     private var listenersRegistered = false
+    private var wakeReceiverRegistered = false
+
+    private val wakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val ctx = appContext ?: context?.applicationContext ?: return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    synchronized(lock) { engine }?.onScreenStateChanged(interactive = false)
+                }
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    synchronized(lock) { engine }?.onScreenStateChanged(interactive = true)
+                    onDeviceAwake(ctx, probeClipboard = true)
+                }
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    if (pm == null || !pm.isDeviceIdleMode) {
+                        onDeviceAwake(ctx, probeClipboard = false)
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     var activeLocalHostPort: Int = 0
@@ -53,12 +82,7 @@ object SyncRuntime {
         val ctx = appContext ?: return@OnPrimaryClipChangedListener
         val prefs = prefsFor(ctx)
         if (!prefs.isEnabled || !prefs.isConfigured) return@OnPrimaryClipChangedListener
-        when (val payload = ClipboardBridge.readLocalClipboardForPush(ctx, forceIgnoreDedup = false)) {
-            is ClipboardBridge.LocalClipboardPayload.Text -> ensureEngine(ctx).pushLocalText(payload.value)
-            is ClipboardBridge.LocalClipboardPayload.ImageUri ->
-                ensureEngine(ctx).pushLocalImageUri(payload.uri, rawClipboardDigest = payload.digest)
-            null -> Unit
-        }
+        BackgroundClipboardCaptureCoordinator.onSystemPrimaryClipChanged(ctx)
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -122,6 +146,21 @@ object SyncRuntime {
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .build()
                 connectivityManager?.registerNetworkCallback(wifiReq, wifiNetworkCallback)
+            }
+            if (!wakeReceiverRegistered) {
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_USER_PRESENT)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                    }
+                }
+                val regOk = runCatching {
+                    ContextCompat.registerReceiver(app, wakeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                    true
+                }.getOrDefault(false)
+                wakeReceiverRegistered = regOk
             }
         }
         engine!!
@@ -200,6 +239,7 @@ object SyncRuntime {
             syncLocalHostLifecycleLocked(app, prefs)
         }
         ensureEngine(app).start(forceRestart = false)
+        SyncWatchdog.ensureScheduled(app)
         if (prefs.keepAliveNotification) {
             SyncForegroundService.startNotificationKeeper(app)
         } else {
@@ -219,6 +259,7 @@ object SyncRuntime {
             syncLocalHostLifecycleLocked(app, prefs)
         }
         ensureEngine(app).start(forceRestart = true)
+        SyncWatchdog.ensureScheduled(app)
         if (prefs.keepAliveNotification) {
             SyncForegroundService.startNotificationKeeper(app)
         } else {
@@ -228,6 +269,8 @@ object SyncRuntime {
 
     fun stop(context: Context) {
         val app = context.applicationContext
+        BackgroundClipboardCaptureCoordinator.cancelPending()
+        SyncWatchdog.cancel(app)
         // 先在锁外停止 SyncEngine，彻底杜绝 SyncRuntime.lock ↔ SyncEngine @Synchronized AB-BA 死锁
         val engineToStop = synchronized(lock) { engine }
         engineToStop?.stop()
@@ -243,10 +286,39 @@ object SyncRuntime {
                 runCatching { clipboardManager?.removePrimaryClipChangedListener(primaryClipListener) }
                 runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
                 runCatching { connectivityManager?.unregisterNetworkCallback(wifiNetworkCallback) }
+                if (wakeReceiverRegistered) {
+                    wakeReceiverRegistered = false
+                    runCatching { app.unregisterReceiver(wakeReceiver) }
+                }
             }
         }
         SyncForegroundService.stopNotificationKeeper(app)
     }
+
+    /**
+     * 亮屏 / 解锁 / Doze 退出 / 看门狗巡检时触发：
+     * 立刻以 4 秒探活检测半开僵尸 WebSocket，断线秒重连并补发离线待发队列。
+     */
+    fun onDeviceAwake(context: Context, probeClipboard: Boolean = true) {
+        val app = context.applicationContext
+        val prefs = SyncPrefs(app)
+        if (!prefs.isEnabled || !prefs.isConfigured) return
+        ensureEngine(app).onDeviceAwake()
+        AccessibilitySelfHealer.tryAutoHealIfNeeded(app)
+        if (probeClipboard && prefs.autoCaptureOnAppSwitch) {
+            // 仅零窗口直读（有 ADB/Shizuku 权限或前台焦点时 0ms 补采；时间戳未变直接短路不弹粘贴提示）
+            val payload = ClipboardBridge.readRawClipboardLightweight(
+                app,
+                skipOwnFileProvider = true,
+                allowTimestampShortCircuit = true
+            )
+            if (payload != null) {
+                BackgroundClipboardCaptureCoordinator.dispatchPayloadOffMain(app, payload, isManual = false)
+            }
+        }
+    }
+
+    fun pendingOutboxCount(): Int = PendingOutbox.size()
 
     fun syncNow(context: Context) {
         val app = context.applicationContext

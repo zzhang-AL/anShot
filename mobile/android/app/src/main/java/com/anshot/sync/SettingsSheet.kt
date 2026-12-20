@@ -99,7 +99,8 @@ internal object SettingsSheet {
         onClearHistory: (() -> Unit)? = null,
         onStateChanged: () -> Unit,
         onFeedback: (String) -> Unit,
-        autoStartDownload: AppUpdateManager.ReleaseInfo? = null
+        autoStartDownload: AppUpdateManager.ReleaseInfo? = null,
+        openBackgroundGroup: Boolean = false
     ) {
         val dialog = BottomSheetDialog(activity)
         val twoPane = WindowLayout.useTwoPane(activity)
@@ -114,9 +115,10 @@ internal object SettingsSheet {
         }
 
         var snap = snapshot
-        // 从更新弹窗点「立即更新」进入时直达「关于」分组；大屏双栏默认展示首项「同步方式」
+        // 从更新弹窗进入直达「关于」，从后台体检横幅进入直达「后台与通知」；大屏双栏默认展示首项「同步方式」
         var currentGroup: Group? = when {
             autoStartDownload != null -> Group.ABOUT
+            openBackgroundGroup -> Group.BACKGROUND
             twoPane -> Group.SYNC_MODE
             else -> null
         }
@@ -351,15 +353,24 @@ internal object SettingsSheet {
         activity: AppCompatActivity,
         snap: SyncController.Snapshot,
         axOn: Boolean
-    ): Map<Group, String> = mapOf(
-        Group.SYNC_MODE to syncModeSummary(activity, snap),
-        Group.AUTO_SYNC to activity.getString(
-            if (axOn) R.string.settings_auto_copy_on_sub else R.string.settings_auto_copy_sub
-        ),
-        Group.BACKGROUND to backgroundSummary(activity, snap),
-        Group.ADVANCED to activity.getString(R.string.settings_manual_title),
-        Group.ABOUT to snap.deviceName.ifEmpty { activity.getString(R.string.settings_device_name_sub) }
-    )
+    ): Map<Group, String> {
+        val report = BackgroundHealthChecker.inspect(activity)
+        val autoSyncSummary = when {
+            report.directBgClipboardGranted -> activity.getString(R.string.settings_auto_copy_direct_sub)
+            report.accessibilityState == BackgroundHealthChecker.AccessibilityState.RUNNING || axOn ->
+                activity.getString(R.string.settings_auto_copy_on_sub)
+            report.accessibilityState == BackgroundHealthChecker.AccessibilityState.ZOMBIE_ENABLED_NOT_RUNNING ->
+                activity.getString(R.string.settings_auto_copy_zombie_sub)
+            else -> activity.getString(R.string.settings_auto_copy_sub)
+        }
+        return mapOf(
+            Group.SYNC_MODE to syncModeSummary(activity, snap),
+            Group.AUTO_SYNC to autoSyncSummary,
+            Group.BACKGROUND to backgroundSummary(activity, snap, report),
+            Group.ADVANCED to activity.getString(R.string.settings_manual_title),
+            Group.ABOUT to snap.deviceName.ifEmpty { activity.getString(R.string.settings_device_name_sub) }
+        )
+    }
 
     private fun buildRootPage(
         activity: AppCompatActivity,
@@ -493,7 +504,15 @@ internal object SettingsSheet {
             snap.status.peers
         ).joinToString("|")
 
-    private fun backgroundSummary(activity: AppCompatActivity, snap: SyncController.Snapshot): String = when {
+    private fun backgroundSummary(
+        activity: AppCompatActivity,
+        snap: SyncController.Snapshot,
+        report: BackgroundHealthChecker.Report = BackgroundHealthChecker.inspect(activity)
+    ): String = when {
+        report.isFullyReady ->
+            activity.getString(R.string.settings_bg_summary_ready)
+        report.missingEssentialCount > 0 ->
+            activity.getString(R.string.settings_bg_summary_missing, report.missingEssentialCount)
         snap.keepAliveNotification && snap.hideFromRecents ->
             activity.getString(R.string.settings_bg_summary_both)
         snap.keepAliveNotification ->
@@ -827,7 +846,20 @@ internal object SettingsSheet {
         snap: SyncController.Snapshot,
         cb: Callbacks
     ) {
-        card.addView(buildAccessibilityRow(activity, cb.isAccessibilityEnabled(), cb))
+        val report = BackgroundHealthChecker.inspect(activity)
+        card.addView(buildAccessibilityRow(activity, report, cb))
+        card.addView(UiKit.insetDivider(activity))
+        card.addView(
+            makeSwitchRow(
+                activity,
+                title = activity.getString(R.string.settings_app_switch_capture_title),
+                subtitle = activity.getString(R.string.settings_app_switch_capture_sub),
+                checked = snap.autoCaptureOnAppSwitch
+            ) { checked ->
+                SyncController.updatePrefs(activity, autoCaptureOnAppSwitch = checked)
+                cb.onMutateSnap { it.copy(autoCaptureOnAppSwitch = checked) }
+            }
+        )
         card.addView(UiKit.insetDivider(activity))
         card.addView(
             makeSwitchRow(
@@ -866,7 +898,346 @@ internal object SettingsSheet {
         )
     }
 
-    private fun buildAccessibilityRow(activity: AppCompatActivity, axOn: Boolean, cb: Callbacks): View {
+    private fun buildAccessibilityRow(
+        activity: AppCompatActivity,
+        report: BackgroundHealthChecker.Report,
+        cb: Callbacks
+    ): View {
+        val state = report.accessibilityState
+        val isReady = state == BackgroundHealthChecker.AccessibilityState.RUNNING || report.directBgClipboardGranted
+        val isZombie = state == BackgroundHealthChecker.AccessibilityState.ZOMBIE_ENABLED_NOT_RUNNING && !report.directBgClipboardGranted
+        val subText = when {
+            report.directBgClipboardGranted -> activity.getString(R.string.settings_auto_copy_direct_sub)
+            state == BackgroundHealthChecker.AccessibilityState.RUNNING -> activity.getString(R.string.settings_auto_copy_on_sub)
+            isZombie -> activity.getString(R.string.settings_auto_copy_zombie_sub)
+            else -> activity.getString(R.string.settings_auto_copy_sub)
+        }
+        val badgeText = when {
+            isReady -> activity.getString(R.string.settings_auto_copy_badge_on)
+            isZombie -> activity.getString(R.string.settings_auto_copy_badge_zombie)
+            else -> activity.getString(R.string.settings_auto_copy_badge_off)
+        }
+        val badgeFg = UiKit.color(
+            activity,
+            when {
+                isReady -> R.color.status_online
+                isZombie -> R.color.status_danger
+                else -> R.color.status_warn
+            }
+        )
+        val badgeBg = when {
+            isReady -> UiKit.statusOnlineSoft(activity)
+            isZombie -> UiKit.statusDangerSoft(activity)
+            else -> UiKit.statusWarnSoft(activity)
+        }
+        return makeStatusLinkRow(
+            activity = activity,
+            title = activity.getString(R.string.settings_auto_copy_title),
+            subtitle = subText,
+            badgeText = badgeText,
+            badgeFg = badgeFg,
+            badgeBg = badgeBg
+        ) {
+            if (!isReady && report.writeSecureSettingsGranted) {
+                if (AccessibilitySelfHealer.restartAccessibilityService(activity)) {
+                    cb.onFeedback(activity.getString(R.string.bg_geek_heal_ok))
+                    Handler(Looper.getMainLooper()).postDelayed({ cb.onRerender() }, 350L)
+                    return@makeStatusLinkRow
+                }
+            }
+            if (state == BackgroundHealthChecker.AccessibilityState.RUNNING) {
+                cb.onBeforeOpenSystemSettings()
+                runCatching { activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                cb.onDismiss()
+            } else {
+                MaterialAlertDialogBuilder(activity)
+                    .setTitle(R.string.settings_auto_copy_explain_title)
+                    .setMessage(R.string.settings_auto_copy_explain_body)
+                    .setPositiveButton(R.string.settings_auto_copy_explain_go) { _, _ ->
+                        cb.onBeforeOpenSystemSettings()
+                        runCatching { activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                            .onFailure { cb.onFeedback(activity.getString(R.string.settings_open_accessibility_failed)) }
+                        cb.onDismiss()
+                    }
+                    .setNeutralButton(R.string.settings_open_app_details) { _, _ ->
+                        cb.onBeforeOpenSystemSettings()
+                        runCatching { activity.startActivity(BackgroundHealthChecker.buildAppDetailsIntent(activity)) }
+                        cb.onDismiss()
+                    }
+                    .setNegativeButton(R.string.common_cancel, null)
+                    .show()
+            }
+        }
+    }
+
+    private fun buildBackgroundGroup(
+        activity: AppCompatActivity,
+        card: LinearLayout,
+        snap: SyncController.Snapshot,
+        cb: Callbacks
+    ) {
+        val report = BackgroundHealthChecker.inspect(activity)
+
+        // 1) 顶部后台常驻体检概览条（一眼看清是否就绪或缺少哪几项关键授权）
+        val headerBg = if (report.isFullyReady) UiKit.statusOnlineSoft(activity) else UiKit.statusWarnSoft(activity)
+        val headerFg = UiKit.color(activity, if (report.isFullyReady) R.color.status_online else R.color.status_warn)
+        val healthBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(activity, 14), UiKit.dp(activity, 12), UiKit.dp(activity, 14), UiKit.dp(activity, 12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 12), UiKit.dp(activity, 6))
+            }
+            background = UiKit.roundedBg(activity, headerBg, 14f)
+        }
+        healthBanner.addView(TextView(activity).apply {
+            text = if (report.isFullyReady) {
+                activity.getString(R.string.bg_health_ready_title)
+            } else {
+                activity.getString(R.string.bg_health_warn_title, report.missingEssentialCount)
+            }
+            textSize = 14f
+            typeface = Typography.mediumBold
+            setTextColor(headerFg)
+        })
+        healthBanner.addView(TextView(activity).apply {
+            text = if (report.isFullyReady) {
+                activity.getString(R.string.bg_health_ready_sub)
+            } else {
+                activity.getString(R.string.bg_health_warn_sub)
+            }
+            textSize = 12f
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            setPadding(0, UiKit.dp(activity, 3), 0, 0)
+        })
+        if (report.pendingOutboxCount > 0) {
+            healthBanner.addView(TextView(activity).apply {
+                text = activity.getString(R.string.bg_health_pending_outbox, report.pendingOutboxCount)
+                textSize = 12f
+                typeface = Typography.medium
+                setTextColor(UiKit.color(activity, R.color.brand_accent))
+                setPadding(0, UiKit.dp(activity, 4), 0, 0)
+            })
+        }
+        card.addView(healthBanner)
+
+        // 2) 常驻保活前台通知（specialUse + IMPORTANCE_LOW，默认开启）
+        val keepAliveSub = if (snap.keepAliveNotification && !report.notificationPermissionGranted) {
+            activity.getString(R.string.settings_keep_alive_need_perm)
+        } else {
+            activity.getString(R.string.settings_keep_alive_sub)
+        }
+        card.addView(
+            makeSwitchRow(
+                activity,
+                title = activity.getString(R.string.settings_keep_alive_title),
+                subtitle = keepAliveSub,
+                checked = snap.keepAliveNotification
+            ) { checked ->
+                if (checked) cb.onRequestNotificationPermission()
+                SyncController.updatePrefs(activity, keepAliveNotification = checked)
+                cb.onMutateSnap { it.copy(keepAliveNotification = checked) }
+            }
+        )
+        card.addView(UiKit.insetDivider(activity))
+
+        // 3) 忽略电池优化（一键拉起系统白名单弹窗，防 Doze 冻结长连接）
+        card.addView(
+            makeStatusLinkRow(
+                activity = activity,
+                title = activity.getString(R.string.bg_battery_title),
+                subtitle = activity.getString(
+                    if (report.batteryOptimizationIgnored) R.string.bg_battery_on_sub else R.string.bg_battery_off_sub
+                ),
+                badgeText = activity.getString(
+                    if (report.batteryOptimizationIgnored) R.string.bg_badge_ok else R.string.bg_badge_go
+                ),
+                badgeFg = UiKit.color(
+                    activity,
+                    if (report.batteryOptimizationIgnored) R.color.status_online else R.color.status_warn
+                ),
+                badgeBg = if (report.batteryOptimizationIgnored) {
+                    UiKit.statusOnlineSoft(activity)
+                } else {
+                    UiKit.statusWarnSoft(activity)
+                }
+            ) {
+                cb.onBeforeOpenSystemSettings()
+                runCatching {
+                    activity.startActivity(BackgroundHealthChecker.buildBatteryOptimizationIntent(activity))
+                }
+                cb.onDismiss()
+            }
+        )
+        card.addView(UiKit.insetDivider(activity))
+
+        // 4) 无障碍自动同步直达入口（同页一站式配齐）
+        card.addView(buildAccessibilityRow(activity, report, cb))
+        card.addView(UiKit.insetDivider(activity))
+
+        // 5) 悬浮窗焦点增强（Android 12–16 后台读剪贴板 Tier 3/4 强力通道）
+        card.addView(
+            makeStatusLinkRow(
+                activity = activity,
+                title = activity.getString(R.string.bg_overlay_title),
+                subtitle = activity.getString(
+                    if (report.overlayPermissionGranted) R.string.bg_overlay_on_sub else R.string.bg_overlay_off_sub
+                ),
+                badgeText = activity.getString(
+                    if (report.overlayPermissionGranted) R.string.bg_badge_ok else R.string.bg_badge_optional
+                ),
+                badgeFg = UiKit.color(
+                    activity,
+                    if (report.overlayPermissionGranted) R.color.status_online else R.color.brand_accent
+                ),
+                badgeBg = if (report.overlayPermissionGranted) {
+                    UiKit.statusOnlineSoft(activity)
+                } else {
+                    UiKit.brandAccentSoft(activity)
+                }
+            ) {
+                cb.onBeforeOpenSystemSettings()
+                runCatching {
+                    activity.startActivity(BackgroundHealthChecker.buildOverlayPermissionIntent(activity))
+                }
+                cb.onDismiss()
+            }
+        )
+        card.addView(UiKit.insetDivider(activity))
+
+        // 6) 厂商自启动与多任务加锁一键直达（自动识别 ColorOS / HyperOS / OriginOS / HarmonyOS / OneUI）
+        val oemName = BackgroundHealthChecker.oemDisplayName(activity, report.oemFamily)
+        card.addView(
+            makeSimpleLinkRow(
+                activity = activity,
+                title = activity.getString(R.string.bg_oem_title, oemName),
+                subtitle = BackgroundHealthChecker.oemGuideText(activity, report.oemFamily),
+                danger = false
+            ) {
+                cb.onBeforeOpenSystemSettings()
+                BackgroundHealthChecker.openOemBackgroundSettings(activity, report.oemFamily)
+                cb.onDismiss()
+            }
+        )
+        card.addView(UiKit.insetDivider(activity))
+
+        // 7) 在多任务列表里隐藏
+        card.addView(
+            makeSwitchRow(
+                activity,
+                title = activity.getString(R.string.settings_hide_recents_title),
+                subtitle = activity.getString(R.string.settings_hide_recents_sub),
+                checked = snap.hideFromRecents
+            ) { checked ->
+                SyncController.updatePrefs(activity, hideFromRecents = checked)
+                UiKit.applyExcludeFromRecents(activity, checked)
+                cb.onMutateSnap { it.copy(hideFromRecents = checked) }
+            }
+        )
+        card.addView(UiKit.insetDivider(activity))
+
+        // 8) GKD 同款高级免打扰保活（ADB / Shizuku 一次性赋权：无障碍断线自愈 + 零浮窗后台直读）
+        val geekBody = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(activity, 16), 0, UiKit.dp(activity, 16), UiKit.dp(activity, 14))
+        }
+        val secureLabel = activity.getString(
+            if (report.writeSecureSettingsGranted) R.string.bg_geek_granted else R.string.bg_geek_ungranted
+        )
+        val clipOpLabel = activity.getString(
+            if (report.directBgClipboardGranted) R.string.bg_geek_granted else R.string.bg_geek_ungranted
+        )
+        geekBody.addView(TextView(activity).apply {
+            text = activity.getString(R.string.bg_geek_status, secureLabel, clipOpLabel)
+            textSize = 12.5f
+            typeface = Typography.mediumBold
+            setTextColor(UiKit.color(activity, R.color.text_primary))
+            setPadding(0, 0, 0, UiKit.dp(activity, 6))
+        })
+        geekBody.addView(TextView(activity).apply {
+            text = activity.getString(R.string.bg_geek_desc)
+            textSize = 12f
+            setLineSpacing(UiKit.dpF(activity, 3f), 1f)
+            setTextColor(UiKit.color(activity, R.color.text_secondary))
+            setPadding(0, 0, 0, UiKit.dp(activity, 8))
+        })
+        val adbCmd = BackgroundHealthChecker.adbPowerSetupCommand(activity.packageName)
+        geekBody.addView(TextView(activity).apply {
+            text = adbCmd
+            textSize = 11.5f
+            typeface = Typography.mono
+            setTextColor(UiKit.color(activity, R.color.text_primary))
+            setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 8), UiKit.dp(activity, 10), UiKit.dp(activity, 8))
+            background = UiKit.roundedBg(activity, UiKit.color(activity, R.color.bg_surface_variant), 10f)
+        })
+        geekBody.addView(UiKit.spaceY(activity, 8))
+        geekBody.addView(
+            UiKit.makeActionButton(
+                activity,
+                label = activity.getString(R.string.bg_geek_copy_adb),
+                primary = false,
+                iconRes = R.drawable.ic_copy,
+                heightDp = 40,
+                cornerDp = 12f
+            ) {
+                SyncController.markClipboardWritten(adbCmd)
+                ClipboardBridge.writeRemoteText(activity, adbCmd)
+                cb.onFeedback(activity.getString(R.string.bg_geek_adb_copied))
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+        )
+        if (report.writeSecureSettingsGranted &&
+            report.accessibilityState != BackgroundHealthChecker.AccessibilityState.RUNNING
+        ) {
+            geekBody.addView(UiKit.spaceY(activity, 8))
+            geekBody.addView(
+                UiKit.makeActionButton(
+                    activity,
+                    label = activity.getString(R.string.bg_geek_heal_now),
+                    primary = true,
+                    iconRes = R.drawable.ic_refresh,
+                    heightDp = 40,
+                    cornerDp = 12f
+                ) {
+                    val ok = AccessibilitySelfHealer.restartAccessibilityService(activity)
+                    cb.onFeedback(
+                        activity.getString(if (ok) R.string.bg_geek_heal_ok else R.string.bg_geek_heal_fail)
+                    )
+                    if (ok) {
+                        Handler(Looper.getMainLooper()).postDelayed({ cb.onRerender() }, 350L)
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+            )
+        }
+        card.addView(
+            ExpandableSection(
+                activity,
+                title = activity.getString(R.string.bg_geek_title),
+                body = geekBody
+            )
+        )
+    }
+
+    private fun makeStatusLinkRow(
+        activity: AppCompatActivity,
+        title: String,
+        subtitle: String,
+        badgeText: String,
+        @ColorInt badgeFg: Int,
+        @ColorInt badgeBg: Int,
+        onClick: () -> Unit
+    ): View {
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -882,32 +1253,24 @@ internal object SettingsSheet {
             }
         }
         textCol.addView(TextView(activity).apply {
-            text = activity.getString(R.string.settings_auto_copy_title)
+            text = title
             textSize = 15f
             setTextColor(UiKit.color(activity, R.color.text_primary))
         })
         textCol.addView(TextView(activity).apply {
-            text = activity.getString(
-                if (axOn) R.string.settings_auto_copy_on_sub else R.string.settings_auto_copy_sub
-            )
+            text = subtitle
             textSize = 12.5f
             setTextColor(UiKit.color(activity, R.color.text_secondary))
             setPadding(0, UiKit.dp(activity, 2), 0, 0)
         })
         row.addView(textCol)
         row.addView(TextView(activity).apply {
-            text = activity.getString(
-                if (axOn) R.string.settings_auto_copy_badge_on else R.string.settings_auto_copy_badge_off
-            )
+            text = badgeText
             textSize = 12f
             typeface = Typography.mediumBold
-            setTextColor(UiKit.color(activity, if (axOn) R.color.status_online else R.color.status_warn))
+            setTextColor(badgeFg)
             setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 4), UiKit.dp(activity, 10), UiKit.dp(activity, 4))
-            background = UiKit.roundedBg(
-                activity,
-                if (axOn) UiKit.statusOnlineSoft(activity) else UiKit.statusWarnSoft(activity),
-                99f
-            )
+            background = UiKit.roundedBg(activity, badgeBg, 99f)
         })
         row.addView(ImageView(activity).apply {
             val s = UiKit.dp(activity, 16)
@@ -917,57 +1280,9 @@ internal object SettingsSheet {
         })
         row.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            if (axOn) {
-                cb.onBeforeOpenSystemSettings()
-                runCatching { activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                cb.onDismiss()
-            } else {
-                MaterialAlertDialogBuilder(activity)
-                    .setTitle(R.string.settings_auto_copy_explain_title)
-                    .setMessage(R.string.settings_auto_copy_explain_body)
-                    .setPositiveButton(R.string.settings_auto_copy_explain_go) { _, _ ->
-                        cb.onBeforeOpenSystemSettings()
-                        runCatching { activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                        cb.onDismiss()
-                    }
-                    .setNegativeButton(R.string.common_cancel, null)
-                    .show()
-            }
+            onClick()
         }
         return row
-    }
-
-    private fun buildBackgroundGroup(
-        activity: AppCompatActivity,
-        card: LinearLayout,
-        snap: SyncController.Snapshot,
-        cb: Callbacks
-    ) {
-        card.addView(
-            makeSwitchRow(
-                activity,
-                title = activity.getString(R.string.settings_keep_alive_title),
-                subtitle = activity.getString(R.string.settings_keep_alive_sub),
-                checked = snap.keepAliveNotification
-            ) { checked ->
-                if (checked) cb.onRequestNotificationPermission()
-                SyncController.updatePrefs(activity, keepAliveNotification = checked)
-                cb.onMutateSnap { it.copy(keepAliveNotification = checked) }
-            }
-        )
-        card.addView(UiKit.insetDivider(activity))
-        card.addView(
-            makeSwitchRow(
-                activity,
-                title = activity.getString(R.string.settings_hide_recents_title),
-                subtitle = activity.getString(R.string.settings_hide_recents_sub),
-                checked = snap.hideFromRecents
-            ) { checked ->
-                SyncController.updatePrefs(activity, hideFromRecents = checked)
-                UiKit.applyExcludeFromRecents(activity, checked)
-                cb.onMutateSnap { it.copy(hideFromRecents = checked) }
-            }
-        )
     }
 
     private fun buildAdvancedGroup(
