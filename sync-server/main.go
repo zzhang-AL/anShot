@@ -347,6 +347,9 @@ const (
 	defaultAndroidAPKURL       = "https://github.com/zzhang-AL/anShot/releases/latest/download/anShot-Sync-Android.apk"
 	defaultAndroidReleasesURL  = "https://github.com/zzhang-AL/anShot/releases"
 	shortcutSyncedSentinel     = "__ANSHOT_SYNCED__"
+	shortcutPushedSentinel     = "__ANSHOT_PUSHED__"
+	shortcutNoopSentinel       = "__ANSHOT_NOOP__"
+	shortcutColdPullWindowMs   = int64(10 * time.Minute / time.Millisecond)
 	maxShortcutCacheTotalBytes = 64 * 1024 * 1024 // 全服快捷指令内存热槽硬上限 64 MiB，防多房间 OOM
 	maxShortcutCacheRooms      = 64
 	shortcutSnapshotTTLMs      = int64(30 * time.Minute / time.Millisecond)
@@ -655,10 +658,11 @@ func (s *SyncServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	s.hub.Register(client)
 	// 单 goroutine 负责顺序写帧 + 定时保活 Ping，严格控制 goroutine 数量与内存。
+	// 45s 服务端心跳远低于 90s ReadDeadline，相比 25s 减少近半移动端射频唤醒。
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(25 * time.Second)
+		ticker := time.NewTicker(45 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1373,12 +1377,22 @@ func (s *SyncServer) handleShortcutSmartSync(w http.ResponseWriter, r *http.Requ
 	lastSynced, hasLastSynced := s.shortcutLastSynced[roomID]
 	s.shortcutMu.RUnlock()
 
+	protocolV2 := strings.TrimSpace(r.URL.Query().Get("v")) == "2"
+
 	sendSentinel := func(action string) {
+		body := shortcutSyncedSentinel
+		if protocolV2 {
+			if action == "pushed" {
+				body = shortcutPushedSentinel
+			} else {
+				body = shortcutNoopSentinel
+			}
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-AnShot-Action", action)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(shortcutSyncedSentinel))
+		_, _ = w.Write([]byte(body))
 	}
 
 	sendPulled := func(snap *shortcutSnapshot) {
@@ -1436,7 +1450,7 @@ func (s *SyncServer) handleShortcutSmartSync(w http.ResponseWriter, r *http.Requ
 	}
 
 	nowMs := time.Now().UnixMilli()
-	if !hasLastSynced && serverLatest.UpdatedAt > 0 && (nowMs-serverLatest.UpdatedAt) <= 60_000 {
+	if !hasLastSynced && serverLatest.UpdatedAt > 0 && (nowMs-serverLatest.UpdatedAt) <= shortcutColdPullWindowMs {
 		sendPulled(serverLatest)
 		return
 	}

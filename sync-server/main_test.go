@@ -639,6 +639,16 @@ func TestShortcutSmartSyncEndpoint(t *testing.T) {
 	if code != 200 || action != "pushed" || string(body) != shortcutSyncedSentinel {
 		t.Fatalf("force=push 应强制推送，实际 code=%d action=%q", code, action)
 	}
+
+	// 7) v=2 协议返回区分哨兵（__ANSHOT_PUSHED__ / __ANSHOT_NOOP__），供新版 iOS 快捷指令展示精确横幅反馈
+	code, action, body = callSync([]byte(`{"text":"来自 v2 快捷指令的新内容"}`), "application/json", "?v=2")
+	if code != 200 || action != "pushed" || string(body) != shortcutPushedSentinel {
+		t.Fatalf("v=2 推送应返回 __ANSHOT_PUSHED__，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
+	code, action, body = callSync([]byte(`{"text":"来自 v2 快捷指令的新内容"}`), "application/json", "?v=2")
+	if code != 200 || action != "noop" || string(body) != shortcutNoopSentinel {
+		t.Fatalf("v=2 重复同步应返回 __ANSHOT_NOOP__，实际 code=%d action=%q body=%q", code, action, string(body))
+	}
 }
 
 func TestShortcutPushUUIDAndDuplicateSuppression(t *testing.T) {
